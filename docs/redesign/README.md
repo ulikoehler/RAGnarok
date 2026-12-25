@@ -18,14 +18,14 @@ issues — **those are authoritative**:
 
 | Epic | Tracking issue | Tickets | Milestone |
 |---|---|---|---|
-| S — Storage transition (postgres+qdrant) | [#41](https://github.com/ulikoehler/RAGnarok/issues/41) | #1–#8 | Epic S |
+| S — Storage transition (postgres+qdrant) | [#41](https://github.com/ulikoehler/RAGnarok/issues/41) | #1–#6, #8 (#7 cancelled — fresh-install only) | Epic S |
 | R0 — Measurement harness | [#42](https://github.com/ulikoehler/RAGnarok/issues/42) | #9–#12 | Epic R0 |
 | R1 — BM25 lexical channel | [#43](https://github.com/ulikoehler/RAGnarok/issues/43) | #13–#20 | Epic R1 |
 | R2 — Configurable multitoken representation | [#44](https://github.com/ulikoehler/RAGnarok/issues/44) | #21–#27 | Epic R2 |
 | R3 — Email quote deduplication | [#45](https://github.com/ulikoehler/RAGnarok/issues/45) | #28–#34 | Epic R3 |
 | R4 — Rollout and migration | [#46](https://github.com/ulikoehler/RAGnarok/issues/46) | #35–#40 | Epic R4 |
 
-Series total: ~96–142 dev-days. The documents in this directory remain
+Series total: ~93–139 dev-days (S7 cancelled per owner: fresh-install only). The documents in this directory remain
 the **analysis and design background** — problem quantification, ADRs,
 the R3 dedup design authority — but where they conflict with the GitHub
 tickets, the tickets win. Each file carries a banner stating exactly

@@ -3,7 +3,7 @@
 **Status:** RATIFIED — owner decisions received (D1 hybrid compose-first
 + embedded-spawn dev/test; D2 qdrant server, no pgvector; D3 user-selectable
 BM25 flavors, default sparse-vector with IDF-refresh reindex call;
-D4/D5 as recommended; D6 real migration tool required). This memo is now
+D4/D5 as recommended; D6 **REVISED** — fresh-install only, no migration tool). This memo is now
 the architecture preamble of the series. **The implementation-facing
 tickets live in GitHub issues** — epics [#41](https://github.com/ulikoehler/RAGnarok/issues/41)–[#46](https://github.com/ulikoehler/RAGnarok/issues/46),
 tickets #1–#40.
@@ -12,6 +12,11 @@ tickets #1–#40.
 Postgres, another database, or a combination, chosen on merit.
 
 ---
+
+> **REVISED (post-ratification):** no productive v1 deployments exist —
+> fresh-install only, migration tool cancelled (GitHub #7 closed). All references
+> to the migration tool in this memo and the series are void; R4 epic re-scoped to
+> fresh-install drill + deployment guide.
 
 ## 1. What is actually being decided
 
@@ -272,7 +277,7 @@ compose.
 | R1 BM25 hybrid | heavily rewritten | FTS5 track (R1.2) deleted entirely — was about to be built and thrown away, the sequencing save alone justifies deciding now. Becomes: D3 spike → qdrant-BM25 integration → sparse-hashing retirement (unchanged) → fusion tuning. Server-side fusion evaluation added |
 | R2 multivector | **sidecar epic (R2.2) deleted** — biggest single effort saving in the series (~5–8 dev-days) | qdrant native multivectors + turbo4/int8 replace the hand-built store. Survives intact: adaptive row budgets, token-selection strategies, dim/config surface, mode-matrix measurement — *the configurability you asked for is unchanged; it configures database capability now instead of a custom file format* |
 | R3 email dedup | ~95% unaffected | crawler-side design untouched; registry tables become postgres tables (simpler — concurrent writers now legal). Starts in parallel with storage transition once test infra exists |
-| R4 migration | roughly doubles | sqlite→pg ETL (D6) + reindex-driven vector rebuild + compose packaging + ops docs |
+| R4 rollout | roughly doubles | ~~sqlite→pg ETL~~ cancelled (fresh-install) + reindex-driven vector rebuild + compose packaging + ops docs |
 
 Revised critical path: **S → (R0 adaptation ∥ R3 start) → R1 → R2 →
 R4-closeout**. Effort delta vs the pre-postgres series: storage
@@ -298,7 +303,8 @@ biggest effort saving in the series.**
 
 1. **D1**: ratify compose-first (or argue for appliance-spawn production)
 2. **D2**: ratify Qdrant server over pgvector-maximal-consolidation
-3. **D6**: is in-place sqlite→postgres migration a hard requirement,
+3. **D6**: ~~is in-place sqlite→postgres migration a hard requirement,~~ **ANSWERED: no —
+   fresh-install only (no productive v1 deployments exist)**,
    or is fresh-install acceptable?
 4. **D5**: single-database-per-install assumption confirmed?
 5. anything in section 2–4 you read differently — especially if you

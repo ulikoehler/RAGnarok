@@ -412,7 +412,6 @@ measurement harness, BM25 hybrid, configurable multitoken
 representation, email quote dedup, rollout/migration). Ratified
 decisions in `docs/redesign/PG0-storage-architecture-decision.md`
 (owner locked: compose-first deployment, qdrant server, user-selectable
-BM25 flavors defaulting to sparse-vector, real sqlite→postgres migration
-tool). `docs/redesign/README.md` indexes the analysis/design documents
+BM25 flavors defaulting to sparse-vector, fresh-install-only deployment (no migration tool — no productive v1 instances)). `docs/redesign/README.md` indexes the analysis/design documents
 — read it plus the relevant epic before touching `ragnarok-store`, the
 embedder contract, or the email parser.
