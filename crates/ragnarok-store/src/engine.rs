@@ -45,7 +45,11 @@ const RESCORE_FACTOR: usize = 4;
 const RESCORE_MIN: usize = 32;
 
 impl SearchEngine {
-    pub fn new(vectors: VectorEngine, meta: Arc<SqliteMetadataDb>, embedder: Arc<dyn Embedder>) -> Self {
+    pub fn new(
+        vectors: VectorEngine,
+        meta: Arc<SqliteMetadataDb>,
+        embedder: Arc<dyn Embedder>,
+    ) -> Self {
         SearchEngine {
             vectors,
             meta,

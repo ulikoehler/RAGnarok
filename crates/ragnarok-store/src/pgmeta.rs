@@ -1,0 +1,2093 @@
+//! PostgreSQL implementation of the metadata store — the v3 system of
+//! record (epics S3+S4). Async `tokio-postgres` over the [`Pg`] pool;
+//! concurrency is postgres's job — no mutex anywhere.
+//!
+//! Ported 1:1 from `SqliteMetadataDb` (metadata.rs): same method names
+//! and semantics, `async` added, `?`→`$n` params. Deliberate
+//! differences: `lexical_search` is a stub until epic R1 lands a BM25
+//! channel, and `backup_to` is a stub until S8 redesigns backups
+//! (postgres backups are `pg_dump`, not `VACUUM INTO`).
+
+use crate::metadata::{
+    ApiKeyRow, ChatMessageRow, ChatSettingsRow, ChatThreadInfo, ChatThreadRow, ChatToolCallInsert,
+    ChatToolCallRow, DocumentListFilter, FilterRow, SavedSearchRow, UserRow,
+};
+use crate::pg::Pg;
+use chrono::{DateTime, TimeZone, Utc};
+use deadpool_postgres::Object;
+use ragnarok_core::scope::{email_folder_of, DocScopeFields};
+use ragnarok_core::{
+    Chunk, ChunkId, DocType, DocumentId, DocumentRecord, Error, Result, Source, SourceConfig,
+    SourceId,
+};
+use std::collections::HashMap;
+use tokio_postgres::Row;
+
+pub struct MetadataDb {
+    pg: Pg,
+}
+
+fn pg_err(e: tokio_postgres::Error) -> Error {
+    if let Some(db) = e.as_db_error() {
+        return Error::Metadata(format!(
+            "postgres: {} {}: {}",
+            db.code().code(),
+            db.severity(),
+            db.message()
+        ));
+    }
+    Error::Metadata(format!("postgres: {e}"))
+}
+
+/// Typed column read: `try_get` + error mapping in one call. Pass `&r`
+/// whether `r` is a `Row` or a `&Row`.
+fn col<T, R>(r: &R, i: usize) -> Result<T>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+    R: std::borrow::Borrow<Row> + ?Sized,
+{
+    r.borrow().try_get::<usize, T>(i).map_err(pg_err)
+}
+
+fn dt_to_unix(dt: &DateTime<Utc>) -> i64 {
+    dt.timestamp()
+}
+
+fn unix_to_dt(ts: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now)
+}
+
+fn doc_type_str(d: DocType) -> &'static str {
+    match d {
+        DocType::Pdf => "pdf",
+        DocType::Email => "email",
+        DocType::Word => "word",
+        DocType::Spreadsheet => "spreadsheet",
+        DocType::Presentation => "presentation",
+        DocType::Text => "text",
+        DocType::Markdown => "markdown",
+        DocType::Html => "html",
+        DocType::Code => "code",
+        DocType::Image => "image",
+        DocType::Unknown => "unknown",
+    }
+}
+
+fn doc_type_parse(s: &str) -> DocType {
+    serde_json::from_str(&format!("\"{s}\"")).unwrap_or(DocType::Unknown)
+}
+
+/// `documents.metadata` is JSONB — `HashMap<String,String>` round-trips
+/// through `serde_json::Value` at the boundary.
+fn meta_to_jsonb(meta: &HashMap<String, String>) -> serde_json::Value {
+    serde_json::to_value(meta).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn meta_from_jsonb(v: &serde_json::Value) -> HashMap<String, String> {
+    match v {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
+// Column order shared by every documents SELECT (keep in sync!).
+const DOC_COLS: &str =
+    "id, source_id, path, hash, doc_type, size, modified, indexed_at, chunk_count, metadata";
+
+fn row_to_record(r: &Row) -> Result<DocumentRecord> {
+    let meta: serde_json::Value = r.get(9usize);
+    Ok(DocumentRecord {
+        id: col::<String, _>(&r, 0)?.parse().unwrap_or_default(),
+        source_id: SourceId::from(col::<String, _>(&r, 1)?),
+        path: col(&r, 2)?,
+        hash: col(&r, 3)?,
+        doc_type: doc_type_parse(&col::<String, _>(&r, 4)?),
+        size: col::<i64, _>(&r, 5)? as u64,
+        modified: col::<Option<i64>, _>(&r, 6)?.map(unix_to_dt),
+        indexed_at: unix_to_dt(col::<i64, _>(&r, 7)?),
+        chunk_count: col::<i32, _>(&r, 8)? as u32,
+        metadata: meta_from_jsonb(&meta),
+    })
+}
+
+// Chunk SELECT column order for row_to_chunk.
+const CHUNK_COLS: &str =
+    "id, document_id, chunk_index, x0, y0, x1, y1, line_start, line_end, text, page, token_count";
+
+fn row_to_chunk(r: &Row) -> Result<Chunk> {
+    let (x0, y0, x1, y1): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) =
+        (col(&r, 3)?, col(&r, 4)?, col(&r, 5)?, col(&r, 6)?);
+    let (ls, le): (Option<i32>, Option<i32>) = (col(&r, 7)?, col(&r, 8)?);
+    Ok(Chunk {
+        id: col::<String, _>(&r, 0)?.parse().unwrap_or_default(),
+        document_id: col::<String, _>(&r, 1)?.parse().unwrap_or_default(),
+        chunk_index: col::<i32, _>(&r, 2)? as u32,
+        page: col::<i32, _>(&r, 10)? as u32,
+        bbox: match (x0, y0, x1, y1) {
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => Some(ragnarok_core::BoundingBox {
+                x0: x0 as f32,
+                y0: y0 as f32,
+                x1: x1 as f32,
+                y1: y1 as f32,
+            }),
+            _ => None,
+        },
+        line_range: match (ls, le) {
+            (Some(a), Some(b)) => Some((a as u32, b as u32)),
+            _ => None,
+        },
+        text: col(&r, 9)?,
+        token_count: col::<i32, _>(&r, 11)? as usize,
+    })
+}
+
+fn user_row(r: &Row) -> Result<UserRow> {
+    Ok(UserRow {
+        id: col(&r, 0)?,
+        username: col(&r, 1)?,
+        role: col(&r, 2)?,
+        disabled: col::<bool, _>(&r, 3)?,
+        created_at: col::<i64, _>(&r, 4)?,
+    })
+}
+
+fn filter_row(r: &Row) -> Result<FilterRow> {
+    Ok(FilterRow {
+        id: col(&r, 0)?,
+        name: col(&r, 1)?,
+        owner_id: col(&r, 2)?,
+        expr: col(&r, 3)?,
+        created_at: col(&r, 4)?,
+        updated_at: col(&r, 5)?,
+    })
+}
+
+fn chat_msg_row(r: &Row) -> Result<ChatMessageRow> {
+    Ok((
+        col::<String, _>(&r, 0)?,
+        col::<i32, _>(&r, 1)? as i64,
+        col::<String, _>(&r, 2)?,
+        col::<String, _>(&r, 3)?,
+        col::<String, _>(&r, 4)?,
+        col::<String, _>(&r, 5)?,
+        col::<String, _>(&r, 6)?,
+        col::<i64, _>(&r, 7)?,
+    ))
+}
+
+impl MetadataDb {
+    /// Connect to postgres, apply pending migrations, wrap the pool.
+    /// Convenience for boot + tests; [`Pg`] can also be built separately
+    /// and passed to [`Self::from_pg`].
+    pub async fn connect(url: &str, pool_size: usize) -> Result<Self> {
+        let pg = Pg::connect(url, pool_size).await?;
+        pg.migrate().await?;
+        Ok(Self::from_pg(pg))
+    }
+
+    /// Wrap an already-connected (and migrated) pool.
+    pub fn from_pg(pg: Pg) -> Self {
+        Self { pg }
+    }
+
+    /// Borrow the pool for store-adjacent code (e.g. raw maintenance).
+    pub fn pg(&self) -> &Pg {
+        &self.pg
+    }
+
+    async fn conn(&self) -> Result<Object> {
+        self.pg.conn().await
+    }
+
+    // ---------------------------------------------------------------- sources
+
+    pub async fn upsert_source(&self, src: &Source) -> Result<()> {
+        let cfg = serde_json::to_string(&src.config).map_err(|e| Error::Metadata(e.to_string()))?;
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO sources(id, name, config_json) VALUES($1,$2,$3)
+                 ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, config_json=EXCLUDED.config_json",
+                &[&src.id.as_str(), &src.name, &cfg],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_source(&self, id: &SourceId) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM sources WHERE id=$1", &[&id.as_str()])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn list_sources(&self) -> Result<Vec<Source>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, name, config_json FROM sources ORDER BY name",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id: String = r.get(0usize);
+            let name: String = r.get(1usize);
+            let cfg: String = r.get(2usize);
+            let config: SourceConfig = serde_json::from_str(&cfg)
+                .map_err(|e| Error::Metadata(format!("source {id} config: {e}")))?;
+            out.push(Source {
+                id: SourceId::from(id),
+                name,
+                config,
+            });
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------- documents
+
+    pub async fn upsert_document(&self, doc: &DocumentRecord) -> Result<()> {
+        let meta = meta_to_jsonb(&doc.metadata);
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO documents(id, source_id, path, hash, doc_type, size, modified,
+                    indexed_at, chunk_count, metadata)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                 ON CONFLICT(id) DO UPDATE SET hash=EXCLUDED.hash, size=EXCLUDED.size,
+                    modified=EXCLUDED.modified, indexed_at=EXCLUDED.indexed_at,
+                    chunk_count=EXCLUDED.chunk_count, metadata=EXCLUDED.metadata",
+                &[
+                    &doc.id.to_string(),
+                    &doc.source_id.as_str(),
+                    &doc.path,
+                    &doc.hash,
+                    &doc_type_str(doc.doc_type),
+                    &(doc.size as i64),
+                    &doc.modified.map(|d| dt_to_unix(&d)),
+                    &dt_to_unix(&doc.indexed_at),
+                    &(doc.chunk_count as i32),
+                    &meta,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn get_document(&self, id: DocumentId) -> Result<Option<DocumentRecord>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                &format!("SELECT {DOC_COLS} FROM documents WHERE id=$1"),
+                &[&id.to_string()],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| row_to_record(&r)).transpose()
+    }
+
+    pub async fn get_document_by_path(
+        &self,
+        source_id: &SourceId,
+        path: &str,
+    ) -> Result<Option<DocumentRecord>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                &format!("SELECT {DOC_COLS} FROM documents WHERE source_id=$1 AND path=$2"),
+                &[&source_id.as_str(), &path],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| row_to_record(&r)).transpose()
+    }
+
+    /// Find a document with the same content hash in a source (dedup/move detection).
+    pub async fn find_by_hash(
+        &self,
+        source_id: &SourceId,
+        hash: &str,
+    ) -> Result<Option<DocumentRecord>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                &format!("SELECT {DOC_COLS} FROM documents WHERE source_id=$1 AND hash=$2 LIMIT 1"),
+                &[&source_id.as_str(), &hash],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| row_to_record(&r)).transpose()
+    }
+
+    pub async fn list_documents(
+        &self,
+        source_id: Option<&SourceId>,
+    ) -> Result<Vec<DocumentRecord>> {
+        let client = self.conn().await?;
+        let rows = match source_id {
+            Some(s) => {
+                client
+                    .query(
+                        &format!(
+                            "SELECT {DOC_COLS} FROM documents WHERE source_id=$1 ORDER BY path"
+                        ),
+                        &[&s.as_str()],
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .query(
+                        &format!("SELECT {DOC_COLS} FROM documents ORDER BY path"),
+                        &[],
+                    )
+                    .await
+            }
+        }
+        .map_err(pg_err)?;
+        rows.iter().map(row_to_record).collect()
+    }
+
+    /// Filtered listing for the `/documents` API. Scope filtering is NOT
+    /// done here (it is a per-document id decision) — the route applies
+    /// `Permitted::allows` and slices the page afterwards.
+    pub async fn list_documents_filtered(
+        &self,
+        filter: &DocumentListFilter<'_>,
+    ) -> Result<Vec<DocumentRecord>> {
+        // params are built as owned Strings so the param slice borrows
+        // live data for the duration of the query; $n placeholders are
+        // numbered from the clause list so ordering is always correct
+        let mut clauses: Vec<String> = Vec::new();
+        let mut owned: Vec<String> = Vec::new();
+        if let Some(s) = filter.source_id {
+            owned.push(s.as_str().to_owned());
+            clauses.push(format!("source_id=${}", owned.len()));
+        }
+        if let Some(t) = filter.doc_type {
+            owned.push(t.to_owned());
+            clauses.push(format!("doc_type=${}", owned.len()));
+        }
+        if let Some(q) = filter.query {
+            owned.push(q.to_owned());
+            clauses.push(format!(
+                "strpos(lower(path), lower(${N})) > 0",
+                N = owned.len()
+            ));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        // allowlist — sort column is never interpolated from user input
+        let col = match filter.sort {
+            "indexed_at" | "modified" | "size" | "doc_type" => filter.sort,
+            _ => "path",
+        };
+        let sql = format!(
+            "SELECT {DOC_COLS} FROM documents{where_sql} ORDER BY {col} {}",
+            if filter.desc { "DESC" } else { "ASC" }
+        );
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = self
+            .conn()
+            .await?
+            .query(&sql, &params)
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(row_to_record).collect()
+    }
+
+    /// Delete a document and its chunk offsets. Returns deleted chunk ids so
+    /// the vector engine can drop the points too. `blobs` rows cascade
+    /// via the documents FK.
+    pub async fn delete_document(&self, id: DocumentId) -> Result<Vec<ChunkId>> {
+        let mut client = self.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let id_s = id.to_string();
+        let id_rows = tx
+            .query("SELECT id FROM chunks WHERE document_id=$1", &[&id_s])
+            .await
+            .map_err(pg_err)?;
+        let ids: Vec<ChunkId> = id_rows
+            .iter()
+            .filter_map(|r| r.get::<usize, String>(0usize).parse().ok())
+            .collect();
+        // one transaction — a crash between the DELETEs would leave a
+        // document row whose chunks are already gone
+        tx.execute("DELETE FROM chunks WHERE document_id=$1", &[&id_s])
+            .await
+            .map_err(pg_err)?;
+        tx.execute("DELETE FROM documents WHERE id=$1", &[&id_s])
+            .await
+            .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok(ids)
+    }
+
+    // ----------------------------------------------------------------- chunks
+
+    /// Replace all chunk rows of a document atomically.
+    pub async fn replace_chunks(&self, document_id: DocumentId, chunks: &[Chunk]) -> Result<()> {
+        let mut client = self.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let doc_s = document_id.to_string();
+        tx.execute("DELETE FROM chunks WHERE document_id=$1", &[&doc_s])
+            .await
+            .map_err(pg_err)?;
+        for c in chunks {
+            let (x0, y0, x1, y1) = c
+                .bbox
+                .map(|b| {
+                    (
+                        Some(b.x0 as f64),
+                        Some(b.y0 as f64),
+                        Some(b.x1 as f64),
+                        Some(b.y1 as f64),
+                    )
+                })
+                .unwrap_or((None, None, None, None));
+            tx.execute(
+                "INSERT INTO chunks(id, document_id, chunk_index, page, x0,y0,x1,y1,
+                    line_start, line_end, text, token_count)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[
+                    &c.id.to_string(),
+                    &doc_s,
+                    &(c.chunk_index as i32),
+                    &(c.page as i32),
+                    &x0,
+                    &y0,
+                    &x1,
+                    &y1,
+                    &c.line_range.map(|r| r.0 as i32),
+                    &c.line_range.map(|r| r.1 as i32),
+                    &c.text,
+                    &(c.token_count as i32),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        tx.commit().await.map_err(pg_err)
+    }
+
+    /// TODO(R1): no postgres lexical channel yet — BM25 flavor work in
+    /// epic R1 replaces this stub. Kept so call sites compile.
+    pub async fn lexical_search(&self, _query: &str, _limit: usize) -> Result<Vec<(ChunkId, f32)>> {
+        Ok(Vec::new())
+    }
+
+    pub async fn chunks_for_document(&self, document_id: DocumentId) -> Result<Vec<Chunk>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {CHUNK_COLS} FROM chunks WHERE document_id=$1 ORDER BY chunk_index"
+                ),
+                &[&document_id.to_string()],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(row_to_chunk).collect()
+    }
+
+    /// Chunk plus its parent document path/type — used to enrich search hits.
+    pub async fn get_chunk_with_doc(
+        &self,
+        chunk_id: ChunkId,
+    ) -> Result<Option<(Chunk, DocumentRecord)>> {
+        let doc_cols_prefixed = DOC_COLS
+            .split(", ")
+            .map(|c| format!("d.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let chunk_cols_prefixed = CHUNK_COLS
+            .split(", ")
+            .map(|c| format!("c.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {chunk_cols_prefixed}, {doc_cols_prefixed}
+             FROM chunks c JOIN documents d ON d.id = c.document_id
+             WHERE c.id=$1"
+        );
+        let row = self
+            .conn()
+            .await?
+            .query_opt(&sql, &[&chunk_id.to_string()])
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| {
+            // chunk cols 0..12, doc cols start at 12
+            let chunk = row_to_chunk(&r)?;
+            let doc = row_to_record_offset(&r, 12)?;
+            Ok((chunk, doc))
+        })
+        .transpose()
+    }
+
+    // ---------------------------------------------------------------- counts
+
+    pub async fn doc_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn()
+            .await?
+            .query_one("SELECT COUNT(*) FROM documents", &[])
+            .await
+            .map_err(pg_err)?
+            .get(0usize);
+        Ok(n as u64)
+    }
+
+    pub async fn chunk_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn()
+            .await?
+            .query_one("SELECT COUNT(*) FROM chunks", &[])
+            .await
+            .map_err(pg_err)?
+            .get(0usize);
+        Ok(n as u64)
+    }
+
+    // ------------------------------------------------------------ imap state
+
+    /// `(uidvalidity, last_uid)` for a source's mailbox, if synced before.
+    /// The sync cursor is keyed `source_id:mailbox` — two IMAP sources on
+    /// different servers may share the mailbox name "INBOX" but must not
+    /// share a UID cursor.
+    pub async fn imap_get(
+        &self,
+        source_id: &SourceId,
+        mailbox: &str,
+    ) -> Result<Option<(u32, u32)>> {
+        let key = format!("{source_id}:{mailbox}");
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT uidvalidity, last_uid FROM imap_state WHERE mailbox=$1",
+                &[&key],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| Ok((col::<i64, _>(&r, 0)? as u32, col::<i64, _>(&r, 1)? as u32)))
+            .transpose()
+    }
+
+    pub async fn imap_update(
+        &self,
+        source_id: &SourceId,
+        mailbox: &str,
+        uidvalidity: u32,
+        last_uid: u32,
+    ) -> Result<()> {
+        let key = format!("{source_id}:{mailbox}");
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO imap_state(mailbox, uidvalidity, last_uid, last_sync)
+                 VALUES($1,$2,$3,$4)
+                 ON CONFLICT(mailbox) DO UPDATE SET uidvalidity=EXCLUDED.uidvalidity,
+                    last_uid=EXCLUDED.last_uid, last_sync=EXCLUDED.last_sync",
+                &[
+                    &key,
+                    &(uidvalidity as i64),
+                    &(last_uid as i64),
+                    &dt_to_unix(&Utc::now()),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ blobs
+
+    /// Persist raw bytes for virtual documents (IMAP messages) that have no
+    /// backing file on disk — required by `/documents/{id}/stream`.
+    pub async fn put_blob(&self, document_id: DocumentId, bytes: &[u8]) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO blobs(document_id, bytes) VALUES($1,$2)
+                 ON CONFLICT(document_id) DO UPDATE SET bytes=EXCLUDED.bytes",
+                &[&document_id.to_string(), &bytes],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn get_blob(&self, document_id: DocumentId) -> Result<Option<Vec<u8>>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT bytes FROM blobs WHERE document_id=$1",
+                &[&document_id.to_string()],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| col::<Vec<u8>, _>(&r, 0)).transpose()
+    }
+
+    // ---------------------------------------------------------------- chat
+
+    /// One persisted chat thread (row shape consumed by the REST layer).
+    /// `user_id` may be empty for legacy/CLI-created threads.
+    pub async fn chat_create_thread(&self, id: &str, title: &str, user_id: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO chat_threads (id, title, user_id, created_at, updated_at)
+                 VALUES ($1, $2, NULLIF($3, ''), $4, $4)",
+                &[&id, &title, &user_id, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Thread list rows: `(id, title, created_at, updated_at, running,
+    /// awaiting, message_count, last_message)`. `user_id = None` lists all
+    /// threads (admin); `Some(uid)` only that user's.
+    pub async fn chat_threads(&self, q: &str, user_id: Option<&str>) -> Result<Vec<ChatThreadRow>> {
+        // escape LIKE metachars — a literal `%`/`_` in the query must not
+        // become a wildcard (postgres's default LIKE escape is backslash)
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}%");
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT t.id, t.title, t.created_at, t.updated_at, t.running,
+                        (t.pending_state IS NOT NULL AND NOT t.running),
+                        (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id),
+                        (SELECT m.content FROM chat_messages m
+                          WHERE m.thread_id = t.id ORDER BY m.seq DESC LIMIT 1)
+                 FROM chat_threads t
+                 WHERE ($1 = '%%' OR t.title LIKE $1)
+                   AND ($2::text IS NULL OR t.user_id = $2 OR t.user_id IS NULL)
+                 ORDER BY t.updated_at DESC",
+                &[&like, &user_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push((
+                col::<String, _>(&r, 0)?,
+                col::<String, _>(&r, 1)?,
+                col::<i64, _>(&r, 2)?,
+                col::<i64, _>(&r, 3)?,
+                col::<bool, _>(&r, 4)?,
+                col::<bool, _>(&r, 5)?,
+                col::<i64, _>(&r, 6)?,
+                col::<Option<String>, _>(&r, 7)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn chat_thread_exists(&self, id: &str) -> Result<bool> {
+        let n: i64 = self
+            .conn()
+            .await?
+            .query_one("SELECT COUNT(*) FROM chat_threads WHERE id=$1", &[&id])
+            .await
+            .map_err(pg_err)?
+            .get(0usize);
+        Ok(n > 0)
+    }
+
+    /// Owning user of a thread (`""` = legacy thread without owner).
+    pub async fn chat_thread_user(&self, id: &str) -> Result<Option<String>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT COALESCE(user_id, '') FROM chat_threads WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| col::<String, _>(&r, 0)).transpose()
+    }
+
+    /// One thread row: `(title, running, awaiting, model, reasoning_effort,
+    /// live_state, todos)`.
+    pub async fn chat_thread_row(&self, id: &str) -> Result<Option<ChatThreadInfo>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT title, running,
+                        (pending_state IS NOT NULL AND NOT running),
+                        model, reasoning_effort, live_state, todos
+                 FROM chat_threads WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| {
+            Ok((
+                col::<String, _>(&r, 0)?,
+                col::<bool, _>(&r, 1)?,
+                col::<bool, _>(&r, 2)?,
+                col::<Option<String>, _>(&r, 3)?,
+                col::<Option<String>, _>(&r, 4)?,
+                col::<Option<String>, _>(&r, 5)?,
+                col::<Option<String>, _>(&r, 6)?,
+            ))
+        })
+        .transpose()
+    }
+
+    /// Per-thread model/effort overrides (`NULL` clears → global settings).
+    pub async fn chat_update_thread_model(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET model=$2, reasoning_effort=$3, updated_at=$4 WHERE id=$1",
+                &[&id, &model, &effort, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// PATCH semantics for the thread overrides: `None` = field absent →
+    /// keep the stored value; `Some(None)` = explicit `null` → clear to
+    /// the global default; `Some(Some(v))` = set.
+    pub async fn chat_patch_thread_model(
+        &self,
+        id: &str,
+        model: Option<Option<&str>>,
+        effort: Option<Option<&str>>,
+    ) -> Result<()> {
+        let client = self.conn().await?;
+        let row = client
+            .query_opt(
+                "SELECT model, reasoning_effort FROM chat_threads WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        let (cur_m, cur_e): (Option<String>, Option<String>) = row
+            .map(|r| Ok::<_, Error>((col(&r, 0)?, col(&r, 1)?)))
+            .transpose()?
+            .unwrap_or((None, None));
+        let new_m: Option<String> = match model {
+            None => cur_m,
+            Some(v) => v.map(str::to_owned),
+        };
+        let new_e: Option<String> = match effort {
+            None => cur_e,
+            Some(v) => v.map(str::to_owned),
+        };
+        let now = chrono::Utc::now().timestamp();
+        client
+            .execute(
+                "UPDATE chat_threads SET model=$2, reasoning_effort=$3, updated_at=$4 WHERE id=$1",
+                &[&id, &new_m, &new_e, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// `(running, has_pending)` flag pair for error discrimination.
+    pub async fn chat_thread_flags(&self, id: &str) -> Result<(bool, bool)> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT running, (pending_state IS NOT NULL) FROM chat_threads WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| Ok((col::<bool, _>(&r, 0)?, col::<bool, _>(&r, 1)?)))
+            .transpose()
+            .map(|o| o.unwrap_or((false, false)))
+    }
+
+    pub async fn chat_delete_thread(&self, id: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM chat_threads WHERE id=$1", &[&id])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Claim the run slot for a NEW user message: marks running, bumps the
+    /// heartbeat, drops any paused context and resets stop/steer flags.
+    /// Returns false while a live run holds the claim — mirrors
+    /// RiskMaster's claim-then-run with the steal window.
+    pub async fn chat_claim_run(&self, id: &str, title: &str, stale_secs: i64) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET running=TRUE, last_beat=$2,
+                    pending_state=NULL, live_state=NULL,
+                    cancel_requested=FALSE, steer_queue='[]',
+                    title = CASE WHEN title='' THEN $3 ELSE title END,
+                    updated_at=$2
+                 WHERE id=$1 AND (NOT running OR last_beat < $2::bigint - $4::bigint)",
+                &[&id, &now, &title, &stale_secs],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
+    }
+
+    /// Claim the run slot for a /continue: requires a parked context and
+    /// deliberately does NOT clear `cancel_requested` — a stop issued
+    /// while the old run still held the claim must reach the resumed
+    /// run's first poll. Returns the pending_state when claimed.
+    pub async fn chat_claim_continue(&self, id: &str, stale_secs: i64) -> Result<Option<String>> {
+        let now = chrono::Utc::now().timestamp();
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "UPDATE chat_threads SET running=TRUE, last_beat=$2, updated_at=$2
+                 WHERE id=$1 AND pending_state IS NOT NULL
+                   AND (NOT running OR last_beat < $2::bigint - $3::bigint)
+                 RETURNING pending_state",
+                &[&id, &now, &stale_secs],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| col::<String, _>(&r, 0)).transpose()
+    }
+
+    /// Heartbeat — keeps a live run's claim fresh against the steal window.
+    pub async fn chat_heartbeat(&self, id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        if let Ok(c) = self.conn().await {
+            let _ = c
+                .execute(
+                    "UPDATE chat_threads SET last_beat=$2 WHERE id=$1",
+                    &[&id, &now],
+                )
+                .await;
+        }
+    }
+
+    /// Ask the in-flight run to halt (idempotent — ok when idle).
+    pub async fn chat_set_cancel(&self, id: &str) -> Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET cancel_requested=TRUE WHERE id=$1 AND running",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
+    }
+
+    /// Append a steering message to the run's queue — only while running.
+    /// The `||` jsonb concat + row lock make the append atomic against
+    /// concurrent pollers, matching the sqlite json_insert semantics.
+    pub async fn chat_append_steer(&self, id: &str, content: &str) -> Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads
+                 SET steer_queue = (steer_queue::jsonb || to_jsonb($2::text))::text
+                 WHERE id=$1 AND running",
+                &[&id, &content],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
+    }
+
+    /// Read `cancel_requested` and drain `steer_queue` atomically — the
+    /// `FOR UPDATE` row lock blocks concurrent `chat_append_steer`s until
+    /// the drain commits, so no steer is lost between polls.
+    pub async fn chat_poll_control(&self, id: &str) -> (bool, Vec<String>) {
+        let mut client = match self.conn().await {
+            Ok(c) => c,
+            Err(_) => return (false, Vec::new()),
+        };
+        let tx = match client.transaction().await {
+            Ok(t) => t,
+            Err(_) => return (false, Vec::new()),
+        };
+        let row = tx
+            .query_opt(
+                "SELECT cancel_requested, steer_queue FROM chat_threads WHERE id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await;
+        let Ok(Some(row)) = row else {
+            let _ = tx.commit().await;
+            return (false, Vec::new());
+        };
+        let cancel: bool = row.get(0usize);
+        let queue_json: String = row.get(1usize);
+        let _ = tx
+            .execute(
+                "UPDATE chat_threads SET steer_queue='[]' WHERE id=$1",
+                &[&id],
+            )
+            .await;
+        let _ = tx.commit().await;
+        let queue: Vec<String> = serde_json::from_str(&queue_json).unwrap_or_default();
+        (cancel, queue)
+    }
+
+    /// Cheap cancel-only probe used mid-stream and between tool calls.
+    pub async fn chat_is_cancel(&self, id: &str) -> bool {
+        let Ok(c) = self.conn().await else {
+            return false;
+        };
+        c.query_opt(
+            "SELECT cancel_requested FROM chat_threads WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| col::<bool, _>(&r, 0).ok())
+        .unwrap_or(false)
+    }
+
+    /// Step-boundary checkpoint: resumable context + display snapshot.
+    /// The claim stays held — only a crash/park releases it.
+    pub async fn chat_checkpoint(&self, id: &str, pending: &str, live: &str) {
+        if let Ok(c) = self.conn().await {
+            let _ = c
+                .execute(
+                    "UPDATE chat_threads SET pending_state=$2, live_state=$3 WHERE id=$1",
+                    &[&id, &pending, &live],
+                )
+                .await;
+        }
+    }
+
+    /// Persist only the display snapshot (cheap, per streamed chunk batch).
+    pub async fn chat_save_live(&self, id: &str, live: &str) {
+        if let Ok(c) = self.conn().await {
+            let _ = c
+                .execute(
+                    "UPDATE chat_threads SET live_state=$2 WHERE id=$1",
+                    &[&id, &live],
+                )
+                .await;
+        }
+    }
+
+    /// Park a resumable run: keep pending_state, release the claim, clear
+    /// the consumed cancel flag — the client shows "Fortsetzen".
+    pub async fn chat_park_run(&self, id: &str, pending: &str, live: &str) {
+        let now = chrono::Utc::now().timestamp();
+        if let Ok(c) = self.conn().await {
+            let _ = c
+                .execute(
+                    "UPDATE chat_threads SET pending_state=$2, live_state=$3, running=FALSE,
+                        cancel_requested=FALSE, last_beat=$4, updated_at=$4 WHERE id=$1",
+                    &[&id, &pending, &live, &now],
+                )
+                .await;
+        }
+    }
+
+    /// Release the claim after a run ERROR — unlike `chat_finish_run`
+    /// this preserves `pending_state`/`live_state` so `/continue` can
+    /// resume from the last checkpoint.
+    pub async fn chat_fail_run(&self, id: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET running=FALSE, cancel_requested=FALSE,
+                    last_beat=$2, updated_at=$2 WHERE id=$1",
+                &[&id, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Terminal release: clears context+snapshot, stores final todos,
+    /// releases the claim (used after a finished run AND on error).
+    pub async fn chat_finish_run(&self, id: &str, todos: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET pending_state=NULL, live_state=NULL,
+                    todos=$2, running=FALSE, last_beat=$3, updated_at=$3 WHERE id=$1",
+                &[&id, &todos, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Startup cleanup: spawned runs die with the process — every claim is
+    /// dead, so release them all (parked threads stay /continue-able).
+    pub async fn chat_release_dead_claims(&self) -> Result<usize> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE chat_threads SET running=FALSE, cancel_requested=FALSE WHERE running",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n as usize)
+    }
+
+    /// Persist a message; seq is assigned inside the INSERT via MAX+1 so
+    /// concurrent writers can't read the same next value. (The chat run
+    /// claim serializes writers per thread; a (thread_id, seq) unique
+    /// violation would surface as an error, same as sqlite.)
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_add_message(
+        &self,
+        thread_id: &str,
+        id: &str,
+        role: &str,
+        content: &str,
+        citations: &str,
+        reasoning: &str,
+        model: &str,
+    ) -> Result<i64> {
+        let now = chrono::Utc::now().timestamp();
+        let row = self
+            .conn()
+            .await?
+            .query_one(
+                "INSERT INTO chat_messages (id, thread_id, seq, role, content, citations, reasoning, model, created_at)
+                 SELECT $1, $2, COALESCE(MAX(seq), 0) + 1, $3, $4, $5, $6, $7, $8
+                 FROM chat_messages WHERE thread_id = $2
+                 RETURNING seq",
+                &[&id, &thread_id, &role, &content, &citations, &reasoning, &model, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.get::<usize, i32>(0usize) as i64)
+    }
+
+    /// Message rows: `(id, seq, role, content, citations, reasoning,
+    /// model, created_at)` ordered by seq.
+    pub async fn chat_messages(&self, thread_id: &str) -> Result<Vec<ChatMessageRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, seq, role, content, citations, reasoning, model, created_at
+                 FROM chat_messages WHERE thread_id=$1 ORDER BY seq",
+                &[&thread_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(chat_msg_row).collect()
+    }
+
+    /// Last `limit` messages in ASC order — the model context prefix.
+    pub async fn chat_history(&self, thread_id: &str, limit: i64) -> Result<Vec<ChatMessageRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, seq, role, content, citations, reasoning, model, created_at
+                 FROM (SELECT * FROM chat_messages WHERE thread_id=$1 ORDER BY seq DESC LIMIT $2)
+                 ORDER BY seq",
+                &[&thread_id, &limit],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(chat_msg_row).collect()
+    }
+
+    /// Persist one tool-call row against its assistant message.
+    pub async fn chat_add_tool_call(&self, call: &ChatToolCallInsert<'_>) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO chat_tool_calls
+                 (message_id, seq, name, arguments, result, status, duration_ms, pos, ref)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &call.message_id,
+                    &(call.seq as i32),
+                    &call.name,
+                    &call.arguments,
+                    &call.result,
+                    &call.status,
+                    &call.duration_ms.map(|v| v as i32),
+                    &call.pos.map(|v| v as i32),
+                    &call.ref_json,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// All tool-call rows of a thread (joined via the message).
+    pub async fn chat_tool_calls(&self, thread_id: &str) -> Result<Vec<ChatToolCallRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT c.seq, c.name, c.arguments, c.status, c.duration_ms,
+                        c.message_id, c.pos, c.ref
+                 FROM chat_tool_calls c JOIN chat_messages m ON m.id = c.message_id
+                 WHERE m.thread_id=$1 ORDER BY c.message_id, c.seq",
+                &[&thread_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push((
+                col::<i32, _>(&r, 0)? as i64,
+                col::<String, _>(&r, 1)?,
+                col::<Option<String>, _>(&r, 2)?,
+                col::<String, _>(&r, 3)?,
+                col::<Option<i32>, _>(&r, 4)?.map(|v| v as i64),
+                col::<String, _>(&r, 5)?,
+                col::<Option<i32>, _>(&r, 6)?.map(|v| v as i64),
+                col::<Option<String>, _>(&r, 7)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Generic runtime-settings kv (JSON blobs under namespaced keys).
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt("SELECT value FROM runtime_settings WHERE key=$1", &[&key])
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| col::<String, _>(&r, 0)).transpose()
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO runtime_settings(key,value) VALUES($1,$2)
+                 ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                &[&key, &value],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Single-row LLM settings (provider endpoint + budgets).
+    pub async fn chat_settings(&self) -> Result<ChatSettingsRow> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT base_url, api_key, model, reasoning_effort, max_steps,
+                        context_tokens, chat_max_tokens, provider_max_tokens
+                 FROM chat_settings WHERE id=1",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut s = row
+            .map(|r| {
+                Ok::<_, Error>(ChatSettingsRow {
+                    base_url: col(&r, 0)?,
+                    api_key: col(&r, 1)?,
+                    model: col(&r, 2)?,
+                    reasoning_effort: col(&r, 3)?,
+                    max_steps: col::<i32, _>(&r, 4)? as i64,
+                    context_tokens: col::<i32, _>(&r, 5)? as i64,
+                    chat_max_tokens: col::<i32, _>(&r, 6)? as i64,
+                    provider_max_tokens: col::<i32, _>(&r, 7)? as i64,
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        // An unconfigured row must not shrink the run budget to
+        // zero — normalize to the agent defaults.
+        if s.max_steps <= 0 {
+            s.max_steps = 12;
+        }
+        if s.context_tokens <= 0 {
+            s.context_tokens = 128_000;
+        }
+        Ok(s)
+    }
+
+    pub async fn chat_put_settings(&self, s: &ChatSettingsRow) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO chat_settings (id, base_url, api_key, model, reasoning_effort,
+                        max_steps, context_tokens, chat_max_tokens, provider_max_tokens)
+                 VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    base_url=EXCLUDED.base_url, api_key=EXCLUDED.api_key,
+                    model=EXCLUDED.model, reasoning_effort=EXCLUDED.reasoning_effort,
+                    max_steps=EXCLUDED.max_steps, context_tokens=EXCLUDED.context_tokens,
+                    chat_max_tokens=EXCLUDED.chat_max_tokens,
+                    provider_max_tokens=EXCLUDED.provider_max_tokens",
+                &[
+                    &s.base_url,
+                    &s.api_key,
+                    &s.model,
+                    &s.reasoning_effort,
+                    &(s.max_steps as i32),
+                    &(s.context_tokens as i32),
+                    &(s.chat_max_tokens as i32),
+                    &(s.provider_max_tokens as i32),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // users / sessions / filters / grants / scope resolution rows
+    // ------------------------------------------------------------------
+
+    pub async fn user_count(&self) -> Result<i64> {
+        let n: i64 = self
+            .conn()
+            .await?
+            .query_one("SELECT COUNT(*) FROM users", &[])
+            .await
+            .map_err(pg_err)?
+            .get(0usize);
+        Ok(n)
+    }
+
+    pub async fn create_user(
+        &self,
+        id: &str,
+        username: &str,
+        pass_hash: &str,
+        role: &str,
+    ) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO users(id, username, pass_hash, role, created_at)
+                 VALUES($1,$2,$3,$4,$5)",
+                &[
+                    &id,
+                    &username,
+                    &pass_hash,
+                    &role,
+                    &chrono::Utc::now().timestamp(),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// `(UserRow, pass_hash)` — the hash never leaves the store layer.
+    pub async fn user_by_username(&self, username: &str) -> Result<Option<(UserRow, String)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT id, username, pass_hash, role, disabled, created_at
+                 FROM users WHERE username=$1",
+                &[&username],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| {
+            Ok((
+                UserRow {
+                    id: col(&r, 0)?,
+                    username: col(&r, 1)?,
+                    role: col(&r, 3)?,
+                    disabled: col::<bool, _>(&r, 4)?,
+                    created_at: col::<i64, _>(&r, 5)?,
+                },
+                col::<String, _>(&r, 2)?,
+            ))
+        })
+        .transpose()
+    }
+
+    pub async fn user_by_id(&self, id: &str) -> Result<Option<UserRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT id, username, role, disabled, created_at FROM users WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| user_row(&r)).transpose()
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<UserRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, username, role, disabled, created_at FROM users ORDER BY username",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        // user_row expects (id, username, role, disabled, created_at)
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(user_row(r)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update_user(
+        &self,
+        id: &str,
+        role: Option<&str>,
+        disabled: Option<bool>,
+        pass_hash: Option<&str>,
+    ) -> Result<()> {
+        let client = self.conn().await?;
+        if let Some(r) = role {
+            client
+                .execute("UPDATE users SET role=$2 WHERE id=$1", &[&id, &r])
+                .await
+                .map_err(pg_err)?;
+        }
+        if let Some(d) = disabled {
+            client
+                .execute("UPDATE users SET disabled=$2 WHERE id=$1", &[&id, &d])
+                .await
+                .map_err(pg_err)?;
+        }
+        if let Some(h) = pass_hash {
+            client
+                .execute("UPDATE users SET pass_hash=$2 WHERE id=$1", &[&id, &h])
+                .await
+                .map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, id: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM users WHERE id=$1", &[&id])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    // --- sessions ------------------------------------------------------
+
+    pub async fn create_session(&self, token: &str, user_id: &str, ttl_secs: i64) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO sessions(token, user_id, created_at, expires_at)
+                 VALUES($1,$2,$3,$4)",
+                &[&token, &user_id, &now, &(now + ttl_secs)],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Token → user (live session, enabled account). Sliding expiry: a
+    /// session older than 24 h gets pushed 30 days forward.
+    pub async fn session_user(&self, token: &str) -> Result<Option<UserRow>> {
+        let now = chrono::Utc::now().timestamp();
+        let client = self.conn().await?;
+        let row = client
+            .query_opt(
+                "SELECT u.id, u.username, u.role, u.disabled, u.created_at, s.expires_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token=$1 AND s.expires_at > $2 AND NOT u.disabled",
+                &[&token, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let user = user_row(&row)?;
+        let exp: i64 = row.get(5usize);
+        if exp - now < 24 * 3600 {
+            let _ = client
+                .execute(
+                    "UPDATE sessions SET expires_at=$2 WHERE token=$1",
+                    &[&token, &(now + 30 * 24 * 3600)],
+                )
+                .await;
+        }
+        Ok(Some(user))
+    }
+
+    // --- api keys ------------------------------------------------------
+
+    /// Persist a service key. Only `key_hash` (SHA-256 of the presented
+    /// secret) is stored — the raw `ragk_…` token is shown once at
+    /// creation and never recoverable.
+    pub async fn create_api_key(
+        &self,
+        id: &str,
+        name: &str,
+        key_hash: &str,
+        prefix: &str,
+        user_id: &str,
+        scope_json: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO api_keys(id, name, key_hash, prefix, user_id, scope_json, created_at)
+                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                &[&id, &name, &key_hash, &prefix, &user_id, &scope_json, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Key hash → (bound user, optional scope JSON). Dead users/keys
+    /// resolve to `None` exactly like expired sessions. `last_used_at`
+    /// updates at most once per minute to keep reads read-mostly.
+    pub async fn api_key_user(&self, key_hash: &str) -> Result<Option<(UserRow, Option<String>)>> {
+        let now = chrono::Utc::now().timestamp();
+        let client = self.conn().await?;
+        let row = client
+            .query_opt(
+                "SELECT u.id, u.username, u.role, u.disabled, u.created_at, k.scope_json, k.last_used_at, k.id
+                 FROM api_keys k JOIN users u ON u.id = k.user_id
+                 WHERE k.key_hash=$1 AND NOT u.disabled",
+                &[&key_hash],
+            )
+            .await
+            .map_err(pg_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let user = user_row(&row)?;
+        let scope: Option<String> = row.get(5usize);
+        let last: Option<i64> = row.get(6usize);
+        let kid: String = row.get(7usize);
+        if last.is_none_or(|t| now - t > 60) {
+            let _ = client
+                .execute(
+                    "UPDATE api_keys SET last_used_at=$2 WHERE id=$1",
+                    &[&kid, &now],
+                )
+                .await;
+        }
+        Ok(Some((user, scope)))
+    }
+
+    /// Everything the admin UI shows — never the hash.
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT k.id, k.name, k.prefix, u.username, k.scope_json, k.created_at, k.last_used_at
+                 FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created_at DESC",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(ApiKeyRow {
+                id: col(&r, 0)?,
+                name: col(&r, 1)?,
+                prefix: col(&r, 2)?,
+                username: col(&r, 3)?,
+                scope_json: col(&r, 4)?,
+                created_at: col::<i64, _>(&r, 5)?,
+                last_used_at: col::<Option<i64>, _>(&r, 6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Hard-delete (revoke) a key; returns whether it existed.
+    pub async fn delete_api_key(&self, id: &str) -> Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute("DELETE FROM api_keys WHERE id=$1", &[&id])
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
+    }
+
+    /// Invalidate every session of a user (e.g. after a password reset).
+    pub async fn delete_user_sessions(&self, user_id: &str) -> Result<usize> {
+        let n = self
+            .conn()
+            .await?
+            .execute("DELETE FROM sessions WHERE user_id=$1", &[&user_id])
+            .await
+            .map_err(pg_err)?;
+        Ok(n as usize)
+    }
+
+    pub async fn delete_session(&self, token: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM sessions WHERE token=$1", &[&token])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn purge_expired_sessions(&self) -> Result<usize> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM sessions WHERE expires_at < $1",
+                &[&chrono::Utc::now().timestamp()],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n as usize)
+    }
+
+    // --- filters --------------------------------------------------------
+
+    pub async fn create_filter(
+        &self,
+        id: &str,
+        name: &str,
+        owner_id: Option<&str>,
+        expr: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO filters(id, name, owner_id, expr, created_at, updated_at)
+                 VALUES($1,$2,$3,$4,$5,$5)",
+                &[&id, &name, &owner_id, &expr, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn update_filter(&self, id: &str, name: &str, expr: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE filters SET name=$2, expr=$3, updated_at=$4 WHERE id=$1",
+                &[&id, &name, &expr, &chrono::Utc::now().timestamp()],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_filter(&self, id: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM filters WHERE id=$1", &[&id])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    // --------------------------------------------------------------
+    // saved searches — full SearchRequest JSON per user
+    // --------------------------------------------------------------
+
+    /// Insert or replace (owner,name) — upsert keeps `created_at` of the
+    /// first save so the list order stays stable.
+    pub async fn save_search(
+        &self,
+        id: &str,
+        owner_id: &str,
+        name: &str,
+        request: &serde_json::Value,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let req = request.to_string();
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO saved_searches(id, owner_id, name, request_json, created_at)
+                 VALUES($1,$2,$3,$4,$5)
+                 ON CONFLICT(owner_id, name)
+                 DO UPDATE SET request_json=EXCLUDED.request_json",
+                &[&id, &owner_id, &name, &req, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// All searches of one user, newest first.
+    pub async fn list_saved_searches(&self, owner_id: &str) -> Result<Vec<SavedSearchRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, owner_id, name, request_json, created_at
+                 FROM saved_searches WHERE owner_id=$1 ORDER BY created_at DESC",
+                &[&owner_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(SavedSearchRow {
+                id: col(&r, 0)?,
+                owner_id: col(&r, 1)?,
+                name: col(&r, 2)?,
+                request_json: col(&r, 3)?,
+                created_at: col::<i64, _>(&r, 4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One row — owner-scoped so a user can never read another's search.
+    pub async fn get_saved_search(
+        &self,
+        id: &str,
+        owner_id: &str,
+    ) -> Result<Option<SavedSearchRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT id, owner_id, name, request_json, created_at
+                 FROM saved_searches WHERE id=$1 AND owner_id=$2",
+                &[&id, &owner_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| {
+            Ok(SavedSearchRow {
+                id: col(&r, 0)?,
+                owner_id: col(&r, 1)?,
+                name: col(&r, 2)?,
+                request_json: col(&r, 3)?,
+                created_at: col::<i64, _>(&r, 4)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Delete one row — returns whether anything was removed (owner-scoped).
+    pub async fn delete_saved_search(&self, id: &str, owner_id: &str) -> Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM saved_searches WHERE id=$1 AND owner_id=$2",
+                &[&id, &owner_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
+    }
+
+    pub async fn get_filter(&self, id: &str) -> Result<Option<FilterRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT id, name, owner_id, expr, created_at, updated_at FROM filters WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| filter_row(&r)).transpose()
+    }
+
+    /// Filters visible to a user: own ones plus any with a grant.
+    /// `uid = None` lists all (admin).
+    pub async fn filters_for_user(&self, uid: Option<&str>) -> Result<Vec<FilterRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT DISTINCT f.id, f.name, f.owner_id, f.expr, f.created_at, f.updated_at
+                 FROM filters f
+                 LEFT JOIN grants g ON g.filter_id = f.id
+                 WHERE $1::text IS NULL OR f.owner_id IS NULL
+                    OR f.owner_id = $1 OR g.user_id = $1
+                 ORDER BY f.name",
+                &[&uid],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(filter_row).collect()
+    }
+
+    pub async fn filters_by_ids(&self, ids: &[String]) -> Result<Vec<FilterRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (1..=ids.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, name, owner_id, expr, created_at, updated_at FROM filters WHERE id IN ({marks})"
+        );
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = ids
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = self
+            .conn()
+            .await?
+            .query(&sql, &params)
+            .await
+            .map_err(pg_err)?;
+        rows.iter().map(filter_row).collect()
+    }
+
+    // --- audit log --------------------------------------------------------
+
+    /// Append an audit row. `kind` distinguishes session vs. `ragk_` key
+    /// callers; `detail` carries redacted context (never secrets).
+    pub async fn audit(
+        &self,
+        actor: &str,
+        kind: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        let mut client = match self.conn().await {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let tx = match client.transaction().await {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let _ = tx
+            .execute(
+                "INSERT INTO audit_log(ts, actor, actor_kind, action, target, detail)
+                 VALUES($1,$2,$3,$4,$5,$6)",
+                &[&now, &actor, &kind, &action, &target, &detail],
+            )
+            .await;
+        // row-cap retention: keep the newest 10k entries
+        let _ = tx
+            .execute(
+                "DELETE FROM audit_log WHERE id NOT IN
+                 (SELECT id FROM audit_log ORDER BY id DESC LIMIT 10000)",
+                &[],
+            )
+            .await;
+        let _ = tx.commit().await;
+    }
+
+    /// Newest-first audit rows, optionally filtered.
+    pub async fn audit_list(
+        &self,
+        action: Option<&str>,
+        actor: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<serde_json::Value>, usize)> {
+        let mut sql = String::from(
+            "SELECT id, ts, actor, actor_kind, action, target, detail FROM audit_log WHERE TRUE",
+        );
+        let mut owned: Vec<String> = Vec::new();
+        if let Some(a) = action {
+            owned.push(a.to_owned());
+        }
+        if let Some(u) = actor {
+            owned.push(u.to_owned());
+        }
+        let nfilters = owned.len();
+        if action.is_some() {
+            sql.push_str(" AND action=$1");
+        }
+        if actor.is_some() {
+            sql.push_str(&format!(" AND actor=${}", nfilters));
+        }
+        let client = self.conn().await?;
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let count_sql = format!("SELECT COUNT(*) FROM ({sql}) AS t");
+        let total: i64 = client
+            .query_one(&count_sql, &params)
+            .await
+            .map_err(pg_err)?
+            .get(0usize);
+        let lim = limit as i64;
+        let off = offset as i64;
+        sql.push_str(&format!(
+            " ORDER BY id DESC LIMIT ${} OFFSET ${}",
+            nfilters + 1,
+            nfilters + 2
+        ));
+        let mut params2: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params;
+        params2.push(&lim);
+        params2.push(&off);
+        let rows = client.query(&sql, &params2).await.map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(serde_json::json!({
+                "id": col::<i64, _>(&r, 0)?, "ts": col::<i64, _>(&r, 1)?,
+                "actor": col::<String, _>(&r, 2)?,
+                "actorKind": col::<String, _>(&r, 3)?,
+                "action": col::<String, _>(&r, 4)?,
+                "target": col::<Option<String>, _>(&r, 5)?,
+                "detail": col::<Option<String>, _>(&r, 6)?,
+            }));
+        }
+        Ok((out, total as usize))
+    }
+
+    // --- grants ---------------------------------------------------------
+
+    /// `(filter_id, mode)` rows granted to a user.
+    pub async fn grants_for_user(&self, user_id: &str) -> Result<Vec<(String, String)>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT filter_id, mode FROM grants WHERE user_id=$1",
+                &[&user_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push((col::<String, _>(&r, 0)?, col::<String, _>(&r, 1)?));
+        }
+        Ok(out)
+    }
+
+    /// Replace a user's grants atomically (`[(filter_id, allow|deny)]`).
+    pub async fn set_grants(&self, user_id: &str, grants: &[(String, String)]) -> Result<()> {
+        let mut client = self.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        tx.execute("DELETE FROM grants WHERE user_id=$1", &[&user_id])
+            .await
+            .map_err(pg_err)?;
+        for (fid, mode) in grants {
+            tx.execute(
+                "INSERT INTO grants(user_id, filter_id, mode) VALUES($1,$2,$3)
+                 ON CONFLICT(user_id, filter_id) DO UPDATE SET mode=EXCLUDED.mode",
+                &[&user_id, fid, mode],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        tx.commit().await.map_err(pg_err)
+    }
+
+    // --- scope resolution rows ------------------------------------------
+
+    /// Every document with the fields the scope evaluator needs —
+    /// resolved against its source (name + fs path/mailbox).
+    pub async fn doc_scope_rows(&self) -> Result<Vec<DocScopeFields>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT d.id, d.source_id, d.path, d.doc_type, d.metadata,
+                        s.name, s.config_json
+                 FROM documents d LEFT JOIN sources s ON s.id = d.source_id",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id: String = r.get(0usize);
+            let sid: String = r.get(1usize);
+            let path: String = r.get(2usize);
+            let dt: String = r.get(3usize);
+            let meta_json: serde_json::Value = r.get(4usize);
+            let sname: Option<String> = r.get(5usize);
+            let scfg: Option<String> = r.get(6usize);
+            let meta: HashMap<String, String> = meta_from_jsonb(&meta_json);
+            let source_path = scfg
+                .as_deref()
+                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+                .map(|cfg| {
+                    if cfg["type"].as_str() == Some("imap") {
+                        format!("imap://{}", cfg["mailbox"].as_str().unwrap_or_default())
+                    } else {
+                        cfg["path"]
+                            .as_str()
+                            .or_else(|| cfg["url"].as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    }
+                })
+                .unwrap_or_default();
+            out.push(DocScopeFields {
+                doc_id: id,
+                source_id: sid,
+                source_name: sname.unwrap_or_default(),
+                source_path,
+                // only real email documents get email predicates — a file
+                // whose metadata happens to carry from/to/subject keys
+                // (e.g. a Paperless correspondent) must never match an
+                // `emailFrom`/`emailSubject` scope; empty strings never
+                // match a non-empty glob
+                email_folder: if dt == "email" {
+                    email_folder_of(
+                        &path,
+                        meta.get("folder").map(String::as_str).unwrap_or_default(),
+                    )
+                } else {
+                    String::new()
+                },
+                email_from: if dt == "email" {
+                    meta.get("from").cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                email_to: if dt == "email" {
+                    meta.get("to").cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                email_subject: if dt == "email" {
+                    meta.get("subject").cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                meta: meta.into_iter().collect(),
+                path,
+                doc_type: dt,
+            });
+        }
+        Ok(out)
+    }
+
+    /// chunk id → owning document id, for candidate-level filtering.
+    pub async fn doc_ids_for_chunks(
+        &self,
+        ids: &[ragnarok_core::ChunkId],
+    ) -> Result<HashMap<ragnarok_core::ChunkId, String>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let marks = (1..=ids.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, document_id FROM chunks WHERE id IN ({marks})");
+        let owned: Vec<String> = ids.iter().map(|c| c.to_string()).collect();
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = owned
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = self
+            .conn()
+            .await?
+            .query(&sql, &params)
+            .await
+            .map_err(pg_err)?;
+        let mut out = HashMap::new();
+        for r in &rows {
+            let cid: String = r.get(0usize);
+            let did: String = r.get(1usize);
+            if let Ok(u) = uuid::Uuid::parse_str(&cid) {
+                out.insert(ragnarok_core::ChunkId::from_uuid(u), did);
+            }
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ sqlite-only surface
+
+    /// sqlite `VACUUM INTO` has no postgres equivalent — backups are
+    /// `pg_dump` (S8 redesigns this properly). Kept so call sites compile.
+    pub async fn backup_to(&self, _dest: &std::path::Path) -> Result<()> {
+        Err(Error::Config(
+            "postgres backups are not VACUUM INTO — see ticket S8 (pg_dump-based backup)".into(),
+        ))
+    }
+
+    /// sqlite-only compatibility shim: returns the sqlite path marker.
+    /// Postgres has no single file — callers must not rely on this.
+    pub fn path(&self) -> &std::path::Path {
+        std::path::Path::new(":memory:")
+    }
+}
+
+/// `row_to_record` variant for JOINed result sets where document columns
+/// start at `off` (get_chunk_with_doc).
+fn row_to_record_offset(r: &Row, off: usize) -> Result<DocumentRecord> {
+    let meta: serde_json::Value = r.get(off + 9);
+    Ok(DocumentRecord {
+        id: col::<String, _>(r, off)?.parse().unwrap_or_default(),
+        source_id: SourceId::from(col::<String, _>(r, off + 1)?),
+        path: col(r, off + 2)?,
+        hash: col(r, off + 3)?,
+        doc_type: doc_type_parse(&col::<String, _>(r, off + 4)?),
+        size: col::<i64, _>(r, off + 5)? as u64,
+        modified: col::<Option<i64>, _>(r, off + 6)?.map(unix_to_dt),
+        indexed_at: unix_to_dt(col::<i64, _>(r, off + 7)?),
+        chunk_count: col::<i32, _>(r, off + 8)? as u32,
+        metadata: meta_from_jsonb(&meta),
+    })
+}
