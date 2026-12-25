@@ -283,6 +283,11 @@ cd crates/ragnarok-ui/frontend && npx ng test --watch=false
 # spawns its own daemon on :7980 with a throwaway data dir)
 cd crates/ragnarok-ui/frontend && npx playwright test
 # PW_CHROME_PATH=/usr/bin/chromium overrides the Chrome binary
+
+# compose stack (postgres+qdrant+ragnarok) / deps-only for local dev
+# (see docs/deployment.md)
+docker compose up -d --build
+docker compose -f docker-compose.yml -f compose.dev.yml up -d postgres qdrant
 ```
 
 ## CLI

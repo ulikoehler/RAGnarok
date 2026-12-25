@@ -1,9 +1,11 @@
 # RAGnarök
 
-Privacy-first, embedded, high-performance hybrid vector-search & RAG engine.
-Everything runs locally: one Rust daemon with an embedded SQLite index,
-in-process inference, a REST/WebSocket API and an embedded Angular UI —
-no external services required.
+Privacy-first, high-performance hybrid vector-search & RAG engine.
+Everything runs locally: one Rust daemon with in-process inference, a
+REST/WebSocket API and an embedded Angular UI. Metadata lives in
+PostgreSQL and vectors in Qdrant — `docker compose up` brings up the
+whole three-service stack; see [docs/deployment.md](docs/deployment.md)
+for bare-metal and configuration details.
 
 ## Highlights
 
@@ -29,17 +31,17 @@ no external services required.
 
 ## Quick start
 
-### Docker (recommended)
+### Docker Compose (recommended)
 
 ```bash
-docker build -t ragnarok .
-docker run -d -p 7878:7878 -v ragnarok-data:/data \
-    -v /path/to/documents:/docs:ro --name ragnarok ragnarok
-# or: docker compose up -d
+docker compose up -d --build
 ```
 
-Open <http://localhost:7878>. The bootstrap admin password is printed to
-the container log on first start. Put TLS in front via your reverse proxy.
+Brings up `ragnarok` + `postgres` + `qdrant` (digest-pinned). Open
+<http://localhost:7878> — the bootstrap admin password is printed once
+to the container log. The compose credentials are public dev defaults;
+change `POSTGRES_PASSWORD` for anything beyond local evaluation. Put TLS
+in front via your reverse proxy.
 
 ### From source
 
@@ -49,6 +51,12 @@ cd crates/ragnarok-ui/frontend && npm install && npm run build && cd ../../..
 
 # backend (embeds the UI assets)
 cargo build --release
+
+# dependencies: either your own postgres≥16 + qdrant≥1.20, or the
+# containerized ones (see docs/deployment.md):
+docker compose -f docker-compose.yml -f compose.dev.yml up -d postgres qdrant
+RAGNAROK_PG_URL=postgres://ragnarok:ragnarok-dev@127.0.0.1:5432/ragnarok \
+RAGNAROK_QDRANT_URL=http://127.0.0.1:6334 \
 ./target/release/ragnarok serve --bind 0.0.0.0:7878 --data-dir ./data
 ```
 
@@ -77,7 +85,18 @@ invalidates every session of that user. Without `--password` it uses
 `config.toml` (default `~/.config/ragnarok/config.toml`):
 
 ```toml
-data_dir = "~/.local/share/ragnarok"   # ragnarok.db, vectorstore, models
+data_dir = "~/.local/share/ragnarok"   # config.toml, models, backups
+
+# Storage backends — RAGNAROK_PG_URL / RAGNAROK_QDRANT_URL env vars are
+# the fallback; a value set here in config.toml wins over env. postgres
+# is opt-in (absent = SQLite at data_dir/ragnarok.db); qdrant is required.
+[storage.postgres]
+# url = "postgres://user:pass@host:5432/ragnarok"  # never logged
+# pool_size = 8
+
+[storage.qdrant]
+# url = "http://127.0.0.1:6334"   # gRPC (REST is 6333)
+# collection = "chunks"
 
 [server]
 bind = "127.0.0.1:7878"                # put a TLS proxy in front for LAN use
@@ -150,10 +169,10 @@ enforced per request.
 
 ```
 Angular SPA (embedded)        REST/WS ──► axum server
-                                      ├── SearchEngine ──► SQLite (metadata,
-                                      │     ├ dense        FTS5, blobs, audit)
-                                      │     ├ sparse    ──► VectorEngine (disk)
-                                      │     └ colbert
+                                      ├── SearchEngine ──► PostgreSQL
+                                      │     ├ dense        (metadata) +
+                                      │     ├ sparse        Qdrant server
+                                      │     └ colbert       (vectors)
                                       ├── IngestPipeline ──► parsers, chunker,
                                       │     OCR, remote fetchers, watcher
                                       └── backpressure/resource monitor
@@ -178,7 +197,11 @@ Rebuilt frontend assets are embedded at compile time — rebuild the UI then
 
 ## Backup
 
-`POST /api/v1/admin/backup` snapshots the entire index database
-(documents, chunks, blobs, users, sessions) into `data_dir/backups/`
-via `VACUUM INTO` — consistent while running. Vectors are a derived index;
-rebuild them with `POST /api/v1/admin/reindex` after a restore.
+With the SQLite metadata backend, `POST /api/v1/admin/backup` snapshots
+the index database (documents, chunks, blobs, users, sessions) into
+`data_dir/backups/` via `VACUUM INTO` — consistent while running. With
+postgres, use `pg_dump` (the admin endpoint refuses until the S8 backup
+redesign) and snapshot the `pg-data`/`qdrant-data` volumes for vectors —
+they are a derived index and can be rebuilt with
+`POST /api/v1/admin/reindex` after a restore. See
+[docs/deployment.md](docs/deployment.md).

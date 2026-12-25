@@ -32,6 +32,8 @@ COPY crates/ragnarok-resource/Cargo.toml crates/ragnarok-resource/Cargo.toml
 COPY crates/ragnarok-server/Cargo.toml crates/ragnarok-server/Cargo.toml
 COPY crates/ragnarok-store/Cargo.toml crates/ragnarok-store/Cargo.toml
 COPY crates/ragnarok-ui/Cargo.toml crates/ragnarok-ui/Cargo.toml
+# build.rs emits the $ORIGIN rpath that resolves libwebgpu_dawn.so
+COPY build.rs ./build.rs
 COPY src ./src
 COPY crates ./crates
 # overwrite any stale/copy-ignored assets with the real production build
