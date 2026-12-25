@@ -1,7 +1,7 @@
 //! Multi-user authentication and authorization.
 //!
 //! * Passwords are hashed with **argon2id** (PHC string) — the hash never
-//!   leaves [`MetadataDb`]; `UserRow` carries no secret material.
+//!   leaves [`SqliteMetadataDb`]; `UserRow` carries no secret material.
 //! * Sessions are opaque bearer tokens (`Authorization: Bearer …` or a
 //!   `?token=` query param for transports that cannot set headers, i.e.
 //!   WebSocket/EventSource) with sliding expiry.
@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ragnarok_core::{Error, Result};
 use ragnarok_store::metadata::UserRow;
-use ragnarok_store::MetadataDb;
+use ragnarok_store::SqliteMetadataDb;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -54,7 +54,7 @@ fn new_token() -> String {
 /// First-boot: with zero users, create `admin` so the daemon is usable.
 /// `RAGNAROK_ADMIN_PASSWORD` wins; otherwise a random password is
 /// generated and logged exactly once.
-pub fn bootstrap_admin(meta: &MetadataDb) -> Result<()> {
+pub fn bootstrap_admin(meta: &SqliteMetadataDb) -> Result<()> {
     if meta.user_count()? > 0 {
         return Ok(());
     }

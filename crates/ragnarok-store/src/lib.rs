@@ -8,7 +8,7 @@
 //! * `colbert` — 128-dim multi-vector, MaxSim comparator, no HNSW (m=0)
 //! * `lexical` — sparse index, persisted on disk
 //!
-//! [`MetadataDb`] (SQLite) tracks files, chunks, offsets and IMAP sync state.
+//! [`SqliteMetadataDb`] (SQLite) tracks files, chunks, offsets and IMAP sync state.
 //! [`SearchEngine`] fuses the three representations via Reciprocal Rank
 //! Fusion and rescores with ColBERT MaxSim.
 
@@ -20,7 +20,7 @@ pub mod scope;
 pub mod vector;
 
 pub use engine::{EngineStats, SearchEngine};
-pub use metadata::{DocumentListFilter, MetadataDb};
+pub use metadata::{DocumentListFilter, SqliteMetadataDb};
 pub use pg::Pg;
 pub use scope::{resolve_permitted, user_permitted};
 pub use vector::{maxsim, reciprocal_rank_fusion, ScoredPoint, VectorEngine};

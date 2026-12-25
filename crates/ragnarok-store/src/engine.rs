@@ -1,4 +1,4 @@
-use crate::metadata::MetadataDb;
+use crate::metadata::SqliteMetadataDb;
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
@@ -32,7 +32,7 @@ pub struct EngineStats {
 /// ```
 pub struct SearchEngine {
     pub vectors: VectorEngine,
-    pub meta: Arc<MetadataDb>,
+    pub meta: Arc<SqliteMetadataDb>,
     embedder: Arc<dyn Embedder>,
     /// Cross-encoder rerank stage — absent on hashing builds unless one
     /// is attached explicitly (`with_reranker`).
@@ -45,7 +45,7 @@ const RESCORE_FACTOR: usize = 4;
 const RESCORE_MIN: usize = 32;
 
 impl SearchEngine {
-    pub fn new(vectors: VectorEngine, meta: Arc<MetadataDb>, embedder: Arc<dyn Embedder>) -> Self {
+    pub fn new(vectors: VectorEngine, meta: Arc<SqliteMetadataDb>, embedder: Arc<dyn Embedder>) -> Self {
         SearchEngine {
             vectors,
             meta,
@@ -89,7 +89,7 @@ impl SearchEngine {
         dense_dim: usize,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
-        let meta = Arc::new(MetadataDb::open(&data_dir.join("ragnarok.db"))?);
+        let meta = Arc::new(SqliteMetadataDb::open(&data_dir.join("ragnarok.db"))?);
         // the store's dense dimension is model-bound — refuse to open a
         // store built for a different model dim instead of corrupting it
         match meta.get_setting("vector_dim") {

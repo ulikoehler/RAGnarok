@@ -57,7 +57,7 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataDb, SearchEngine, VectorEngine};
+    use ragnarok_store::{SqliteMetadataDb, SearchEngine, VectorEngine};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -66,7 +66,7 @@ mod tests {
     #[tokio::test]
     async fn ws_pushes_stats_and_events() {
         let dir = tempfile::tempdir().unwrap();
-        let meta = Arc::new(MetadataDb::open(&dir.path().join("m.db")).unwrap());
+        let meta = Arc::new(SqliteMetadataDb::open(&dir.path().join("m.db")).unwrap());
         let vectors = VectorEngine::open(&dir.path().join("v"), 1024).unwrap();
         let embedder = Arc::new(HashingEmbedder::default());
         let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));

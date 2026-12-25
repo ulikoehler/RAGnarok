@@ -9,7 +9,7 @@
 //! * **request scope** — an ad-hoc [`ScopeFilter`] the caller sends (or
 //!   resolves from a stored filter id); it can only *narrow*, never widen.
 //!
-//! Resolution scans `documents` once via [`MetadataDb::doc_scope_rows`]
+//! Resolution scans `documents` once via [`SqliteMetadataDb::doc_scope_rows`]
 //! and compiles every glob exactly once — a 100k-row scan with a handful
 //! of predicates is a few ms.
 
@@ -17,12 +17,12 @@ use ragnarok_core::scope::{CompiledFilter, Permitted, ScopeFilter};
 use ragnarok_core::{Error, Result};
 use std::collections::HashSet;
 
-use crate::metadata::MetadataDb;
+use crate::metadata::SqliteMetadataDb;
 
 /// Resolve an ad-hoc `ScopeFilter` against the archive: docs matching
 /// `include AND NOT exclude` become the whitelist; if the filter has no
 /// include at all the base stays unrestricted (exclude → blacklist).
-pub fn resolve_permitted(meta: &MetadataDb, filter: &ScopeFilter) -> Result<Permitted> {
+pub fn resolve_permitted(meta: &SqliteMetadataDb, filter: &ScopeFilter) -> Result<Permitted> {
     if filter.is_unrestricted() {
         return Ok(Permitted::all());
     }
@@ -34,7 +34,7 @@ pub fn resolve_permitted(meta: &MetadataDb, filter: &ScopeFilter) -> Result<Perm
 
 /// One compiled filter over the doc table.
 fn resolve_compiled(
-    meta: &MetadataDb,
+    meta: &SqliteMetadataDb,
     compiled: &CompiledFilter,
     whitelist: bool,
 ) -> Result<Permitted> {
@@ -62,7 +62,7 @@ fn resolve_compiled(
 ///
 /// `allowed(doc) = (noAllows || any(allow_filter.matches(doc)))
 ///                && !any(deny_filter.matches(doc))`
-pub fn user_permitted(meta: &MetadataDb, user_id: &str, is_admin: bool) -> Result<Permitted> {
+pub fn user_permitted(meta: &SqliteMetadataDb, user_id: &str, is_admin: bool) -> Result<Permitted> {
     if is_admin {
         return Ok(Permitted::all());
     }
@@ -114,7 +114,7 @@ pub fn user_permitted(meta: &MetadataDb, user_id: &str, is_admin: bool) -> Resul
 
 /// Docs a user may list/read — `Permitted` in evaluation form for
 /// `list_documents`/`read_document` paths.
-impl MetadataDb {
+impl SqliteMetadataDb {
     /// Convenience: resolve the effective scope for `(user, request)`
     /// pairs — request may carry a `filterId` or an inline expression.
     pub fn effective_scope(
@@ -134,17 +134,17 @@ impl MetadataDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::MetadataDb;
+    use crate::metadata::SqliteMetadataDb;
     use ragnarok_core::{DocType, DocumentId, DocumentRecord, SourceConfig, SourceId};
     use serde_json::json;
     use std::collections::HashMap;
 
-    fn db() -> MetadataDb {
-        MetadataDb::in_memory().unwrap()
+    fn db() -> SqliteMetadataDb {
+        SqliteMetadataDb::in_memory().unwrap()
     }
 
     fn doc(
-        db: &MetadataDb,
+        db: &SqliteMetadataDb,
         src: &SourceId,
         path: &str,
         dt: DocType,
@@ -170,7 +170,7 @@ mod tests {
         rec.id
     }
 
-    fn src_fs(db: &MetadataDb, id: &str, path: &str) -> SourceId {
+    fn src_fs(db: &SqliteMetadataDb, id: &str, path: &str) -> SourceId {
         let src = ragnarok_core::Source::new(
             id.to_string(),
             SourceConfig::FileSystem {

@@ -281,7 +281,7 @@ async fn build_embedder(
             let mut remembered_death: Option<String> = None;
             if provider.eq_ignore_ascii_case("auto") {
                 if let Ok(meta) =
-                    ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
+                    ragnarok_store::SqliteMetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
                 {
                     if let Ok(Some(reason)) = meta.get_setting("gpu_dead") {
                         tracing::warn!(
@@ -351,7 +351,7 @@ async fn build_embedder(
                     std::env::var(&var).ok().filter(|v| !v.is_empty())
                 })
                 .or_else(|| {
-                    ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
+                    ragnarok_store::SqliteMetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
                         .ok()
                         .and_then(|m| m.get_setting("remote_embed_key").ok().flatten())
                         .filter(|v| !v.is_empty())
@@ -662,7 +662,7 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
 /// under a new source id and leave the old runs' docs orphaned (dedup and
 /// the delete sweep are per-source).
 fn matching_source(
-    meta: &ragnarok_store::MetadataDb,
+    meta: &ragnarok_store::SqliteMetadataDb,
     name: &str,
     path: &Path,
 ) -> Result<Option<Source>> {
@@ -917,7 +917,7 @@ async fn benchmark(
         // which models are even allowed to try the GPU; a persisted
         // death marker vetoes all of them
         let gpu = ragnarok_inference::gpu_probe::device_local_budget();
-        let mut dead_reason = ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
+        let mut dead_reason = ragnarok_store::SqliteMetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
             .ok()
             .and_then(|m| m.get_setting("gpu_dead").ok().flatten());
         match &gpu {
@@ -1386,7 +1386,7 @@ async fn sources(cfg: RagnarokConfig) -> Result<()> {
 /// `ragnarok passwd <user>`: reset a password directly on the metadata
 /// store — no engine/model bootstrap, works while the daemon is stopped.
 fn passwd(username: &str, password: Option<String>, cfg: &RagnarokConfig) -> Result<()> {
-    let meta = ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))?;
+    let meta = ragnarok_store::SqliteMetadataDb::open(&cfg.data_dir.join("ragnarok.db"))?;
     let Some((user, _)) = meta.user_by_username(username)? else {
         let known = meta
             .list_users()?

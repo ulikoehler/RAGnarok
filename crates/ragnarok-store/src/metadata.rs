@@ -16,13 +16,13 @@ pub type ChatThreadRow = (String, String, i64, i64, bool, bool, i64, Option<Stri
 /// — one `chat_messages` row.
 pub type ChatMessageRow = (String, i64, String, String, String, String, String, i64);
 
-pub struct MetadataDb {
+pub struct SqliteMetadataDb {
     conn: Mutex<Connection>,
     /// Filesystem path of the database file (`:memory:` for tests).
     path: std::path::PathBuf,
 }
 
-/// Filter for [`MetadataDb::list_documents_filtered`] — the `/documents`
+/// Filter for [`SqliteMetadataDb::list_documents_filtered`] — the `/documents`
 /// browsing API. `sort` is an allowlist column name (`path`,
 /// `indexed_at`, `modified`, `size`, `doc_type`).
 #[derive(Debug, Default)]
@@ -63,7 +63,7 @@ fn doc_type_parse(s: &str) -> DocType {
     serde_json::from_str(&format!("\"{s}\"")).unwrap_or(DocType::Unknown)
 }
 
-impl MetadataDb {
+impl SqliteMetadataDb {
     /// Open (and migrate) the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(p) = path.parent() {
@@ -71,7 +71,7 @@ impl MetadataDb {
         }
         let conn = Connection::open(path)
             .map_err(|e| Error::Metadata(format!("open {}: {e}", path.display())))?;
-        let db = MetadataDb {
+        let db = SqliteMetadataDb {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
         };
@@ -83,7 +83,7 @@ impl MetadataDb {
     pub fn in_memory() -> Result<Self> {
         let conn =
             Connection::open_in_memory().map_err(|e| Error::Metadata(format!("open mem: {e}")))?;
-        let db = MetadataDb {
+        let db = SqliteMetadataDb {
             conn: Mutex::new(conn),
             path: std::path::PathBuf::from(":memory:"),
         };
@@ -2360,7 +2360,7 @@ mod tests {
 
     #[test]
     fn api_keys_crud_and_lookup() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         db.create_user("u1", "bot-owner", "h", "admin").unwrap();
         assert!(db.api_key_user("deadbeef").unwrap().is_none());
 
@@ -2396,7 +2396,7 @@ mod tests {
 
     #[test]
     fn sources_crud() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         db.upsert_source(&s).unwrap();
         let list = db.list_sources().unwrap();
@@ -2409,7 +2409,7 @@ mod tests {
 
     #[test]
     fn document_lifecycle() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         let rec = record(&s, "/tmp/docs/a.pdf");
         db.upsert_document(&rec).unwrap();
@@ -2458,7 +2458,7 @@ mod tests {
 
     #[test]
     fn upsert_updates_existing() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         let mut rec = record(&s, "/x.txt");
         db.upsert_document(&rec).unwrap();
@@ -2473,7 +2473,7 @@ mod tests {
 
     #[test]
     fn blob_roundtrip() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         let rec = record(&s, "imap://INBOX/1.eml");
         db.upsert_document(&rec).unwrap();
@@ -2492,19 +2492,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.db");
         {
-            let db = MetadataDb::open(&path).unwrap();
+            let db = SqliteMetadataDb::open(&path).unwrap();
             let s = source();
             db.upsert_source(&s).unwrap();
             db.upsert_document(&record(&s, "/x.txt")).unwrap();
         }
-        let db = MetadataDb::open(&path).unwrap();
+        let db = SqliteMetadataDb::open(&path).unwrap();
         assert_eq!(db.doc_count().unwrap(), 1);
         assert_eq!(db.list_sources().unwrap().len(), 1);
     }
 
     #[test]
     fn line_range_roundtrip() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         let rec = record(&s, "/x.txt");
         db.upsert_document(&rec).unwrap();
@@ -2526,7 +2526,7 @@ mod tests {
 
     #[test]
     fn imap_state_roundtrip() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let src = ragnarok_core::SourceId::from("src-imap");
         assert!(db.imap_get(&src, "INBOX").unwrap().is_none());
         db.imap_update(&src, "INBOX", 777, 42).unwrap();
@@ -2540,7 +2540,7 @@ mod tests {
 
     #[test]
     fn list_documents_filtered() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         db.upsert_document(&record(&s, "/a")).unwrap();
         db.upsert_document(&record(&s, "/b")).unwrap();
@@ -2568,7 +2568,7 @@ mod tests {
 
     #[test]
     fn list_documents_filtered_queries() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         let mut a = record(&s, "/docs/alpha-report.pdf");
         a.doc_type = DocType::Pdf;
@@ -2673,7 +2673,7 @@ mod tests {
     /// a stale row would answer searches for deleted content.
     #[test]
     fn fts_stays_in_sync_on_replace_and_delete() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         db.upsert_source(&s).unwrap();
         let rec = record(&s, "/doc.txt");
@@ -2698,7 +2698,7 @@ mod tests {
     /// one-char terms are filtered, embedded quotes can't break syntax.
     #[test]
     fn lexical_search_edges() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         let s = source();
         db.upsert_source(&s).unwrap();
         let rec = record(&s, "/doc.txt");
@@ -2731,7 +2731,7 @@ mod tests {
     /// Sessions: valid → user row; expired → gone; disabled user → gone.
     #[test]
     fn session_lifecycle() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         db.create_user("u1", "alice", "x", "user").unwrap();
         db.create_session("tok1", "u1", 3600).unwrap();
         assert_eq!(db.session_user("tok1").unwrap().unwrap().username, "alice");
@@ -2747,7 +2747,7 @@ mod tests {
     /// Grants replace wholesale — re-set must not append.
     #[test]
     fn grants_replace_semantics() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         db.create_user("u1", "alice", "x", "user").unwrap();
         db.create_filter("f1", "one", Some("u1"), "{}").unwrap();
         db.create_filter("f2", "two", Some("u1"), "{}").unwrap();
@@ -2764,7 +2764,7 @@ mod tests {
     /// counts independently of limit, offsets page correctly.
     #[test]
     fn audit_query_shape() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         db.audit("alice", "session", "login", None, None);
         db.audit("alice", "session", "search", None, Some("q1"));
         db.audit("bob", "apikey", "search", None, Some("q2"));
@@ -2793,7 +2793,7 @@ mod tests {
     /// keys untouched.
     #[test]
     fn runtime_settings_kv() {
-        let db = MetadataDb::in_memory().unwrap();
+        let db = SqliteMetadataDb::in_memory().unwrap();
         assert!(db.get_setting("rt").unwrap().is_none());
         db.set_setting("rt", "{\"a\":1}").unwrap();
         db.set_setting("rt", "{\"a\":2}").unwrap();

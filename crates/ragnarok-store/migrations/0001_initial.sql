@@ -1,9 +1,12 @@
 -- v3 initial schema: system of record on PostgreSQL.
--- Ported from the sqlite schema (metadata.rs migrate()) with deliberate
--- changes: JSONB for JSON columns, BOOLEAN for flags, BYTEA for blobs,
--- IDENTITY primary key for audit_log, composite PK for grants, surrogate
--- key for chat_tool_calls. No chunks_fts — lexical retrieval is epic R1.
+-- Ported from the sqlite schema (metadata.rs migrate() incl. its ALTER
+-- patches) with deliberate changes: documents.metadata JSONB (scope
+-- predicates become indexable later), BOOLEAN flags, BYTEA blobs,
+-- IDENTITY PKs, composite PK for grants, surrogate key for
+-- chat_tool_calls. No chunks_fts — lexical retrieval is epic R1.
 -- Timestamps stay BIGINT unix seconds (app-level convention preserved).
+-- Other JSON payloads (citations, expr, scope_json, request_json)
+-- stay TEXT: they round-trip as opaque strings at the API boundary.
 
 CREATE TABLE _schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -41,7 +44,7 @@ CREATE INDEX idx_chunks_doc ON chunks(document_id);
 CREATE TABLE sources (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    config JSONB NOT NULL
+    config_json TEXT NOT NULL
 );
 
 CREATE TABLE imap_state (
@@ -62,7 +65,15 @@ CREATE TABLE chat_threads (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     running BOOLEAN NOT NULL DEFAULT false,
-    last_beat BIGINT NOT NULL DEFAULT 0
+    last_beat BIGINT NOT NULL DEFAULT 0,
+    pending_state TEXT,
+    live_state TEXT,
+    todos TEXT NOT NULL DEFAULT '[]',
+    cancel_requested BOOLEAN NOT NULL DEFAULT false,
+    steer_queue TEXT NOT NULL DEFAULT '[]',
+    model TEXT,
+    reasoning_effort TEXT,
+    user_id TEXT
 );
 
 CREATE TABLE chat_messages (
@@ -71,7 +82,9 @@ CREATE TABLE chat_messages (
     seq INTEGER NOT NULL,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
-    citations JSONB NOT NULL DEFAULT '[]'::jsonb,
+    citations TEXT NOT NULL DEFAULT '[]',
+    reasoning TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
     created_at BIGINT NOT NULL,
     UNIQUE(thread_id, seq)
 );
@@ -130,7 +143,7 @@ CREATE TABLE filters (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     owner_id TEXT REFERENCES users(id) ON DELETE CASCADE,
-    expr JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expr TEXT NOT NULL DEFAULT '{}',
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     UNIQUE(owner_id, name)
@@ -150,7 +163,7 @@ CREATE TABLE api_keys (
     key_hash TEXT NOT NULL UNIQUE,
     prefix TEXT NOT NULL,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    scope JSONB,
+    scope_json TEXT,
     created_at BIGINT NOT NULL,
     last_used_at BIGINT
 );
@@ -171,7 +184,7 @@ CREATE TABLE saved_searches (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    request JSONB NOT NULL,
+    request_json TEXT NOT NULL,
     created_at BIGINT NOT NULL,
     UNIQUE(owner_id, name)
 );

@@ -212,14 +212,14 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataDb, SearchEngine, VectorEngine};
+    use ragnarok_store::{SqliteMetadataDb, SearchEngine, VectorEngine};
     use std::path::Path;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     pub(crate) async fn app(dir: &Path) -> (Arc<AppState>, Router, CancellationToken) {
-        let meta = Arc::new(MetadataDb::open(&dir.join("m.db")).unwrap());
+        let meta = Arc::new(SqliteMetadataDb::open(&dir.join("m.db")).unwrap());
         let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
         let embedder = Arc::new(HashingEmbedder::default());
         let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(v2["ocr_enabled"], false);
         assert_eq!(v2["base_permits"], 2);
         // persisted blob survives — reload through meta
-        let meta = ragnarok_store::MetadataDb::open(&dir.path().join("m.db")).unwrap();
+        let meta = ragnarok_store::SqliteMetadataDb::open(&dir.path().join("m.db")).unwrap();
         let blob = meta.get_setting("runtime").unwrap().unwrap();
         assert!(blob.contains("\"chunk_max_tokens\":300"));
 
@@ -405,7 +405,7 @@ mod tests {
         assert!(name.starts_with("ragnarok-backup-"));
 
         // the snapshot is a valid, queryable SQLite file
-        let snap = MetadataDb::open(&dir.path().join("backups").join(&name)).unwrap();
+        let snap = SqliteMetadataDb::open(&dir.path().join("backups").join(&name)).unwrap();
         assert!(snap.doc_count().unwrap() >= 1);
 
         // list

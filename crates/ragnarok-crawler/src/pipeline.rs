@@ -1090,11 +1090,11 @@ mod tests {
     use super::*;
     use ragnarok_core::{CrawlerConfig, DocType, ResourceConfig};
     use ragnarok_inference::HashingEmbedder;
-    use ragnarok_store::{MetadataDb, VectorEngine};
+    use ragnarok_store::{SqliteMetadataDb, VectorEngine};
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
-        let meta = Arc::new(MetadataDb::open(&dir.join("m.db")).unwrap());
+        let meta = Arc::new(SqliteMetadataDb::open(&dir.join("m.db")).unwrap());
         let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
         let embedder = Arc::new(HashingEmbedder::default());
         let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));

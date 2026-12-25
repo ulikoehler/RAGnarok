@@ -9,7 +9,7 @@ use axum::Json;
 use ragnarok_core::scope::{Permitted, ScopeFilter};
 use ragnarok_core::{DocumentId, Error, SearchRequest, Source, SourceConfig, SystemStats};
 use ragnarok_store::metadata::UserRow;
-use ragnarok_store::MetadataDb;
+use ragnarok_store::SqliteMetadataDb;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -258,7 +258,7 @@ pub async fn set_source_poll(
 /// an API key (`SessionAuth.1`); `filterId` must be a filter the user
 /// owns or was granted; unknown/inaccessible ids are a 400.
 pub fn effective_search_scope(
-    meta: &MetadataDb,
+    meta: &SqliteMetadataDb,
     user: &UserRow,
     key_scope: Option<&str>,
     filter_id: Option<&str>,
