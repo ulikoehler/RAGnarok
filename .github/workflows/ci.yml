@@ -20,6 +20,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps (OCR parser)
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
+      - name: Cache test service binaries (postgres + qdrant)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ragnarok-testsupport
+          key: testbins-${{ hashFiles('Cargo.lock') }}
+          restore-keys: testbins-
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
