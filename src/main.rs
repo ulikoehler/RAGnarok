@@ -529,6 +529,7 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         meta.clone(),
         embedder.clone(),
         embedder.dense_dim(),
+        &cfg.storage.qdrant_config(),
     )
     .await?;
     // a canary-time GPU death is already settled — persist it now instead
@@ -668,7 +669,7 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
         }
     })
     .await;
-    let _ = rt.engine.snapshot();
+    let _ = rt.engine.snapshot().await;
     let _ = config_path; // (kept for future hot-reload)
     res?;
     Ok(())
@@ -747,7 +748,7 @@ async fn index(path: PathBuf, name: String, watch: bool, cfg: RagnarokConfig) ->
     let _ = task.await;
     reporter.abort();
     eprintln!();
-    rt.engine.snapshot()?;
+    rt.engine.snapshot().await?;
     println!("indexed — {}", rt.engine.stats().await?.documents);
     Ok(())
 }
@@ -821,7 +822,7 @@ async fn digest(
             .await;
         reporter.abort();
         eprintln!();
-        rt.engine.snapshot()?;
+        rt.engine.snapshot().await?;
         return Ok(());
     }
 
@@ -836,7 +837,7 @@ async fn digest(
         .find(|s| s.source_id == source.id)
         .map(|s| (s.files_total, s.files_indexed, s.last_error))
         .unwrap_or((0, 0, None));
-    rt.engine.snapshot()?;
+    rt.engine.snapshot().await?;
     let failed = total.saturating_sub(in_index);
     println!(
         "digested {fresh} new/changed — {in_index}/{total} messages in index ({failed} failed) — {} docs total",

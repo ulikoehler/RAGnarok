@@ -33,6 +33,7 @@ hex.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+ragnarok-testsupport = { path = "../ragnarok-testsupport" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 http-body-util = "0.1"
 tokio-tungstenite = "0.29"

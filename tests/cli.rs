@@ -9,6 +9,48 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ragnarok"))
 }
 
+/// gRPC URL of the shared test qdrant (S1 harness), spawned once per
+/// test binary. Only tests that boot the engine pay for the spawn.
+fn qdrant_url() -> String {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { ragnarok_testsupport::qdrant().await.grpc_url().to_string() })
+    })
+    .clone()
+}
+
+/// `bin()` + the qdrant env override — for subcommands that open the
+/// vector engine.
+fn bin_engine() -> Command {
+    let mut c = bin();
+    c.env("RAGNAROK_QDRANT_URL", qdrant_url());
+    c
+}
+
+/// Unique qdrant collection name derived from the tempdir name — keeps
+/// concurrently-running CLI tests isolated on the shared server.
+fn collection_name(data: &tempfile::TempDir) -> String {
+    let raw = data
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!("cli_{raw}")
+}
+
 /// Write a minimal isolated config (`data_dir` + hashing backend) and
 /// return its path as a String for `--config`. Without this, bare
 /// `--data-dir` runs fall back to the real `~/.config/ragnarok/config.toml`
@@ -19,8 +61,9 @@ fn iso_cfg(data: &tempfile::TempDir) -> String {
     std::fs::write(
         &p,
         format!(
-            "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n",
-            data.path().display()
+            "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n[storage.qdrant]\ncollection = \"{}\"\n",
+            data.path().display(),
+            collection_name(data)
         ),
     )
     .unwrap();
@@ -57,7 +100,7 @@ fn index_then_search_then_sources() {
     let cfg = iso_cfg(&data);
 
     // index
-    let out = bin()
+    let out = bin_engine()
         .args(["--config", &cfg, "index"])
         .arg(docs.path())
         .arg("--name")
@@ -72,13 +115,16 @@ fn index_then_search_then_sources() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("indexed"));
 
     // sources lists the persisted source
-    let out = bin().args(["--config", &cfg, "sources"]).output().unwrap();
+    let out = bin_engine()
+        .args(["--config", &cfg, "sources"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("it-docs"), "sources output: {stdout}");
 
     // search hits
-    let out = bin()
+    let out = bin_engine()
         .args(["--config", &cfg, "search", "semantic search", "-n", "3"])
         .output()
         .unwrap();
@@ -87,14 +133,14 @@ fn index_then_search_then_sources() {
     assert!(stdout.contains("alpha.txt"), "search output: {stdout}");
 
     // no-hit query
-    let out = bin()
+    let out = bin_engine()
         .args(["--config", &cfg, "search", "xyzzy-nonexistent-term"])
         .output()
         .unwrap();
     assert!(out.status.success());
 
     // bad path fails cleanly
-    let out = bin()
+    let out = bin_engine()
         .args(["--config", &cfg, "index", "/nonexistent-dir-xyz"])
         .output()
         .unwrap();
@@ -125,6 +171,9 @@ data_dir = "{dd}"
 bind = "127.0.0.1:{port}"
 telemetry_interval_ms = 50
 
+[storage.qdrant]
+collection = "{}"
+
 [[sources]]
 name = "cfg-docs"
 id = "cfg_src"
@@ -133,12 +182,13 @@ type = "file_system"
 path = "{}"
 watch = false
 "#,
+            collection_name(&data),
             docs.path().display()
         ),
     )
     .unwrap();
 
-    let mut child = bin()
+    let mut child = bin_engine()
         .args(["--config"])
         .arg(&cfg_path)
         .args(["serve"])
@@ -316,11 +366,15 @@ fn bind_flag_overrides_config() {
             r#"data_dir = "{dd}"
 [server]
 bind = "127.0.0.1:1"
-"#
+
+[storage.qdrant]
+collection = "{}"
+"#,
+            collection_name(&data)
         ),
     )
     .unwrap();
-    let mut child = bin()
+    let mut child = bin_engine()
         .args(["--config"])
         .arg(&cfg_path)
         .args(["--bind", &format!("127.0.0.1:{port}"), "serve"])
@@ -351,7 +405,7 @@ bind = "127.0.0.1:1"
 fn search_on_empty_index_succeeds_with_no_hits() {
     let data = tempfile::tempdir().unwrap();
     let cfg = iso_cfg(&data);
-    let out = bin()
+    let out = bin_engine()
         .args(["--config", &cfg, "search", "anything"])
         .output()
         .unwrap();

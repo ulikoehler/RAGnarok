@@ -1,16 +1,17 @@
-//! ragnarok-store — embedded storage layer.
+//! ragnarok-store — storage layer.
 //!
-//! [`VectorEngine`] wraps a `qdrant-edge` [`EdgeShard`](qdrant_edge::EdgeShard)
-//! — Qdrant's in-process, memmap/WAL-backed storage engine — with the
-//! collection layout from the spec:
+//! [`VectorEngine`] talks to a **Qdrant server** over gRPC
+//! (`qdrant-client`, S5) with a dense-only collection layout:
 //!
-//! * `dense`   — 1024-dim cosine, HNSW index, int8 scalar quantization in RAM
-//! * `colbert` — 128-dim multi-vector, MaxSim comparator, no HNSW (m=0)
-//! * `lexical` — sparse index, persisted on disk
+//! * `dense` — `{model dim}`-dim cosine, HNSW m=16/ef=128, int8 scalar
+//!   quantization pinned in RAM; payload `doc_id` keyword-indexed for
+//!   scope filtering
 //!
-//! [`SqliteMetadataDb`] (SQLite) tracks files, chunks, offsets and IMAP sync state.
-//! [`SearchEngine`] fuses the three representations via Reciprocal Rank
-//! Fusion and rescores with ColBERT MaxSim.
+//! The ColBERT multivector returns in epic R2; the lexical sparse vector
+//! is retired (R1.5). [`SqliteMetadataDb`] (SQLite) / the postgres
+//! backend (S3/S4) track files, chunks, offsets and IMAP sync state.
+//! [`SearchEngine`] fuses dense + BM25 candidates via Reciprocal Rank
+//! Fusion (ColBERT MaxSim rescoring returns in R2).
 
 pub mod engine;
 pub mod metadata;

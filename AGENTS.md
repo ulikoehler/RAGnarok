@@ -70,11 +70,12 @@ them in an embedded vector engine with SQLite metadata; serves a REST
   **Privacy boundary**: remote means document text leaves the machine —
   the UI warns explicitly; point `remote_url` at a local server to keep
   embeddings on-device.
-- `crates/ragnarok-store` — `VectorEngine` wrapping a `qdrant-edge`
-  `EdgeShard` (dense {model dim} HNSW + int8 quant pinned, `colbert` 128d
-  multi-vector MaxSim with m=0 on-disk, `lexical` sparse on-disk;
-  WAL-durable, memmap-backed) + `MetadataStore` (SQLite) +
-  `SearchEngine` (RRF hybrid → batched MaxSim rescore)
+- `crates/ragnarok-store` — `VectorEngine` over a **Qdrant server**
+  (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
+  quant pinned, `doc_id` keyword payload index; dense-only bridge —
+  colbert multivector returns in R2, lexical sparse retired in R1.5) +
+  `MetadataStore` (SQLite or postgres via `[storage.postgres]`) +
+  `SearchEngine` (RRF hybrid dense+FTS5; MaxSim rescore disabled until R2)
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
@@ -343,9 +344,11 @@ or `crawl = true` fail at load instead of being silently ignored.
   viewer overlay works on scans. Subprocesses get `timeout_secs` and are
   killed on overrun; `max_pages` caps scan rasterization. Set
   `enabled=false` to disable (images then land in `Unsupported`).
-- The edge shard's WAL is **single-writer**: only one `VectorEngine` may
-  have a given `data/vectorstore` dir open at a time — drop the old
-  instance before reopening.
+- The qdrant server is a hard dependency since S5: `[storage.qdrant]`
+  (`url` gRPC endpoint, default `http://127.0.0.1:6334`, env override
+  `RAGNAROK_QDRANT_URL`; `collection`, default `chunks`). `VectorEngine::open`
+  creates the collection when absent and refuses a dense-dim mismatch —
+  same "reindex required" contract as the `vector_dim` metadata check.
 - The LLM API key in `chat_settings` is server-side only: GET responses
   return a `…last4` mask, an empty `apiKey` on PUT keeps the stored one.
 - Every API surface enforces scope: `/search`, document stream, chat agent

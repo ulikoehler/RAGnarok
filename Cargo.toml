@@ -80,6 +80,7 @@ tempfile = "3"
 tokio = { workspace = true }
 ureq = { version = "3", features = ["json"] }
 serde_json.workspace = true
+ragnarok-testsupport = { path = "crates/ragnarok-testsupport" }
 
 [profile.release]
 lto = "thin"

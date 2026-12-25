@@ -1107,14 +1107,22 @@ mod tests {
     use super::*;
     use ragnarok_core::{CrawlerConfig, DocType, ResourceConfig};
     use ragnarok_inference::HashingEmbedder;
-    use ragnarok_store::{MetadataStore, VectorEngine};
+    use ragnarok_store::{MetadataStore, SearchEngine};
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
         let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
-        let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("pipeline");
+        let qcfg = ragnarok_core::QdrantConfig {
+            url: Some(q.grpc_url().to_string()),
+            collection: Some(col.name().to_string()),
+        };
+        std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
+        let engine = SearchEngine::open(dir, meta, embedder.clone(), 1024, &qcfg)
+            .await
+            .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp.clone());
         let (tx, _rx) = broadcast::channel(16);

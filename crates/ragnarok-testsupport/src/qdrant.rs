@@ -122,19 +122,28 @@ impl TestQdrant {
         &self.inner.grpc_url
     }
 
+    /// Reserves an isolated collection name WITHOUT creating it — for
+    /// tests whose subject creates/configures the collection itself
+    /// (e.g. `VectorEngine::open`, which needs the production dense-only
+    /// layout, not the size-8 placeholder [`Self::collection`] makes).
+    /// Drop still deletes the collection.
+    pub fn reserve(&self, prefix: &str) -> QdrantTestCollection {
+        QdrantTestCollection {
+            name: format!(
+                "test_{}_{}",
+                sanitize(prefix),
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            ),
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Creates an isolated collection for one test. The returned guard
     /// deletes the collection on drop.
     pub async fn collection(&self, prefix: &str) -> anyhow::Result<QdrantTestCollection> {
-        let name = format!(
-            "test_{}_{}",
-            sanitize(prefix),
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        );
-        self.ensure_collection(&name).await?;
-        Ok(QdrantTestCollection {
-            name,
-            inner: Arc::clone(&self.inner),
-        })
+        let col = self.reserve(prefix);
+        self.ensure_collection(&col.name).await?;
+        Ok(col)
     }
 
     /// Creates a collection if absent (idempotent) — for tests that
@@ -192,6 +201,11 @@ impl QdrantTestCollection {
     /// REST base URL of the server hosting this collection.
     pub fn rest_url(&self) -> &str {
         &self.inner.rest_url
+    }
+
+    /// gRPC base URL of the server hosting this collection.
+    pub fn grpc_url(&self) -> &str {
+        &self.inner.grpc_url
     }
 
     /// Full REST path prefix for this collection.

@@ -18,7 +18,7 @@ parking_lot.workspace = true
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 rusqlite = { version = "0.41", features = ["bundled"] }
-qdrant-edge = "0.9.0"
+qdrant-client = "1.21"
 
 [dev-dependencies]
 async-trait.workspace = true

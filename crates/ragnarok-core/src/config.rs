@@ -25,6 +25,18 @@ pub struct RagnarokConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     pub postgres: Option<PostgresConfig>,
+    /// Qdrant server endpoint for the vector store (S5). Unlike postgres
+    /// this is not opt-in — qdrant server is the only vector backend, so
+    /// an absent section resolves to localhost defaults.
+    pub qdrant: Option<QdrantConfig>,
+}
+
+impl StorageConfig {
+    /// Effective qdrant settings: the `[storage.qdrant]` table when
+    /// present, otherwise defaults (localhost gRPC, `chunks` collection).
+    pub fn qdrant_config(&self) -> QdrantConfig {
+        self.qdrant.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +71,43 @@ impl PostgresConfig {
                     .ok()
                     .filter(|u| !u.trim().is_empty())
             })
+    }
+}
+
+/// Qdrant server connection settings (`[storage.qdrant]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QdrantConfig {
+    /// gRPC endpoint, e.g. `http://127.0.0.1:6334` (qdrant's gRPC port —
+    /// REST is 6333). Falls back to `RAGNAROK_QDRANT_URL`, then
+    /// `http://127.0.0.1:6334`.
+    pub url: Option<String>,
+    /// Collection holding the chunk vectors. Default `chunks`.
+    pub collection: Option<String>,
+}
+
+impl QdrantConfig {
+    /// Effective gRPC URL: config value, then `RAGNAROK_QDRANT_URL`,
+    /// then the localhost default. Always `Some` — qdrant server is a
+    /// hard dependency since S5.
+    pub fn resolved_url(&self) -> String {
+        self.url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RAGNAROK_QDRANT_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:6334".to_string())
+    }
+
+    /// Effective collection name (default `chunks`).
+    pub fn resolved_collection(&self) -> String {
+        self.collection
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "chunks".to_string())
     }
 }
 
@@ -457,10 +506,6 @@ impl RagnarokConfig {
         self.data_dir.join("ragnarok.db")
     }
 
-    pub fn vector_dir(&self) -> PathBuf {
-        self.data_dir.join("vectorstore")
-    }
-
     /// Validate numeric invariants; called once at startup.
     pub fn validate(&self) -> Result<()> {
         let r = &self.resources;
@@ -662,6 +707,23 @@ mod tests {
     }
 
     #[test]
+    fn storage_qdrant_config() {
+        let cfg: RagnarokConfig = toml::from_str(
+            "[storage.qdrant]\nurl = \"http://qdrant:6334\"\ncollection = \"docs\"\n",
+        )
+        .unwrap();
+        let q = cfg.storage.qdrant_config();
+        assert_eq!(q.resolved_url(), "http://qdrant:6334");
+        assert_eq!(q.resolved_collection(), "docs");
+
+        // absent section → localhost gRPC default + `chunks` collection
+        let cfg2: RagnarokConfig = toml::from_str("").unwrap();
+        let q2 = cfg2.storage.qdrant_config();
+        assert_eq!(q2.resolved_url(), "http://127.0.0.1:6334");
+        assert_eq!(q2.resolved_collection(), "chunks");
+    }
+
+    #[test]
     fn storage_postgres_env_fallback() {
         // env supplies the URL when config omits it; config wins when both
         std::env::set_var("RAGNAROK_PG_URL", "postgres://e:p@h:5432/envdb");
@@ -695,7 +757,6 @@ mod tests {
     fn derived_paths() {
         let cfg = RagnarokConfig::default();
         assert!(cfg.db_path().ends_with("ragnarok.db"));
-        assert!(cfg.vector_dir().ends_with("vectorstore"));
         assert!(cfg.data_dir.ends_with("ragnarok"));
     }
 }

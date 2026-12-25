@@ -212,7 +212,7 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataStore, SearchEngine, VectorEngine};
+    use ragnarok_store::{MetadataStore, SearchEngine};
     use std::path::Path;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
@@ -220,9 +220,19 @@ mod tests {
 
     pub(crate) async fn app(dir: &Path) -> (Arc<AppState>, Router, CancellationToken) {
         let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
-        let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("server_app");
+        let qcfg = ragnarok_core::QdrantConfig {
+            url: Some(q.grpc_url().to_string()),
+            collection: Some(col.name().to_string()),
+        };
+        // the collection must outlive the returned AppState — the test
+        // qdrant's storage is a tempdir wiped at process exit anyway
+        std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
+        let engine = SearchEngine::open(dir, meta, embedder.clone(), 1024, &qcfg)
+            .await
+            .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp);
         let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());

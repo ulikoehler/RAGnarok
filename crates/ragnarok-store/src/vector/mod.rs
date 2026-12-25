@@ -1,35 +1,42 @@
-//! In-process vector engine backed by `qdrant-edge`'s embedded [`EdgeShard`]
-//! with the specified collection layout:
+//! Vector engine backed by a **Qdrant server** over gRPC
+//! (`qdrant-client`), replacing the embedded `qdrant-edge` shard (S5).
 //!
-//! * `dense`   — 1024-dim cosine, HNSW index, int8 scalar quantization pinned
-//!   in RAM, f32 originals on memmap
-//! * `colbert` — 128-dim multi-vector, MaxSim comparator, no HNSW (m=0),
-//!   cold/on-disk (only touched for rescoring top candidates)
-//! * `lexical` — sparse index, on-disk placement
+//! Client pick (S5.1): the official `qdrant-client` crate — full API
+//! coverage (named vectors, payload filters, field indexes, batched
+//! upserts), maintained by qdrant, and gRPC is the honest transport for
+//! the query shapes epic R1/R2 will need (prefetch fusion, grouped
+//! queries). Hand-rolled REST was rejected: the surface needed here is
+//! already non-trivial and R1.6's fusion spike will need more.
 //!
-//! The shard keeps its own WAL, so upserts are durable incrementally and a
-//! daemon restart reopens the segment set in place instead of rebuilding an
-//! index from a monolithic snapshot — the property that matters at
-//! million-point scale.
+//! Collection layout — deliberately **dense-only** (S5 bridge):
+//!
+//! * `dense` — `{dense_dim}`-dim cosine, HNSW m=16/ef_construct=128,
+//!   int8 scalar quantization pinned in RAM (mirrors the old edge config)
+//! * payload `doc_id` — keyword-indexed; scope filtering pushes a
+//!   `match_any`/`must_not` filter into the traversal
+//!
+//! The ColBERT multivector returns properly compressed/configurable in
+//! epic R2 (`// TODO(R2)` marks the gaps); the lexical sparse vector is
+//! already dead weight — no new code may reference it (R1.5 retires the
+//! remaining FTS5 path formally).
 
-use qdrant_edge::{
-    Condition, Distance, EdgeConfig, EdgeShard, EdgeSparseVectorParams, EdgeVectorParams,
-    FieldCondition, Filter, HnswIndexConfig, Match, Memory, MultiVectorComparator,
-    MultiVectorConfig, NamedQuery, NamedVectors, OperationError, PointId, PointInsertOperations,
-    PointOperations, PointStruct, QuantizationConfig, QueryEnum, QueryRequest, RetrieveRequest,
-    ScalarQuantizationConfig, ScalarType, ScoringQuery, UpdateOperation, Vector, VectorInternal,
-    VectorStructInternal, WithPayloadInterface, WithVector,
+use qdrant_client::qdrant::{
+    quantization_config, r#match::MatchValue, vectors_config, vector_output, vectors_output,
+    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, Distance, FieldType,
+    Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct, QueryPointsBuilder,
+    ScalarQuantizationBuilder, UpsertPointsBuilder, VectorParamsBuilder, Vectors,
+    VectorsConfigBuilder,
 };
+use qdrant_client::{Qdrant, QdrantError};
 use ragnarok_core::scope::Permitted;
-use ragnarok_core::{ChunkId, EmbeddingTriple, Error, Result, SparseVector};
+use ragnarok_core::{ChunkId, EmbeddingTriple, Error, Result};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-/// Named-vector identifiers inside the shard (mirroring the spec's
-/// collection names).
+/// Named-vector identifier inside the collection.
 const VEC_DENSE: &str = "dense";
-const VEC_COLBERT: &str = "colbert";
-const VEC_LEXICAL: &str = "lexical";
+/// Payload key carrying the owning document id (scope filter target).
+const PAYLOAD_DOC_ID: &str = "doc_id";
 
 /// One retrieval result: point id + similarity score (higher = better).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +48,8 @@ pub struct ScoredPoint {
 /// ColBERT late-interaction score: mean over query rows of the best matching
 /// document token (`Σ_i max_j q_i·d_j / |Q|`). All rows must be
 /// L2-normalized for the result to stay in `[0, 1]`.
+///
+/// Unused while the multivector channel is absent (S5); kept for R2.
 pub fn maxsim(query: &[Vec<f32>], doc: &[Vec<f32>]) -> f32 {
     if query.is_empty() || doc.is_empty() {
         return 0.0;
@@ -79,332 +88,343 @@ pub fn reciprocal_rank_fusion(lists: &[&[ScoredPoint]], k: f32) -> Vec<ScoredPoi
     out
 }
 
-fn op_err(e: OperationError) -> Error {
-    Error::VectorStore(format!("qdrant-edge: {e}"))
+fn qdrant_err(e: QdrantError) -> Error {
+    Error::VectorStore(format!("qdrant: {e}"))
 }
 
-/// Shard layout: named vectors per spec.
-#[allow(deprecated)] // `always_ram` field is required by the struct literal
-fn edge_config(dense_dim: usize) -> EdgeConfig {
-    let mut vectors = HashMap::new();
-    vectors.insert(
-        VEC_DENSE.to_string(),
-        EdgeVectorParams {
-            size: dense_dim,
-            distance: Distance::Cosine,
-            on_disk: None,
-            // f32 originals evictable via page cache; the int8 copy below is
-            // what the HNSW traversal actually scores against.
-            memory: Some(Memory::Cached),
-            multivector_config: None,
-            datatype: None,
-            quantization_config: Some(QuantizationConfig::from(ScalarQuantizationConfig {
-                r#type: ScalarType::Int8,
-                quantile: Some(0.99),
-                always_ram: None,
-                memory: Some(Memory::Pinned),
-            })),
-            hnsw_config: Some(HnswIndexConfig {
-                m: 16,
-                ef_construct: 128,
-                full_scan_threshold: 10_000,
-                max_indexing_threads: 0,
-                on_disk: None,
-                memory: Some(Memory::Pinned),
-                payload_m: None,
-                inline_storage: None,
-            }),
-        },
-    );
-    vectors.insert(
-        VEC_COLBERT.to_string(),
-        EdgeVectorParams {
-            size: 128,
-            distance: Distance::Cosine,
-            on_disk: None,
-            // MaxSim scoring needs the original rows; they are only touched
-            // during rescoring, so keep them purely memmap-backed.
-            memory: Some(Memory::Cold),
-            multivector_config: Some(MultiVectorConfig {
-                comparator: MultiVectorComparator::MaxSim,
-            }),
-            datatype: None,
-            quantization_config: None,
-            // m=0: no HNSW graph for the rescore layer (per spec).
-            hnsw_config: Some(HnswIndexConfig {
-                m: 0,
-                ef_construct: 128,
-                full_scan_threshold: 10_000,
-                max_indexing_threads: 0,
-                on_disk: None,
-                memory: Some(Memory::Cold),
-                payload_m: None,
-                inline_storage: None,
-            }),
-        },
-    );
-    let mut sparse_vectors = HashMap::new();
-    sparse_vectors.insert(
-        VEC_LEXICAL.to_string(),
-        EdgeSparseVectorParams {
-            full_scan_threshold: None,
-            on_disk: None,
-            memory: Some(Memory::Cold),
-            modifier: None,
-            datatype: None,
-        },
-    );
-    EdgeConfig {
-        vectors,
-        sparse_vectors,
-        ..Default::default()
-    }
+fn point_id(id: ChunkId) -> PointId {
+    PointId::from(id.into_uuid().to_string())
 }
 
-/// Combined engine holding the three named representations, memmap-backed
-/// by a qdrant edge shard on disk.
+fn chunk_id(id: &PointId) -> Option<ChunkId> {
+    let PointId {
+        point_id_options: Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(u)),
+    } = id
+    else {
+        return None;
+    };
+    uuid::Uuid::from_str(u).ok().map(ChunkId::from_uuid)
+}
+
+/// Combined engine: a `qdrant-client` handle + collection name. All
+/// methods are async — the server owns durability (WAL), so there is no
+/// local flush/snapshot step.
 pub struct VectorEngine {
-    shard: EdgeShard,
-    dir: PathBuf,
+    client: Qdrant,
+    collection: String,
 }
 
 impl VectorEngine {
-    /// Open (or create) the edge shard at `dir`.
-    pub fn open(dir: &Path, dense_dim: usize) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let config = edge_config(dense_dim);
-        let persisted = dir.join("edge_config.json").exists();
-        let shard = if persisted {
-            EdgeShard::load(dir, Some(config)).map_err(op_err)?
-        } else {
-            EdgeShard::new(dir, config).map_err(op_err)?
+    /// Connect to the qdrant server at `url` (gRPC, e.g.
+    /// `http://127.0.0.1:6334`) and open `collection`, creating it with
+    /// the dense-only layout when absent. An existing collection whose
+    /// `dense` vector size differs from `dense_dim` is a boot error —
+    /// same "reindex required" contract `SearchEngine::open` enforces
+    /// on the metadata side.
+    pub async fn open(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
+        let client = Qdrant::from_url(url).build().map_err(|e| {
+            Error::VectorStore(format!("cannot reach qdrant at {url}: {e}"))
+        })?;
+        let engine = Self {
+            client,
+            collection: collection.to_string(),
         };
-        Ok(Self {
-            shard,
-            dir: dir.to_path_buf(),
-        })
+        if !engine
+            .client
+            .collection_exists(engine.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+        {
+            engine.create_collection(dense_dim).await?;
+        } else {
+            engine.verify_collection(dense_dim).await?;
+        }
+        engine.ensure_doc_id_index().await?;
+        Ok(engine)
     }
 
     /// Same as [`open`]; kept for call-site clarity.
-    pub fn create(dir: &Path, dense_dim: usize) -> Result<Self> {
-        Self::open(dir, dense_dim)
+    pub async fn create(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
+        Self::open(url, collection, dense_dim).await
     }
 
-    /// Insert or replace all three representations of one chunk. `doc_id`
-    /// goes into the point payload so scoped searches can push a
-    /// `match_any` filter into the traversal.
-    pub fn upsert(&self, id: ChunkId, doc_id: &str, triple: &EmbeddingTriple) -> Result<()> {
-        let (idx, val): (Vec<u32>, Vec<f32>) = triple.sparse.iter().map(|(&k, &v)| (k, v)).unzip();
-        let vectors = NamedVectors(
-            [
-                (
-                    VEC_DENSE.to_string(),
-                    Vector::new_dense(triple.dense.clone()),
-                ),
-                (
-                    VEC_COLBERT.to_string(),
-                    Vector::new_multi(triple.colbert.clone()).map_err(op_err)?,
-                ),
-                (
-                    VEC_LEXICAL.to_string(),
-                    Vector::new_sparse(idx, val).map_err(op_err)?,
-                ),
-            ]
-            .into_iter()
-            .collect(),
+    async fn create_collection(&self, dense_dim: usize) -> Result<()> {
+        let mut vectors = VectorsConfigBuilder::default();
+        vectors.add_named_vector_params(
+            VEC_DENSE,
+            VectorParamsBuilder::new(dense_dim as u64, Distance::Cosine)
+                .hnsw_config(
+                    HnswConfigDiffBuilder::default()
+                        .m(16)
+                        .ef_construct(128)
+                        .full_scan_threshold(10_000),
+                )
+                // int8 quantization must stay in RAM — qdrant refuses
+                // disk placement for int8 without rescore access.
+                .quantization_config(quantization_config::Quantization::Scalar(
+                    ScalarQuantizationBuilder::default()
+                        .quantile(0.99)
+                        .always_ram(true)
+                        .into(),
+                )),
         );
-        let point = PointStruct::new(
-            PointId::Uuid(id.into_uuid()),
-            vectors,
-            serde_json::json!({ "doc_id": doc_id }),
-        );
-        self.shard
-            .update(UpdateOperation::PointOperation(
-                PointOperations::UpsertPoints(PointInsertOperations::PointsList(vec![point.0])),
-            ))
-            .map_err(op_err)
+        self.client
+            .create_collection(
+                CreateCollectionBuilder::new(&self.collection).vectors_config(vectors),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
     }
 
-    /// Delete all representations of one chunk.
-    pub fn remove(&self, id: ChunkId) -> Result<()> {
-        self.shard
-            .update(UpdateOperation::PointOperation(
-                PointOperations::DeletePoints {
-                    ids: vec![PointId::Uuid(id.into_uuid())],
-                },
-            ))
-            .map_err(op_err)
+    /// Refuse to open a collection built for a different embedding model —
+    /// the vector space is model-bound, same contract as `vector_dim`.
+    async fn verify_collection(&self, dense_dim: usize) -> Result<()> {
+        let info = self
+            .client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
+        let stored = info
+            .config
+            .and_then(|c| c.params)
+            .and_then(|p| p.vectors_config)
+            .and_then(|v| v.config)
+            .and_then(|c| match c {
+                vectors_config::Config::ParamsMap(map) => map.map.get(VEC_DENSE).map(|p| p.size),
+                _ => None,
+            });
+        match stored {
+            Some(size) if size as usize == dense_dim => Ok(()),
+            Some(size) => Err(Error::Internal(format!(
+                "embedding dimension changed: vector collection was built with \
+                 {size}d vectors but the active model produces {dense_dim}d — \
+                 switch the model back or reindex"
+            ))),
+            None => Err(Error::VectorStore(format!(
+                "qdrant: collection '{}' has no '{VEC_DENSE}' named vector",
+                self.collection
+            ))),
+        }
     }
 
-    /// Top-k nearest neighbours on the dense (quantized HNSW) vector,
-    /// optionally restricted by a payload filter (scope enforcement).
-    pub fn dense_search(
+    /// Payload index on `doc_id` — scope-filtered traversals depend on it.
+    /// Idempotent: skipped when the schema already lists the field.
+    async fn ensure_doc_id_index(&self) -> Result<()> {
+        let info = self
+            .client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
+        if info.payload_schema.contains_key(PAYLOAD_DOC_ID) {
+            return Ok(());
+        }
+        self.client
+            .create_field_index(
+                CreateFieldIndexCollectionBuilder::new(
+                    self.collection.as_str(),
+                    PAYLOAD_DOC_ID,
+                    FieldType::Keyword,
+                )
+                .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    /// Insert or replace the dense vector of one chunk. `doc_id` goes
+    /// into the point payload so scoped searches can push a `match_any`
+    /// filter into the traversal. The signature still receives the full
+    /// [`EmbeddingTriple`] during the transition — only `.dense` is
+    /// stored.
+    // TODO(R2): store the multivector representation once epic R2 lands.
+    pub async fn upsert(&self, id: ChunkId, doc_id: &str, triple: &EmbeddingTriple) -> Result<()> {
+        self.upsert_batch(&[(id, doc_id, triple)]).await
+    }
+
+    /// Batched [`upsert`](Self::upsert) — one `upsert_points` call per
+    /// invocation (chunked server-side for large docs).
+    // TODO(R2): store the multivector representation once epic R2 lands.
+    pub async fn upsert_batch(
+        &self,
+        items: &[(ChunkId, &str, &EmbeddingTriple)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let points: Vec<PointStruct> = items
+            .iter()
+            .map(|(id, doc_id, t)| {
+                let mut named = HashMap::new();
+                named.insert(VEC_DENSE.to_string(), t.dense.clone());
+                let mut payload = serde_json::Map::new();
+                payload.insert(PAYLOAD_DOC_ID.into(), (*doc_id).into());
+                PointStruct::new(point_id(*id), Vectors::from(named), payload)
+            })
+            .collect();
+        self.client
+            .upsert_points_chunked(
+                UpsertPointsBuilder::new(self.collection.as_str(), points).wait(true),
+                256,
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    /// Delete one chunk's point.
+    pub async fn remove(&self, id: ChunkId) -> Result<()> {
+        self.remove_many(&[id]).await
+    }
+
+    /// Delete many chunk points in one call.
+    pub async fn remove_many(&self, ids: &[ChunkId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.client
+            .delete_points(
+                qdrant_client::qdrant::DeletePointsBuilder::new(self.collection.as_str())
+                    .points(ids.iter().map(|id| point_id(*id)).collect::<Vec<_>>())
+                    .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    /// Top-k nearest neighbours on the dense vector, optionally
+    /// restricted by a payload filter (scope enforcement).
+    pub async fn dense_search(
         &self,
         query: &[f32],
         k: usize,
         filter: Option<Filter>,
     ) -> Result<Vec<ScoredPoint>> {
-        self.nearest(VEC_DENSE, VectorInternal::Dense(query.to_vec()), k, filter)
-    }
-
-    /// Top-k matches on the sparse lexical index.
-    pub fn sparse_search(
-        &self,
-        query: &SparseVector,
-        k: usize,
-        filter: Option<Filter>,
-    ) -> Result<Vec<ScoredPoint>> {
-        let (indices, values): (Vec<u32>, Vec<f32>) = query.iter().map(|(&k, &v)| (k, v)).unzip();
-        let sparse = qdrant_edge::SparseVector::new(indices, values)
-            .map_err(|e| Error::VectorStore(format!("bad sparse query: {e}")))?;
-        self.nearest(VEC_LEXICAL, VectorInternal::Sparse(sparse), k, filter)
-    }
-
-    /// Translate a resolved [`Permitted`] into a shard payload filter:
-    /// whitelist → `doc_id ∈ allow` must-match, blacklist →
-    /// `doc_id ∉ deny` must-not. Both clauses live in one `Filter`, so the
-    /// traversal never visits out-of-scope candidates.
-    pub fn scope_filter(perm: &Permitted) -> Option<Filter> {
-        let mut filter = Filter {
-            must: None,
-            must_not: None,
-            should: None,
-            min_should: None,
-        };
-        if let Some(allow) = &perm.allow {
-            filter.must = Some(vec![Condition::Field(FieldCondition::new_match(
-                "doc_id"
-                    .try_into()
-                    .unwrap_or_else(|_| unreachable!("static key is valid")),
-                Match::from(allow.iter().cloned().collect::<Vec<String>>()),
-            ))]);
+        let mut req = QueryPointsBuilder::new(self.collection.as_str())
+            .query(query.to_vec())
+            .using(VEC_DENSE)
+            .limit(k as u64)
+            .with_payload(false);
+        if let Some(f) = filter {
+            req = req.filter(f);
         }
-        if !perm.deny.is_empty() {
-            filter.must_not = Some(vec![Condition::Field(FieldCondition::new_match(
-                "doc_id"
-                    .try_into()
-                    .unwrap_or_else(|_| unreachable!("static key is valid")),
-                Match::from(perm.deny.iter().cloned().collect::<Vec<String>>()),
-            ))]);
-        }
-        (filter.must.is_some() || filter.must_not.is_some()).then_some(filter)
-    }
-
-    fn nearest(
-        &self,
-        name: &str,
-        vector: VectorInternal,
-        k: usize,
-        filter: Option<Filter>,
-    ) -> Result<Vec<ScoredPoint>> {
-        let mut req = QueryRequest::new(k);
-        req.query = Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery::new(
-            vector, name,
-        ))));
-        req.filter = filter;
-        let scored = self.shard.query(req).map_err(op_err)?;
-        Ok(scored
-            .into_iter()
-            .filter_map(|p| match p.id {
-                PointId::Uuid(u) => Some(ScoredPoint {
-                    id: ChunkId::from_uuid(u),
+        let resp = self.client.query(req).await.map_err(qdrant_err)?;
+        Ok(resp
+            .result
+            .iter()
+            .filter_map(|p| {
+                p.id.as_ref().and_then(chunk_id).map(|id| ScoredPoint {
+                    id,
                     score: p.score,
-                }),
-                PointId::NumId(_) => None,
+                })
             })
             .collect())
     }
 
-    /// MaxSim score of one candidate against the query matrix.
-    pub fn colbert_score(&self, id: ChunkId, query_rows: &[Vec<f32>]) -> Result<f32> {
-        Ok(self
-            .colbert_scores(&[id], query_rows)?
-            .into_iter()
-            .next()
-            .map(|(_, s)| s)
-            .unwrap_or(0.0))
-    }
-
-    /// Batch MaxSim scoring: fetches each candidate's stored token matrix
-    /// from the (memmap) colbert vector and applies [`maxsim`] locally, in a
-    /// single `retrieve` round-trip.
-    pub fn colbert_scores(
-        &self,
-        ids: &[ChunkId],
-        query_rows: &[Vec<f32>],
-    ) -> Result<Vec<(ChunkId, f32)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
+    /// Translate a resolved [`Permitted`] into a qdrant payload filter:
+    /// whitelist → `doc_id ∈ allow` must-match, blacklist →
+    /// `doc_id ∉ deny` must-not. Both clauses live in one `Filter`, so the
+    /// traversal never visits out-of-scope candidates.
+    pub fn scope_filter(perm: &Permitted) -> Option<Filter> {
+        let mut filter = Filter::default();
+        if let Some(allow) = &perm.allow {
+            filter.must = vec![Condition::matches(
+                PAYLOAD_DOC_ID,
+                MatchValue::from(allow.iter().cloned().collect::<Vec<String>>()),
+            )];
         }
-        let mut req =
-            RetrieveRequest::new(ids.iter().map(|c| PointId::Uuid(c.into_uuid())).collect());
-        req.with_vector = Some(WithVector::Selector(vec![VEC_COLBERT.to_string()]));
-        req.with_payload = Some(WithPayloadInterface::Bool(false));
-        let records = self.shard.retrieve(req).map_err(op_err)?;
-        let mut out = Vec::with_capacity(records.len());
-        for rec in records {
-            let Some(VectorStructInternal::Named(map)) = rec.vector else {
-                continue;
-            };
-            let Some(VectorInternal::MultiDense(md)) = map.get(VEC_COLBERT) else {
-                continue;
-            };
-            let PointId::Uuid(u) = rec.id else { continue };
-            let doc: Vec<Vec<f32>> = md.multi_vectors().map(|row| row.to_vec()).collect();
-            out.push((ChunkId::from_uuid(u), maxsim(query_rows, &doc)));
+        if !perm.deny.is_empty() {
+            filter.must_not = vec![Condition::matches(
+                PAYLOAD_DOC_ID,
+                MatchValue::from(perm.deny.iter().cloned().collect::<Vec<String>>()),
+            )];
         }
-        Ok(out)
+        (!filter.must.is_empty() || !filter.must_not.is_empty()).then_some(filter)
     }
 
     /// Fetch the dense vectors of the given chunks — used by the MMR
     /// diversification stage for cosine similarity between candidates.
-    pub fn dense_vectors(&self, ids: &[ChunkId]) -> Result<Vec<(ChunkId, Vec<f32>)>> {
+    pub async fn dense_vectors(&self, ids: &[ChunkId]) -> Result<Vec<(ChunkId, Vec<f32>)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut req =
-            RetrieveRequest::new(ids.iter().map(|c| PointId::Uuid(c.into_uuid())).collect());
-        req.with_vector = Some(WithVector::Selector(vec![VEC_DENSE.to_string()]));
-        req.with_payload = Some(WithPayloadInterface::Bool(false));
-        let records = self.shard.retrieve(req).map_err(op_err)?;
-        let mut out = Vec::with_capacity(records.len());
-        for rec in records {
-            let Some(VectorStructInternal::Named(map)) = rec.vector else {
+        let resp = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(
+                    self.collection.as_str(),
+                    ids.iter().map(|id| point_id(*id)).collect::<Vec<_>>(),
+                )
+                .with_vectors(true)
+                .with_payload(false),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        let mut out = Vec::with_capacity(resp.result.len());
+        for rec in resp.result {
+            let Some(id) = rec.id.as_ref().and_then(chunk_id) else {
                 continue;
             };
-            let Some(VectorInternal::Dense(d)) = map.get(VEC_DENSE) else {
-                continue;
-            };
-            let PointId::Uuid(u) = rec.id else { continue };
-            out.push((ChunkId::from_uuid(u), d.clone()));
+            let dense = rec
+                .vectors
+                .and_then(|v| v.vectors_options)
+                .and_then(|o| match o {
+                    vectors_output::VectorsOptions::Vectors(named) => {
+                        named.vectors.get(VEC_DENSE).cloned()
+                    }
+                    _ => None,
+                })
+                .and_then(|v| v.vector)
+                .and_then(|o| match o {
+                    vector_output::Vector::Dense(d) => Some(d.data),
+                    _ => None,
+                });
+            if let Some(data) = dense {
+                out.push((id, data));
+            }
         }
         Ok(out)
     }
 
-    pub fn len(&self) -> usize {
-        self.shard.info().map(|i| i.points_count).unwrap_or(0)
-    }
-
-    /// Number of indexed (HNSW) vectors — diagnostics only.
-    pub fn indexed_len(&self) -> usize {
-        self.shard
-            .info()
-            .map(|i| i.indexed_vectors_count)
+    /// Number of points in the collection.
+    pub async fn len(&self) -> usize {
+        self.collection_info()
+            .await
+            .map(|i| i.points_count.unwrap_or(0) as usize)
             .unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// Number of indexed (HNSW) vectors — diagnostics only.
+    pub async fn indexed_len(&self) -> usize {
+        self.collection_info()
+            .await
+            .map(|i| i.indexed_vectors_count.unwrap_or(0) as usize)
+            .unwrap_or(0)
     }
 
-    /// Flush the WAL and all segments — durable immediately, no separate
-    /// snapshot file required.
-    pub fn snapshot(&self) -> Result<()> {
-        self.shard.flush().map_err(op_err)
+    pub async fn is_empty(&self) -> bool {
+        self.len().await == 0
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    async fn collection_info(&self) -> Result<qdrant_client::qdrant::CollectionInfo> {
+        self.client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))
+    }
+
+    /// Durability is the server's job (WAL + replication) — nothing to
+    /// flush locally. Kept for call-site compatibility; returns `Ok`.
+    pub async fn snapshot(&self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -419,7 +439,7 @@ mod tests {
         }
         let n: f32 = dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         dense.iter_mut().for_each(|x| *x /= n);
-        let sparse: SparseVector = tokens
+        let sparse: ragnarok_core::SparseVector = tokens
             .iter()
             .enumerate()
             .map(|(i, t)| (t.len() as u32 * 97 + i as u32, 1.0))
@@ -462,67 +482,74 @@ mod tests {
         assert_eq!(maxsim(&q, &[]), 0.0);
     }
 
-    #[test]
-    fn engine_roundtrip_dense_sparse_colbert() {
-        let dir = tempfile::tempdir().unwrap();
-        let e = VectorEngine::open(dir.path(), 1024).unwrap();
+    /// Fresh collection per test; `VectorEngine::open` creates it with
+    /// the production dense-only layout.
+    async fn engine(prefix: &str) -> (ragnarok_testsupport::QdrantTestCollection, VectorEngine) {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve(prefix);
+        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+            .await
+            .unwrap();
+        (col, e)
+    }
+
+    #[tokio::test]
+    async fn engine_roundtrip_dense() {
+        let (_col, e) = engine("vec_roundtrip").await;
         let a = ChunkId::new();
         let b = ChunkId::new();
         e.upsert(a, "doc-a", &triple(0.0, &["alpha", "beta"]))
+            .await
             .unwrap();
-        e.upsert(b, "doc-b", &triple(9.0, &["gamma"])).unwrap();
-        assert_eq!(e.len(), 2);
+        e.upsert(b, "doc-b", &triple(9.0, &["gamma"])).await.unwrap();
+        assert_eq!(e.len().await, 2);
 
         let q = triple(0.0, &["alpha"]);
-        let dense_hits = e.dense_search(&q.dense, 5, None).unwrap();
+        let dense_hits = e.dense_search(&q.dense, 5, None).await.unwrap();
         assert_eq!(dense_hits.first().unwrap().id, a);
-
-        let mut sq = SparseVector::new();
-        sq.insert("alpha".len() as u32 * 97, 1.0);
-        let sparse_hits = e.sparse_search(&sq, 5, None).unwrap();
-        assert!(sparse_hits.iter().any(|p| p.id == a));
-
-        let s = e.colbert_score(a, &q.colbert).unwrap();
-        assert!(s > 0.8);
-        let batch = e.colbert_scores(&[a, b], &q.colbert).unwrap();
-        assert_eq!(batch.len(), 2);
     }
 
-    #[test]
-    fn remove_and_persist() {
-        let dir = tempfile::tempdir().unwrap();
+    #[tokio::test]
+    async fn remove_and_persist() {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("vec_persist");
         let a = ChunkId::new();
         {
-            let e = VectorEngine::open(dir.path(), 1024).unwrap();
-            e.upsert(a, "doc-a", &triple(1.0, &["x"])).unwrap();
-            e.upsert(ChunkId::new(), "doc-b", &triple(2.0, &["y"]))
+            let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+                .await
                 .unwrap();
-            e.snapshot().unwrap();
+            e.upsert(a, "doc-a", &triple(1.0, &["x"])).await.unwrap();
+            e.upsert(ChunkId::new(), "doc-b", &triple(2.0, &["y"]))
+                .await
+                .unwrap();
+            e.snapshot().await.unwrap();
         }
-        // reopen: memmap state survives without any snapshot rebuild
-        let e = VectorEngine::open(dir.path(), 1024).unwrap();
-        assert_eq!(e.len(), 2);
-        e.remove(a).unwrap();
-        assert_eq!(e.len(), 1);
-        let q = triple(1.0, &["x"]);
+        // reopen against the same server collection — no rebuild needed
+        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(e.len().await, 2);
+        e.remove(a).await.unwrap();
+        assert_eq!(e.len().await, 1);
+        let qv = triple(1.0, &["x"]);
         assert!(e
-            .dense_search(&q.dense, 5, None)
+            .dense_search(&qv.dense, 5, None)
+            .await
             .unwrap()
             .iter()
             .all(|p| p.id != a));
     }
 
-    #[test]
-    fn scope_filter_restricts_candidates() {
+    #[tokio::test]
+    async fn scope_filter_restricts_candidates() {
         use ragnarok_core::scope::Permitted;
         use std::collections::HashSet;
 
-        let dir = tempfile::tempdir().unwrap();
-        let e = VectorEngine::open(dir.path(), 1024).unwrap();
+        let (_col, e) = engine("vec_scope").await;
         let a = ChunkId::new();
         let b = ChunkId::new();
-        e.upsert(a, "doc-a", &triple(0.0, &["alpha"])).unwrap();
-        e.upsert(b, "doc-b", &triple(0.05, &["alpha"])).unwrap();
+        e.upsert(a, "doc-a", &triple(0.0, &["alpha"])).await.unwrap();
+        e.upsert(b, "doc-b", &triple(0.05, &["alpha"])).await.unwrap();
 
         let q = triple(0.0, &["alpha"]);
         // whitelist: only doc-b visible
@@ -532,6 +559,7 @@ mod tests {
         };
         let hits = e
             .dense_search(&q.dense, 5, VectorEngine::scope_filter(&perm))
+            .await
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, b);
@@ -543,9 +571,22 @@ mod tests {
         };
         let hits = e
             .dense_search(&q.dense, 5, VectorEngine::scope_filter(&perm))
+            .await
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, b);
         assert!(VectorEngine::scope_filter(&Permitted::all()).is_none());
+    }
+
+    #[tokio::test]
+    async fn dense_vectors_roundtrip() {
+        let (_col, e) = engine("vec_densevecs").await;
+        let a = ChunkId::new();
+        let t = triple(3.0, &["v"]);
+        e.upsert(a, "doc-a", &t).await.unwrap();
+        let got = e.dense_vectors(&[a]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, a);
+        assert_eq!(got[0].1, t.dense);
     }
 }
