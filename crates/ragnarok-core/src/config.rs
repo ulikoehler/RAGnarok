@@ -13,8 +13,53 @@ pub struct RagnarokConfig {
     pub resources: ResourceConfig,
     pub crawler: CrawlerConfig,
     pub inference: InferenceConfig,
+    pub storage: StorageConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
+}
+
+/// External storage backends. `[storage.postgres]` opts into PostgreSQL
+/// as the metadata system of record (epic S); absent = legacy SQLite
+/// path stays in effect until the S3–S5 cutover.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    pub postgres: Option<PostgresConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostgresConfig {
+    /// `postgres://user:pass@host:port/db` — contains credentials and is
+    /// NEVER logged. Falls back to the `RAGNAROK_PG_URL` env var when
+    /// unset; the config-file value wins over the env var.
+    pub url: Option<String>,
+    /// Maximum connections in the deadpool pool.
+    pub pool_size: usize,
+}
+
+impl Default for PostgresConfig {
+    fn default() -> Self {
+        PostgresConfig {
+            url: None,
+            pool_size: 8,
+        }
+    }
+}
+
+impl PostgresConfig {
+    /// Effective connection URL: config value first, then
+    /// `RAGNAROK_PG_URL`. `None` when neither is set.
+    pub fn resolved_url(&self) -> Option<String> {
+        self.url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RAGNAROK_PG_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +231,7 @@ impl Default for RagnarokConfig {
             resources: ResourceConfig::default(),
             crawler: CrawlerConfig::default(),
             inference: InferenceConfig::default(),
+            storage: StorageConfig::default(),
             sources: Vec::new(),
         }
     }
@@ -438,6 +484,18 @@ impl RagnarokConfig {
         if !(0.0..1.0).contains(&c.chunk_overlap) {
             return Err(Error::Config("chunk_overlap must be in [0,1)".into()));
         }
+        if let Some(pg) = &self.storage.postgres {
+            if pg.resolved_url().is_none() {
+                return Err(Error::Config(
+                    "[storage.postgres] requires `url` or the RAGNAROK_PG_URL env var".into(),
+                ));
+            }
+            if pg.pool_size == 0 || pg.pool_size > 256 {
+                return Err(Error::Config(
+                    "storage.postgres.pool_size must be in 1..=256".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -572,6 +630,65 @@ mod tests {
             cfg.inference.model_url.as_deref(),
             Some("https://mirror.local/bge-m3")
         );
+    }
+
+    #[test]
+    fn storage_postgres_config() {
+        // unknown keys inside [storage.postgres] are rejected
+        let err = toml::from_str::<RagnarokConfig>(
+            r#"
+            [storage.postgres]
+            typo_key = 1
+            url = "postgres://u:p@127.0.0.1:5432/db"
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        // section parses; pool_size defaults to 8
+        let cfg: RagnarokConfig = toml::from_str(
+            r#"
+            [storage.postgres]
+            url = "postgres://u:p@127.0.0.1:5432/db"
+            "#,
+        )
+        .unwrap();
+        let pg = cfg.storage.postgres.as_ref().unwrap();
+        assert_eq!(pg.pool_size, 8);
+        assert_eq!(
+            pg.resolved_url().as_deref(),
+            Some("postgres://u:p@127.0.0.1:5432/db")
+        );
+    }
+
+    #[test]
+    fn storage_postgres_env_fallback() {
+        // env supplies the URL when config omits it; config wins when both
+        std::env::set_var("RAGNAROK_PG_URL", "postgres://e:p@h:5432/envdb");
+        let cfg: RagnarokConfig = toml::from_str("[storage.postgres]\n").unwrap();
+        let pg = cfg.storage.postgres.as_ref().unwrap();
+        assert_eq!(
+            pg.resolved_url().as_deref(),
+            Some("postgres://e:p@h:5432/envdb")
+        );
+        cfg.validate().unwrap();
+
+        let cfg2: RagnarokConfig =
+            toml::from_str("[storage.postgres]\nurl = \"postgres://c:p@h:5432/cfgdb\"\n").unwrap();
+        assert_eq!(
+            cfg2.storage
+                .postgres
+                .as_ref()
+                .unwrap()
+                .resolved_url()
+                .as_deref(),
+            Some("postgres://c:p@h:5432/cfgdb")
+        );
+        std::env::remove_var("RAGNAROK_PG_URL");
+
+        // section present but no url anywhere → validation error
+        let cfg3: RagnarokConfig = toml::from_str("[storage.postgres]\n").unwrap();
+        assert!(cfg3.validate().is_err());
     }
 
     #[test]

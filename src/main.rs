@@ -464,6 +464,18 @@ struct Runtime {
 }
 
 async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
+    // `[storage.postgres]` opts into the postgres system of record
+    // (epic S). Until S3–S5 port the query layer, this connects and
+    // migrates the schema at boot while the SQLite path remains
+    // authoritative; the pool is dropped after migrate for now — S3+
+    // will hold it in Runtime.
+    if let Some(pg_cfg) = &cfg.storage.postgres {
+        if let Some(url) = pg_cfg.resolved_url() {
+            let pg = ragnarok_store::Pg::connect(&url, pg_cfg.pool_size).await?;
+            pg.migrate().await?;
+            tracing::info!("postgres metadata store ready (schema migrated)");
+        }
+    }
     let (tx, _rx) = broadcast::channel(512);
     let cancel = CancellationToken::new();
     let spec = ragnarok_inference::model_spec(&cfg.inference.model).ok_or_else(|| {
