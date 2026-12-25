@@ -402,3 +402,17 @@ top-level docs (unchanged content hash → skip). Depth cap is 1 (a
 extension picks the DocType; unsupported members skip individually.
 Children carry `metadata.parent`/`container`/`attachment_idx` and die
 with the parent (path-prefix cascade in `engine.delete_document`).
+
+## Retrieval redesign (active)
+
+The v3 storage/retrieval redesign is planned as a GitHub issue series:
+epics [#41](https://github.com/ulikoehler/RAGnarok/issues/41)–[#46](https://github.com/ulikoehler/RAGnarok/issues/46)
+with tickets #1–#40 (postgres+qdrant storage transition first, then
+measurement harness, BM25 hybrid, configurable multitoken
+representation, email quote dedup, rollout/migration). Ratified
+decisions in `docs/redesign/PG0-storage-architecture-decision.md`
+(owner locked: compose-first deployment, qdrant server, user-selectable
+BM25 flavors defaulting to sparse-vector, real sqlite→postgres migration
+tool). `docs/redesign/README.md` indexes the analysis/design documents
+— read it plus the relevant epic before touching `ragnarok-store`, the
+embedder contract, or the email parser.
