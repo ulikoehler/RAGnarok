@@ -1,4 +1,4 @@
-use crate::metadata::SqliteMetadataDb;
+use crate::metastore::MetadataStore;
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
@@ -32,7 +32,7 @@ pub struct EngineStats {
 /// ```
 pub struct SearchEngine {
     pub vectors: VectorEngine,
-    pub meta: Arc<SqliteMetadataDb>,
+    pub meta: Arc<MetadataStore>,
     embedder: Arc<dyn Embedder>,
     /// Cross-encoder rerank stage — absent on hashing builds unless one
     /// is attached explicitly (`with_reranker`).
@@ -47,7 +47,7 @@ const RESCORE_MIN: usize = 32;
 impl SearchEngine {
     pub fn new(
         vectors: VectorEngine,
-        meta: Arc<SqliteMetadataDb>,
+        meta: Arc<MetadataStore>,
         embedder: Arc<dyn Embedder>,
     ) -> Self {
         SearchEngine {
@@ -86,17 +86,18 @@ impl SearchEngine {
         }
     }
 
-    /// Open an engine persisted under `data_dir` (`ragnarok.db` + `vectorstore/`).
-    pub fn open(
+    /// Open an engine persisted under `data_dir` (`vectorstore/` + the
+    /// caller-selected metadata backend — sqlite or postgres).
+    pub async fn open(
         data_dir: &Path,
+        meta: Arc<MetadataStore>,
         embedder: Arc<dyn Embedder>,
         dense_dim: usize,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
-        let meta = Arc::new(SqliteMetadataDb::open(&data_dir.join("ragnarok.db"))?);
         // the store's dense dimension is model-bound — refuse to open a
         // store built for a different model dim instead of corrupting it
-        match meta.get_setting("vector_dim") {
+        match meta.get_setting("vector_dim").await {
             Ok(Some(stored)) if stored != dense_dim.to_string() => {
                 return Err(ragnarok_core::Error::Internal(format!(
                     "embedding dimension changed: index was built with {stored}d \
@@ -105,7 +106,7 @@ impl SearchEngine {
                 )));
             }
             Ok(None) => {
-                let _ = meta.set_setting("vector_dim", &dense_dim.to_string());
+                let _ = meta.set_setting("vector_dim", &dense_dim.to_string()).await;
             }
             _ => {}
         }
@@ -142,7 +143,8 @@ impl SearchEngine {
         // behind (they'd resurface as unresolvable hits). Remove the
         // points of every previously stored chunk not in the new set.
         let old_ids: std::collections::HashSet<_> = meta
-            .chunks_for_document(record.id)?
+            .chunks_for_document(record.id)
+            .await?
             .into_iter()
             .map(|c| c.id)
             .collect();
@@ -150,22 +152,19 @@ impl SearchEngine {
         for stale in old_ids.difference(&new_ids) {
             vectors.remove(*stale)?;
         }
-        // vectors first (cheap), then the sqlite txn
+        // vectors first (cheap), then the metadata transaction —
+        // postgres makes this genuinely async; no spawn_blocking.
         for (c, t) in chunks.iter().zip(triples.iter()) {
             vectors.upsert(c.id, &doc_id, t)?;
         }
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            meta.upsert_document(&record)?;
-            meta.replace_chunks(record.id, &chunks)
-        })
-        .await
-        .map_err(|e| ragnarok_core::Error::Internal(format!("join: {e}")))??;
+        meta.upsert_document(&record).await?;
+        meta.replace_chunks(record.id, &chunks).await?;
         Ok(())
     }
 
     /// Remove a document and all of its vectors.
-    pub fn delete_document(&self, id: DocumentId) -> Result<bool> {
-        let rec = self.meta.get_document(id)?;
+    pub async fn delete_document(&self, id: DocumentId) -> Result<bool> {
+        let rec = self.meta.get_document(id).await?;
         if rec.is_none() {
             return Ok(false);
         }
@@ -174,19 +173,20 @@ impl SearchEngine {
         let prefix = format!("{}#att:", rec.unwrap().path);
         let orphans: Vec<DocumentId> = self
             .meta
-            .list_documents(None)?
+            .list_documents(None)
+            .await?
             .into_iter()
             .filter(|d| d.path.starts_with(&prefix))
             .map(|d| d.id)
             .collect();
         for oid in orphans {
-            if let Ok(cids) = self.meta.delete_document(oid) {
+            if let Ok(cids) = self.meta.delete_document(oid).await {
                 for cid in cids {
                     let _ = self.vectors.remove(cid);
                 }
             }
         }
-        let chunk_ids = self.meta.delete_document(id)?;
+        let chunk_ids = self.meta.delete_document(id).await?;
         for cid in chunk_ids {
             self.vectors.remove(cid)?;
         }
@@ -215,11 +215,12 @@ impl SearchEngine {
             let mut hits = Vec::new();
             for (rank, (cid, score)) in self
                 .meta
-                .lexical_search(&req.query, req.limit.max(16))?
+                .lexical_search(&req.query, req.limit.max(16))
+                .await?
                 .into_iter()
                 .enumerate()
             {
-                if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(cid)? {
+                if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(cid).await? {
                     if !perm.allows(&doc.id.to_string()) {
                         continue;
                     }
@@ -273,7 +274,8 @@ impl SearchEngine {
         // occupy fusion slots but never leak into the returned hits.
         let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             self.meta
-                .lexical_search(&req.query, req.fts_candidates)?
+                .lexical_search(&req.query, req.fts_candidates)
+                .await?
                 .into_iter()
                 .map(|(id, score)| ScoredPoint { id, score })
                 .collect()
@@ -329,7 +331,7 @@ impl SearchEngine {
             if pool.len() >= want {
                 break;
             }
-            if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(p.id)? {
+            if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(p.id).await? {
                 if !perm.allows(&doc.id.to_string()) {
                     continue;
                 }
@@ -441,7 +443,8 @@ impl SearchEngine {
             .sparse_search(&q.sparse, req.sparse_candidates, None)?;
         let fts: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             self.meta
-                .lexical_search(&req.query, req.fts_candidates)?
+                .lexical_search(&req.query, req.fts_candidates)
+                .await?
                 .into_iter()
                 .map(|(id, score)| ScoredPoint { id, score })
                 .collect()
@@ -451,12 +454,12 @@ impl SearchEngine {
         Ok(reciprocal_rank_fusion(&[&dense, &sparse, &fts], req.rrf_k))
     }
 
-    pub fn stats(&self) -> Result<EngineStats> {
+    pub async fn stats(&self) -> Result<EngineStats> {
         // each point carries all three named representations
         let points = self.vectors.len();
         Ok(EngineStats {
-            documents: self.meta.doc_count()?,
-            chunks: self.meta.chunk_count()?,
+            documents: self.meta.doc_count().await?,
+            chunks: self.meta.chunk_count().await?,
             dense_points: points,
             sparse_docs: points,
             colbert_docs: points,
@@ -477,7 +480,10 @@ mod tests {
 
     pub(super) async fn engine() -> (tempfile::TempDir, Arc<SearchEngine>) {
         let dir = tempfile::tempdir().unwrap();
-        let e = SearchEngine::open(dir.path(), Arc::new(HashingEmbedder::default()), 1024).unwrap();
+        let meta = Arc::new(MetadataStore::sqlite(&dir.path().join("ragnarok.db")).unwrap());
+        let e = SearchEngine::open(dir.path(), meta, Arc::new(HashingEmbedder::default()), 1024)
+            .await
+            .unwrap();
         (dir, e)
     }
 
@@ -535,17 +541,17 @@ mod tests {
         let doc = index(&e, "/a.txt", "unique pangolin sentence").await;
         let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(e.delete_document(doc).unwrap());
+        assert!(e.delete_document(doc).await.unwrap());
         let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
         assert!(hits.is_empty());
-        assert!(!e.delete_document(doc).unwrap());
+        assert!(!e.delete_document(doc).await.unwrap());
     }
 
     #[tokio::test]
     async fn stats_and_snapshot() {
         let (t, e) = engine().await;
         index(&e, "/a.txt", "alpha beta gamma").await;
-        let s = e.stats().unwrap();
+        let s = e.stats().await.unwrap();
         assert_eq!(s.documents, 1);
         assert_eq!(s.chunks, 1);
         assert_eq!(s.colbert_docs, 1);
@@ -553,7 +559,10 @@ mod tests {
         // reopen from disk — the WAL is single-writer, so the first engine
         // must release its lock before a second one can open the same dir
         drop(e);
-        let e2 = SearchEngine::open(t.path(), Arc::new(HashingEmbedder::default()), 1024).unwrap();
+        let meta2 = Arc::new(MetadataStore::sqlite(&t.path().join("ragnarok.db")).unwrap());
+        let e2 = SearchEngine::open(t.path(), meta2, Arc::new(HashingEmbedder::default()), 1024)
+            .await
+            .unwrap();
         let hits = e2.search(&SearchRequest::new("alpha")).await.unwrap();
         assert_eq!(hits[0].path, "/a.txt");
     }
@@ -618,7 +627,7 @@ mod tests {
         let (_t, e) = engine().await;
         index(&e, "/r.txt", "version one text").await;
         index(&e, "/r.txt", "version two text").await; // same path -> same doc id
-        let s = e.stats().unwrap();
+        let s = e.stats().await.unwrap();
         assert_eq!(s.documents, 1);
         assert_eq!(s.chunks, 1); // replaced, not duplicated
     }

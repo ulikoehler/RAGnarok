@@ -14,6 +14,7 @@
 
 pub mod engine;
 pub mod metadata;
+pub mod metastore;
 pub mod pg;
 pub mod pgmeta;
 pub mod pgmigrate;
@@ -22,6 +23,7 @@ pub mod vector;
 
 pub use engine::{EngineStats, SearchEngine};
 pub use metadata::{DocumentListFilter, SqliteMetadataDb};
+pub use metastore::MetadataStore;
 pub use pg::Pg;
 pub use pgmeta::MetadataDb;
 pub use scope::{resolve_permitted, user_permitted};

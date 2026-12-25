@@ -66,6 +66,7 @@ pub async fn start(
         .engine
         .meta
         .list_documents_filtered(&f)
+        .await
         .map_err(ApiError::from)?;
     let fp = st.engine.embedder_name();
     if req.only_stale == Some(true) {
@@ -126,13 +127,16 @@ pub async fn start(
             finished: true,
         });
     });
-    st.engine.meta.audit(
-        &auth.0.username,
-        "admin",
-        "reindex.start",
-        req.source_id.as_deref(),
-        Some(&format!("total={total}")),
-    );
+    st.engine
+        .meta
+        .audit(
+            &auth.0.username,
+            "admin",
+            "reindex.start",
+            req.source_id.as_deref(),
+            Some(&format!("total={total}")),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(json!({"total": total}))))
 }
 
@@ -225,6 +229,7 @@ mod tests {
                 sort: "indexed_at",
                 desc: false,
             })
+            .await
             .unwrap();
         assert!(
             docs.iter().all(|d| d.metadata.contains_key("embedder")),
@@ -232,7 +237,7 @@ mod tests {
         );
 
         // non-admin → 403
-        let max = make_session(&st, "u-rx", "user");
+        let max = make_session(&st, "u-rx", "user").await;
         let (code, _) = post_j(&app, "/api/v1/admin/reindex", json!({}), &max).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         cancel.cancel();

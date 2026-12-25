@@ -165,12 +165,12 @@ pub async fn serve(
     // Agent runs live in spawned tokio tasks — after a restart none of
     // them exist, so every `running` claim is dead. Release them all at
     // boot or threads stay bricked until the steal window expires.
-    match state.engine.meta.chat_release_dead_claims() {
+    match state.engine.meta.chat_release_dead_claims().await {
         Ok(n) if n > 0 => tracing::info!(released = n, "released dead chat run claims"),
         Err(e) => tracing::warn!(%e, "chat claim cleanup failed"),
         _ => {}
     }
-    auth::bootstrap_admin(&state.engine.meta)?;
+    auth::bootstrap_admin(&state.engine.meta).await?;
     let app = router(state);
     let addr: SocketAddr = bind
         .parse()
@@ -212,14 +212,14 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{SqliteMetadataDb, SearchEngine, VectorEngine};
+    use ragnarok_store::{MetadataStore, SearchEngine, VectorEngine};
     use std::path::Path;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     pub(crate) async fn app(dir: &Path) -> (Arc<AppState>, Router, CancellationToken) {
-        let meta = Arc::new(SqliteMetadataDb::open(&dir.join("m.db")).unwrap());
+        let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
         let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
         let embedder = Arc::new(HashingEmbedder::default());
         let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
@@ -243,7 +243,7 @@ mod tests {
             cancel.clone(),
             std::time::Duration::from_millis(50),
         );
-        auth::seed_test_session(&st);
+        auth::seed_test_session(&st).await;
         (st.clone(), router(st), cancel)
     }
 
@@ -317,8 +317,8 @@ mod tests {
         assert_eq!(v2["ocr_enabled"], false);
         assert_eq!(v2["base_permits"], 2);
         // persisted blob survives — reload through meta
-        let meta = ragnarok_store::SqliteMetadataDb::open(&dir.path().join("m.db")).unwrap();
-        let blob = meta.get_setting("runtime").unwrap().unwrap();
+        let meta = ragnarok_store::MetadataStore::sqlite(&dir.path().join("m.db")).unwrap();
+        let blob = meta.get_setting("runtime").await.unwrap().unwrap();
         assert!(blob.contains("\"chunk_max_tokens\":300"));
 
         // poll override: register a feed source, set its interval
@@ -332,7 +332,7 @@ mod tests {
             },
         );
         src.id = ragnarok_core::SourceId::from(sid);
-        meta.upsert_source(&src).unwrap();
+        meta.upsert_source(&src).await.unwrap();
         let (code, _) = post_j(
             &app,
             &format!("/api/v1/sources/{sid}/poll"),
@@ -353,6 +353,7 @@ mod tests {
         // persisted into the stored config
         let stored = meta
             .list_sources()
+            .await
             .unwrap()
             .into_iter()
             .find(|s| s.id.as_str() == sid)
@@ -396,7 +397,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (st, app, _c) = app(dir.path()).await;
         index_test_doc(&st, "backup/doc.txt", "snapshot me").await;
-        let admin = make_session(&st, "backup-admin", "admin");
+        let admin = make_session(&st, "backup-admin", "admin").await;
 
         // create
         let (code, v) = post_j(&app, "/api/v1/admin/backup", serde_json::json!({}), &admin).await;
@@ -405,8 +406,9 @@ mod tests {
         assert!(name.starts_with("ragnarok-backup-"));
 
         // the snapshot is a valid, queryable SQLite file
-        let snap = SqliteMetadataDb::open(&dir.path().join("backups").join(&name)).unwrap();
-        assert!(snap.doc_count().unwrap() >= 1);
+        let snap =
+            ragnarok_store::MetadataStore::sqlite(&dir.path().join("backups").join(&name)).unwrap();
+        assert!(snap.doc_count().await.unwrap() >= 1);
 
         // list
         let (code, v) = get_auth(&app, "/api/v1/admin/backup", &admin).await;
@@ -457,8 +459,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (st, app, _c) = app(dir.path()).await;
         index_test_doc(&st, "ss/invoice.txt", "Rechnung RE-42 netto").await;
-        let alice = make_session(&st, "alice", "user");
-        let bob = make_session(&st, "bob", "user");
+        let alice = make_session(&st, "alice", "user").await;
+        let bob = make_session(&st, "bob", "user").await;
 
         // invalid: no name / garbage request
         let (code, _) = post_j(
@@ -558,8 +560,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (st, app, _c) = app(dir.path()).await;
         st.rate_limiter.set_rate(60); // 1 req/sec, burst 60
-        let alice = make_session(&st, "rl-alice", "user");
-        let bob = make_session(&st, "rl-bob", "user");
+        let alice = make_session(&st, "rl-alice", "user").await;
+        let bob = make_session(&st, "rl-bob", "user").await;
 
         // burn alice's whole bucket
         for _ in 0..60 {
@@ -763,6 +765,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&sid, &f.display().to_string())
+            .await
             .unwrap()
             .unwrap();
 
@@ -793,6 +796,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&sid, "imap://INBOX/7.eml")
+            .await
             .unwrap()
             .unwrap();
         let res = app
@@ -973,6 +977,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&"s".into(), &gone.display().to_string())
+            .await
             .unwrap()
             .unwrap();
         std::fs::remove_file(&gone).unwrap();
@@ -1055,10 +1060,18 @@ mod tests {
     // auth + scope enforcement
     // ------------------------------------------------------------------
 
-    pub(crate) fn make_session(st: &AppState, uid: &str, role: &str) -> String {
-        st.engine.meta.create_user(uid, uid, "x", role).unwrap();
+    pub(crate) async fn make_session(st: &AppState, uid: &str, role: &str) -> String {
+        st.engine
+            .meta
+            .create_user(uid, uid, "x", role)
+            .await
+            .unwrap();
         let token = format!("tok-{uid}");
-        st.engine.meta.create_session(&token, uid, 3600).unwrap();
+        st.engine
+            .meta
+            .create_session(&token, uid, 3600)
+            .await
+            .unwrap();
         format!("Bearer {token}")
     }
 
@@ -1099,6 +1112,7 @@ mod tests {
                 &crate::auth::hash_password("pw123").unwrap(),
                 "user",
             )
+            .await
             .unwrap();
         let (code, _) = post_j(
             &app,
@@ -1169,7 +1183,7 @@ mod tests {
         .await;
 
         // regular user "alice" with allow-grant on /public/** only
-        let alice = make_session(&st, "alice", "user");
+        let alice = make_session(&st, "alice", "user").await;
         let fid = uuid::Uuid::new_v4().to_string();
         st.engine
             .meta
@@ -1179,10 +1193,12 @@ mod tests {
                 Some("alice"),
                 &serde_json::json!({"include": {"path": "/srv/docs/public/**"}}).to_string(),
             )
+            .await
             .unwrap();
         st.engine
             .meta
             .set_grants("alice", &[(fid.clone(), "allow".into())])
+            .await
             .unwrap();
 
         // alice searches: only the public doc is visible
@@ -1236,6 +1252,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&"s1".into(), "/srv/docs/secret/memo.txt")
+            .await
             .unwrap()
             .unwrap();
         let (code, _) = get_auth(
@@ -1263,7 +1280,7 @@ mod tests {
         index_test_doc(&st, "/srv/docs/secret/memo.txt", "pangolin secret memo").await;
 
         // non-admin cannot mint keys
-        let alice = make_session(&st, "alice", "user");
+        let alice = make_session(&st, "alice", "user").await;
         let (code, _) = post_j(
             &app,
             "/api/v1/apikeys",
@@ -1321,6 +1338,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&"s1".into(), "/srv/docs/secret/memo.txt")
+            .await
             .unwrap()
             .unwrap();
         let (code, _) = get_auth(
@@ -1445,7 +1463,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
 
         // scoped user: alice only sees /public/** → secret never listed
-        let alice = make_session(&st, "alice", "user");
+        let alice = make_session(&st, "alice", "user").await;
         let fid = uuid::Uuid::new_v4().to_string();
         st.engine
             .meta
@@ -1455,10 +1473,12 @@ mod tests {
                 Some("alice"),
                 &serde_json::json!({"include": {"path": "/srv/docs/public/**"}}).to_string(),
             )
+            .await
             .unwrap();
         st.engine
             .meta
             .set_grants("alice", &[(fid.clone(), "allow".into())])
+            .await
             .unwrap();
         let (code, v) = get_auth(&app, "/api/v1/documents", &alice).await;
         assert_eq!(code, StatusCode::OK);
@@ -1487,6 +1507,7 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&"s1".into(), "/srv/docs/public/chunky.txt")
+            .await
             .unwrap()
             .unwrap();
 
@@ -1518,7 +1539,7 @@ mod tests {
         assert_eq!(code, StatusCode::NOT_FOUND);
 
         // scoped user without grant → chunks 404 (no existence leak)
-        let bob = make_session(&st, "bob", "user");
+        let bob = make_session(&st, "bob", "user").await;
         let fid = uuid::Uuid::new_v4().to_string();
         st.engine
             .meta
@@ -1528,10 +1549,12 @@ mod tests {
                 Some("bob"),
                 &serde_json::json!({"include": {"path": "/elsewhere/**"}}).to_string(),
             )
+            .await
             .unwrap();
         st.engine
             .meta
             .set_grants("bob", &[(fid.clone(), "allow".into())])
+            .await
             .unwrap();
         let (code, _) = get_auth(&app, &format!("/api/v1/documents/{}/chunks", rec.id), &bob).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
@@ -1586,7 +1609,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        assert!(st.engine.meta.get_document(rec.id).unwrap().is_none());
+        assert!(st.engine.meta.get_document(rec.id).await.unwrap().is_none());
         let (code, _) = json_get(&app, &format!("/api/v1/documents/{}/chunks", rec.id)).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
         let res = app
@@ -1624,7 +1647,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let user = make_session(&st, "u-inf", "user");
+        let user = make_session(&st, "u-inf", "user").await;
         let (code, _) = get_auth(&app, "/api/v1/inference", &user).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         let (code, v) = json_get(&app, "/api/v1/inference").await;
@@ -1835,7 +1858,7 @@ mod tests {
                 poll_interval_secs: 3600,
             },
         );
-        st.engine.meta.upsert_source(&src).unwrap();
+        st.engine.meta.upsert_source(&src).await.unwrap();
         let doc_id = ragnarok_core::document_id(&src.id, &url);
         st.engine
             .meta
@@ -1851,6 +1874,7 @@ mod tests {
                 chunk_count: 1,
                 metadata: std::collections::HashMap::from([("remote_url".into(), url.clone())]),
             })
+            .await
             .unwrap();
         // no blob, no fs file → stream must hit the remote
         let res = app
@@ -1873,8 +1897,8 @@ mod tests {
     async fn chat_threads_are_per_user() {
         let dir = tempfile::tempdir().unwrap();
         let (st, app, cancel) = app(dir.path()).await;
-        let alice = make_session(&st, "alice", "user");
-        let bob = make_session(&st, "bob", "user");
+        let alice = make_session(&st, "alice", "user").await;
+        let bob = make_session(&st, "bob", "user").await;
 
         // alice creates a thread
         let (code, v) = post_j(&app, "/api/v1/chat/threads", serde_json::json!({}), &alice).await;
@@ -2097,7 +2121,7 @@ mod tests {
     }
 
     /// Point `chat_settings` at the mock provider.
-    fn use_mock(st: &crate::state::AppState, mock: &MockLlm) {
+    async fn use_mock(st: &crate::state::AppState, mock: &MockLlm) {
         st.engine
             .meta
             .chat_put_settings(&ragnarok_store::metadata::ChatSettingsRow {
@@ -2108,6 +2132,7 @@ mod tests {
                 context_tokens: 128_000,
                 ..Default::default()
             })
+            .await
             .unwrap();
     }
 
@@ -2180,6 +2205,7 @@ mod tests {
                 model: "m-a".into(),
                 ..Default::default()
             })
+            .await
             .unwrap();
 
         // GET /settings/models → id list from the mock
@@ -2237,7 +2263,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let user = make_session(&st, "probe-user", "user");
+        let user = make_session(&st, "probe-user", "user").await;
         let res = app
             .clone()
             .oneshot(
@@ -2288,7 +2314,7 @@ mod tests {
             script_finished("Velofahren stärkt das Herz. [1]"),
         ])
         .await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
 
         let res = app
@@ -2360,7 +2386,7 @@ mod tests {
             script_finished("Fertig."),
         ])
         .await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
 
         let res = app
@@ -2421,7 +2447,7 @@ mod tests {
             script_finished("Nach dem Stop vollendet."),
         ])
         .await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
 
         let res = app
@@ -2505,7 +2531,7 @@ mod tests {
             script_finished("Gelenkte Antwort."),
         ])
         .await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
 
         // steer on an idle thread → 409 (client falls back to /messages)
@@ -2581,6 +2607,7 @@ mod tests {
                 max_steps: 4,
                 ..Default::default()
             })
+            .await
             .unwrap();
         let tid = create_thread_id(&app).await;
         let res = app
@@ -2610,7 +2637,7 @@ mod tests {
         // step 1: empty completion (reasoning-only token exhaustion) →
         // the agent nudges once; step 2 finishes normally.
         let mock = mock_llm(vec![script_text(""), script_finished("Nach Nudge ok.")]).await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
         let res = app
             .clone()
@@ -2659,7 +2686,7 @@ mod tests {
             ),
         )];
         let mock = mock_llm(vec![parallel, script_finished("Beides gefunden.")]).await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
         let res = app
             .clone()
@@ -2708,7 +2735,7 @@ mod tests {
             script_finished("Fertig."),
         ])
         .await;
-        use_mock(&st, &mock);
+        use_mock(&st, &mock).await;
         let tid = create_thread_id(&app).await;
         let res = app
             .clone()
@@ -2777,7 +2804,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let s = st.engine.meta.chat_settings().unwrap();
+        let s = st.engine.meta.chat_settings().await.unwrap();
         assert_eq!(s.api_key, "sk-secret");
         assert_eq!(s.model, "m8");
 
@@ -2840,10 +2867,11 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
             .engine
             .meta
             .get_document_by_path(&sid, "imap://INBOX/9.eml#att:anhang.txt")
+            .await
             .unwrap()
             .expect("attachment child must be indexed");
         // no blob for the child — bytes live only in the parent
-        assert!(st.engine.meta.get_blob(child.id).unwrap().is_none());
+        assert!(st.engine.meta.get_blob(child.id).await.unwrap().is_none());
 
         let res = app
             .oneshot(
@@ -2878,7 +2906,7 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
             },
         );
         src.id = sid.clone();
-        st.engine.meta.upsert_source(&src).unwrap();
+        st.engine.meta.upsert_source(&src).await.unwrap();
 
         // --- ingest two docs with an overlapping term --------------
         st.pipeline
@@ -2932,6 +2960,7 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
             .engine
             .meta
             .get_document_by_path(&sid, "j/invoice.txt")
+            .await
             .unwrap()
             .unwrap();
         let (code, ctx) = json_get(

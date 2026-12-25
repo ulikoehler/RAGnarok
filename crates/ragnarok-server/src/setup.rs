@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// `GET /api/v1/setup` — everything the wizard needs in one call (admin).
 pub async fn status(State(st): State<Arc<AppState>>, _a: AdminAuth) -> impl IntoResponse {
     let meta = &st.engine.meta;
-    let done = matches!(meta.get_setting("setup_done"), Ok(Some(v)) if v == "1");
+    let done = matches!(meta.get_setting("setup_done").await, Ok(Some(v)) if v == "1");
     // stale = docs stamped with a different embedder than the live one
     // (the hashing → onnx switch makes every older doc stale)
     let fp = st.engine.embedder_name();
@@ -29,15 +29,17 @@ pub async fn status(State(st): State<Arc<AppState>>, _a: AdminAuth) -> impl Into
             sort: "indexed_at",
             desc: false,
         })
+        .await
         .map(|docs| {
             docs.iter()
                 .filter(|d| d.metadata.get("embedder").map(String::as_str) != Some(fp))
                 .count()
         })
         .unwrap_or(0);
-    let sources = meta.list_sources().map(|s| s.len()).unwrap_or(0);
+    let sources = meta.list_sources().await.map(|s| s.len()).unwrap_or(0);
     let llm = meta
         .chat_settings()
+        .await
         .map(|s| !s.base_url.is_empty() && !s.model.is_empty())
         .unwrap_or(false);
     let model = st
@@ -61,8 +63,8 @@ pub async fn done(
     State(st): State<Arc<AppState>>,
     auth: AdminAuth,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    st.engine.meta.set_setting("setup_done", "1")?;
-    audit_admin(&st, &auth, "setup.done", None, None);
+    st.engine.meta.set_setting("setup_done", "1").await?;
+    audit_admin(&st, &auth, "setup.done", None, None).await;
     Ok(Json(json!({ "done": true })))
 }
 
@@ -74,7 +76,7 @@ pub async fn done(
 /// dies with the unit/container and the plain exit is what restarts us —
 /// either way the daemon comes back.
 pub async fn restart(State(st): State<Arc<AppState>>, auth: AdminAuth) -> impl IntoResponse {
-    audit_admin(&st, &auth, "admin.restart", None, None);
+    audit_admin(&st, &auth, "admin.restart", None, None).await;
     let cancel = st.cancel.clone();
     tokio::spawn(async move {
         // let the response flush before tearing anything down
@@ -125,9 +127,9 @@ mod tests {
         let (_c, v) = get_auth(&app, "/api/v1/setup", TEST_BEARER).await;
         assert_eq!(v["staleDocs"], 0);
         // …but a foreign embedder stamp counts
-        let mut rec = st.engine.meta.list_documents(None).unwrap()[0].clone();
+        let mut rec = st.engine.meta.list_documents(None).await.unwrap()[0].clone();
         rec.metadata.insert("embedder".into(), "onnx-bge-m3".into());
-        st.engine.meta.upsert_document(&rec).unwrap();
+        st.engine.meta.upsert_document(&rec).await.unwrap();
         let (_c, v) = get_auth(&app, "/api/v1/setup", TEST_BEARER).await;
         assert_eq!(v["staleDocs"], 1);
 
@@ -138,7 +140,7 @@ mod tests {
         assert_eq!(v["done"], true);
 
         // non-admin → 403
-        let tok = make_session(&st, "u-setup", "user");
+        let tok = make_session(&st, "u-setup", "user").await;
         let (code, _) = get_auth(&app, "/api/v1/setup", &tok).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         cancel.cancel();

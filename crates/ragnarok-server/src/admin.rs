@@ -41,7 +41,7 @@ pub async fn list_users(
     State(st): State<Arc<AppState>>,
     _a: AdminAuth,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.meta.list_users()?))
+    Ok(Json(st.engine.meta.list_users().await?))
 }
 
 pub async fn create_user(
@@ -59,18 +59,22 @@ pub async fn create_user(
     if st
         .engine
         .meta
-        .user_by_username(req.username.trim())?
+        .user_by_username(req.username.trim())
+        .await?
         .is_some()
     {
         return Err(Error::InvalidInput("username already exists".into()).into());
     }
     let id = uuid::Uuid::new_v4().to_string();
-    st.engine.meta.create_user(
-        &id,
-        req.username.trim(),
-        &hash_password(&req.password)?,
-        &req.role,
-    )?;
+    st.engine
+        .meta
+        .create_user(
+            &id,
+            req.username.trim(),
+            &hash_password(&req.password)?,
+            &req.role,
+        )
+        .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }
 
@@ -89,7 +93,8 @@ pub async fn update_user(
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     st.engine
         .meta
-        .user_by_id(&id)?
+        .user_by_id(&id)
+        .await?
         .ok_or_else(|| Error::InvalidInput(format!("no such user: {id}")))?;
     if let Some(r) = &req.role {
         if !matches!(r.as_str(), "admin" | "user") {
@@ -112,7 +117,8 @@ pub async fn update_user(
     };
     st.engine
         .meta
-        .update_user(&id, req.role.as_deref(), req.disabled, pass_hash.as_deref())?;
+        .update_user(&id, req.role.as_deref(), req.disabled, pass_hash.as_deref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -124,7 +130,7 @@ pub async fn delete_user(
     if id == a.0.id {
         return Err(Error::InvalidInput("cannot delete your own account".into()).into());
     }
-    st.engine.meta.delete_user(&id)?;
+    st.engine.meta.delete_user(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -133,7 +139,7 @@ pub async fn get_grants(
     _a: AdminAuth,
     Path(id): Path<String>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.meta.grants_for_user(&id)?))
+    Ok(Json(st.engine.meta.grants_for_user(&id).await?))
 }
 
 pub async fn set_grants(
@@ -149,9 +155,10 @@ pub async fn set_grants(
     }
     st.engine
         .meta
-        .user_by_id(&id)?
+        .user_by_id(&id)
+        .await?
         .ok_or_else(|| Error::InvalidInput(format!("no such user: {id}")))?;
-    st.engine.meta.set_grants(&id, &grants)?;
+    st.engine.meta.set_grants(&id, &grants).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -183,7 +190,7 @@ pub async fn list_filters(
     auth: SessionAuth,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     let uid = (!auth.is_admin()).then_some(auth.0.id.as_str());
-    Ok(Json(st.engine.meta.filters_for_user(uid)?))
+    Ok(Json(st.engine.meta.filters_for_user(uid).await?))
 }
 
 pub async fn create_filter(
@@ -199,12 +206,15 @@ pub async fn create_filter(
     }
     parse_expr(&req.expr)?;
     let id = uuid::Uuid::new_v4().to_string();
-    st.engine.meta.create_filter(
-        &id,
-        req.name.trim(),
-        (!req.global).then_some(auth.0.id.as_str()),
-        &req.expr.to_string(),
-    )?;
+    st.engine
+        .meta
+        .create_filter(
+            &id,
+            req.name.trim(),
+            (!req.global).then_some(auth.0.id.as_str()),
+            &req.expr.to_string(),
+        )
+        .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }
 
@@ -217,7 +227,8 @@ pub async fn update_filter(
     let row = st
         .engine
         .meta
-        .get_filter(&id)?
+        .get_filter(&id)
+        .await?
         .ok_or_else(|| Error::InvalidInput(format!("no such filter: {id}")))?;
     if row.owner_id.as_deref() != Some(auth.0.id.as_str()) && !auth.is_admin() {
         return Err(Error::InvalidInput("not your filter".into()).into());
@@ -228,7 +239,8 @@ pub async fn update_filter(
     parse_expr(&req.expr)?;
     st.engine
         .meta
-        .update_filter(&id, req.name.trim(), &req.expr.to_string())?;
+        .update_filter(&id, req.name.trim(), &req.expr.to_string())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -240,12 +252,13 @@ pub async fn delete_filter(
     let row = st
         .engine
         .meta
-        .get_filter(&id)?
+        .get_filter(&id)
+        .await?
         .ok_or_else(|| Error::InvalidInput(format!("no such filter: {id}")))?;
     if row.owner_id.as_deref() != Some(auth.0.id.as_str()) && !auth.is_admin() {
         return Err(Error::InvalidInput("not your filter".into()).into());
     }
-    st.engine.meta.delete_filter(&id)?;
+    st.engine.meta.delete_filter(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -435,7 +448,7 @@ mod tests {
         assert!(res.status().is_success());
 
         // non-admin is rejected from admin routes (session user, role user)
-        let bearer = make_session(&st, "carol", "user");
+        let bearer = make_session(&st, "carol", "user").await;
         let (code, _) = get_auth(&app, "/api/v1/admin/users", &bearer).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
     }

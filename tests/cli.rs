@@ -375,7 +375,7 @@ fn passwd_resets_password_and_kills_sessions() {
     let cfg = iso_cfg(&data);
 
     // seed a user + a live session directly in the metadata store
-    let meta = ragnarok_store::MetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
+    let meta = ragnarok_store::SqliteMetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
     meta.create_user("u-cli", "cli-admin", "old-hash", "admin")
         .unwrap();
     meta.create_session("tok-old", "u-cli", 3600).unwrap();
@@ -402,7 +402,7 @@ fn passwd_resets_password_and_kills_sessions() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("updated"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("session"));
 
-    let meta = ragnarok_store::MetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
+    let meta = ragnarok_store::SqliteMetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
     let (_, hash) = meta.user_by_username("cli-admin").unwrap().unwrap();
     assert_ne!(hash, "old-hash");
     assert!(meta.session_user("tok-old").unwrap().is_none());
