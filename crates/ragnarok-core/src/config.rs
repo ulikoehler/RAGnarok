@@ -109,6 +109,17 @@ impl QdrantConfig {
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "chunks".to_string())
     }
+
+    /// `scheme://host:port` rendering of the resolved URL for logs —
+    /// strips any userinfo so credentials can never leak into output.
+    pub fn endpoint_label(&self) -> String {
+        let url = self.resolved_url();
+        let after_scheme = url.split("://").nth(1).unwrap_or(&url);
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let scheme = url.split("://").next().unwrap_or("http");
+        format!("{scheme}://{host_port}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

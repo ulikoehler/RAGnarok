@@ -247,14 +247,15 @@ fn resolve_backend(
 }
 
 /// Open the configured metadata backend — postgres when
-/// `[storage.postgres]` is set, sqlite otherwise.
+/// `[storage.postgres]` is set *or* `RAGNAROK_PG_URL` is in the
+/// environment (env alone opts in: compose sets no config file),
+/// sqlite otherwise.
 async fn open_metadata(cfg: &RagnarokConfig) -> Result<Arc<ragnarok_store::MetadataStore>> {
-    if let Some(pg) = &cfg.storage.postgres {
-        if let Some(url) = pg.resolved_url() {
-            return Ok(Arc::new(
-                ragnarok_store::MetadataStore::postgres(&url, pg.pool_size).await?,
-            ));
-        }
+    let pg = cfg.storage.postgres.clone().unwrap_or_default();
+    if let Some(url) = pg.resolved_url() {
+        return Ok(Arc::new(
+            ragnarok_store::MetadataStore::postgres(&url, pg.pool_size).await?,
+        ));
     }
     Ok(Arc::new(ragnarok_store::MetadataStore::sqlite(
         &cfg.data_dir.join("ragnarok.db"),
@@ -532,6 +533,21 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         &cfg.storage.qdrant_config(),
     )
     .await?;
+    // storage preflight summary — backend names/versions only, never
+    // credentials (the pg URL stays out of every log line)
+    let qdrant_cfg = cfg.storage.qdrant_config();
+    let qdrant_version = engine
+        .vectors
+        .server_version()
+        .await
+        .unwrap_or_else(|_| "?".to_string());
+    tracing::info!(
+        metadata = meta.backend_name(),
+        pg_version = meta.pg_server_version().unwrap_or("-"),
+        qdrant = %format!("{}@{}", qdrant_version, qdrant_cfg.endpoint_label()),
+        collection = %qdrant_cfg.resolved_collection(),
+        "storage backends validated"
+    );
     // a canary-time GPU death is already settled — persist it now instead
     // of waiting for the first ingested doc
     if let Some(reason) = embedder.gpu_dead() {

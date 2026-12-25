@@ -46,6 +46,23 @@ impl MetadataStore {
             Self::Postgres(m) => m.path(),
         }
     }
+
+    /// Backend label for logs — `sqlite` or `postgres`.
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "sqlite",
+            Self::Postgres(_) => "postgres",
+        }
+    }
+
+    /// Postgres `server_version` (e.g. "17.2") when on the postgres
+    /// backend; `None` on sqlite. Never contains credentials.
+    pub fn pg_server_version(&self) -> Option<&str> {
+        match self {
+            Self::Postgres(m) => Some(m.pg().server_version()),
+            Self::Sqlite(_) => None,
+        }
+    }
 }
 
 impl MetadataStore {

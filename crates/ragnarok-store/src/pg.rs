@@ -13,8 +13,15 @@ use deadpool_postgres::{Manager, Object, Pool, Runtime};
 use ragnarok_core::{Error, Result};
 use std::str::FromStr;
 
+/// Minimum supported server version — `server_version_num` of 160000
+/// is PostgreSQL 16. Epic S targets pg16+ (compose ships 17).
+pub const MIN_SERVER_VERSION_NUM: i32 = 160_000;
+
 pub struct Pg {
     pool: Pool,
+    /// `server_version` string captured at connect (e.g. "17.2") —
+    /// reported in the boot summary; never contains credentials.
+    server_version: String,
 }
 
 impl std::fmt::Debug for Pg {
@@ -41,13 +48,22 @@ impl Pg {
             .map_err(|e| Error::Config(format!("postgres pool setup failed: {e}")))?;
         // Fail fast: one connection attempt surfaces auth/network
         // problems at boot instead of on first query.
-        let _ = pool.get().await.map_err(|_| {
+        let client = pool.get().await.map_err(|_| {
             Error::Config(format!(
                 "cannot reach postgres at {endpoint} — is the service running? \
-                     (see docs: compose-first deployment)"
+                     (see docs/deployment.md)"
             ))
         })?;
-        Ok(Pg { pool })
+        let server_version = check_server_version(&client, &endpoint).await?;
+        Ok(Pg {
+            pool,
+            server_version,
+        })
+    }
+
+    /// `server_version` reported by the server at connect time.
+    pub fn server_version(&self) -> &str {
+        &self.server_version
     }
 
     /// Apply pending schema migrations (serialized by advisory lock).
@@ -68,6 +84,29 @@ impl Pg {
             .await
             .map_err(|e| Error::Metadata(format!("postgres pool exhausted/error: {e}")))
     }
+}
+
+/// Refuse servers below [`MIN_SERVER_VERSION_NUM`] — schema and query
+/// idioms assume pg16+ (compose ships 17). Returns the `server_version`
+/// string on success; the URL is never included in errors.
+async fn check_server_version(client: &Object, endpoint: &str) -> Result<String> {
+    let row = client
+        .query_one(
+            "SELECT current_setting('server_version'), \
+                    current_setting('server_version_num')::int",
+            &[],
+        )
+        .await
+        .map_err(|e| Error::Config(format!("postgres version probe failed at {endpoint}: {e}")))?;
+    let version: String = row.get(0);
+    let num: i32 = row.get(1);
+    if num < MIN_SERVER_VERSION_NUM {
+        return Err(Error::Config(format!(
+            "postgres {version} at {endpoint} is too old — PostgreSQL 16+ \
+             required (compose ships postgres:17-alpine; see docs/deployment.md)"
+        )));
+    }
+    Ok(version)
 }
 
 /// Best-effort `host:port` rendering for error messages.

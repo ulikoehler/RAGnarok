@@ -38,6 +38,12 @@ const VEC_DENSE: &str = "dense";
 /// Payload key carrying the owning document id (scope filter target).
 const PAYLOAD_DOC_ID: &str = "doc_id";
 
+/// Minimum qdrant server version `(major, minor)` — 1.20 is the floor
+/// of `qdrant-client` 1.21's own compatibility window (same major,
+/// minor diff ≤ 1). Keep in sync with the pinned image in
+/// `docker-compose.yml` and `QDRANT_VERSION` in ragnarok-testsupport.
+pub const MIN_QDRANT_VERSION: (u64, u64) = (1, 20);
+
 /// One retrieval result: point id + similarity score (higher = better).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoredPoint {
@@ -92,6 +98,49 @@ fn qdrant_err(e: QdrantError) -> Error {
     Error::VectorStore(format!("qdrant: {e}"))
 }
 
+/// `scheme://host:port` rendering — strips userinfo so credentials in
+/// the configured URL never reach logs or error messages.
+fn scrub_url(url: &str) -> String {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let scheme = url.split("://").next().unwrap_or("http");
+    format!("{scheme}://{host_port}")
+}
+
+/// Probe `health_check` and refuse servers below [`MIN_QDRANT_VERSION`].
+/// The version string is `major.minor.patch` (possibly with a pre-release
+/// suffix) — only the leading numeric components are compared.
+async fn check_server_version(client: &Qdrant, url: &str) -> Result<()> {
+    let endpoint = scrub_url(url);
+    let health = client.health_check().await.map_err(|e| {
+        Error::VectorStore(format!(
+            "cannot reach qdrant at {endpoint} — is the service running? \
+             (see docs/deployment.md): {e}"
+        ))
+    })?;
+    let raw = health.version;
+    match parse_version(&raw) {
+        Some(v) if v >= MIN_QDRANT_VERSION => Ok(()),
+        Some(_) => Err(Error::VectorStore(format!(
+            "qdrant {raw} at {endpoint} is too old — version {MIN_QDRANT_VERSION:?} \
+             or newer required (compose pins v1.21.0; see docs/deployment.md)"
+        ))),
+        None => Err(Error::VectorStore(format!(
+            "qdrant at {endpoint} reported unparseable version '{raw}' — \
+             expected major.minor.patch"
+        ))),
+    }
+}
+
+/// Parse the leading `major.minor` of a dotted version string.
+fn parse_version(v: &str) -> Option<(u64, u64)> {
+    let mut it = v.split('.');
+    let major = it.next()?.trim_start_matches('v').parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 fn point_id(id: ChunkId) -> PointId {
     PointId::from(id.into_uuid().to_string())
 }
@@ -123,8 +172,13 @@ impl VectorEngine {
     /// on the metadata side.
     pub async fn open(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
         let client = Qdrant::from_url(url).build().map_err(|e| {
-            Error::VectorStore(format!("cannot reach qdrant at {url}: {e}"))
+            Error::VectorStore(format!(
+                "cannot reach qdrant at {} — is the service running? \
+                 (see docs/deployment.md): {e}",
+                scrub_url(url)
+            ))
         })?;
+        check_server_version(&client, url).await?;
         let engine = Self {
             client,
             collection: collection.to_string(),
@@ -146,6 +200,16 @@ impl VectorEngine {
     /// Same as [`open`]; kept for call-site clarity.
     pub async fn create(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
         Self::open(url, collection, dense_dim).await
+    }
+
+    /// Server version reported by `health_check` (for the boot summary).
+    pub async fn server_version(&self) -> Result<String> {
+        Ok(self
+            .client
+            .health_check()
+            .await
+            .map_err(qdrant_err)?
+            .version)
     }
 
     async fn create_collection(&self, dense_dim: usize) -> Result<()> {
@@ -480,6 +544,16 @@ mod tests {
         assert!(s > 0.9 && s <= 1.0);
         assert_eq!(maxsim(&[], &doc), 0.0);
         assert_eq!(maxsim(&q, &[]), 0.0);
+    }
+
+    #[test]
+    fn parse_version_extracts_major_minor() {
+        assert_eq!(parse_version("1.21.0"), Some((1, 21)));
+        assert_eq!(parse_version("v1.20.3"), Some((1, 20)));
+        assert_eq!(parse_version("1.21.0-rc.1"), Some((1, 21)));
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("1"), None);
+        assert_eq!(parse_version("x.y.z"), None);
     }
 
     /// Fresh collection per test; `VectorEngine::open` creates it with
