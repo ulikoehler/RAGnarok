@@ -371,9 +371,14 @@ pub struct RetrievalConfig {
 pub struct Bm25Config {
     /// Sparse-vector flavor: `sparse` = application-computed BM25 weights
     /// stored as a named sparse vector (R1.2, the default); `fulltext`
-    /// = qdrant payload text index scored server-side (lands in R1.3 —
-    /// selecting it before then fails engine open with a clear error).
+    /// = qdrant payload text index scored server-side (R1.3). Switching
+    /// flavors on an existing index is refused at engine open — points
+    /// carry only one lexical representation, so a change requires a
+    /// full reindex.
     pub flavor: Bm25Flavor,
+    /// Snowball stemmer language for the `fulltext` flavor's payload
+    /// text index (e.g. `"english"`, `"german"`); ignored by `sparse`.
+    pub language: String,
     /// BM25 term-frequency saturation.
     pub k1: f32,
     /// BM25 document-length normalization strength.
@@ -388,6 +393,7 @@ impl Default for Bm25Config {
     fn default() -> Self {
         Bm25Config {
             flavor: Bm25Flavor::Sparse,
+            language: "english".into(),
             k1: 1.2,
             b: 0.75,
             refresh_batch: 500,
@@ -395,6 +401,30 @@ impl Default for Bm25Config {
         }
     }
 }
+
+/// Snowball stemmer languages qdrant's `fulltext` BM25 index accepts
+/// (rust-stemmers set). Validated at config load so a typo fails fast
+/// instead of surfacing as a qdrant index-creation error at boot.
+pub const SNOWBALL_LANGUAGES: &[&str] = &[
+    "arabic",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "italian",
+    "norwegian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "spanish",
+    "swedish",
+    "tamil",
+    "turkish",
+];
 
 /// BM25 backend flavor — strict-parsed: unknown values fail config load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +637,14 @@ impl RagnarokConfig {
                 ));
             }
         }
+        let lang = self.retrieval.bm25.language.as_str();
+        if !SNOWBALL_LANGUAGES.contains(&lang) {
+            return Err(Error::Config(format!(
+                "retrieval.bm25.language '{lang}' is not a supported Snowball \
+                 stemmer ({})",
+                SNOWBALL_LANGUAGES.join(", ")
+            )));
+        }
         Ok(())
     }
 }
@@ -676,6 +714,7 @@ mod tests {
         // fresh deployment: sparse flavor is the effective default
         let cfg = RagnarokConfig::default();
         assert_eq!(cfg.retrieval.bm25.flavor, Bm25Flavor::Sparse);
+        assert_eq!(cfg.retrieval.bm25.language, "english");
         assert_eq!(cfg.retrieval.bm25.k1, 1.2);
         assert_eq!(cfg.retrieval.bm25.b, 0.75);
         assert_eq!(cfg.retrieval.bm25.refresh_batch, 500);
@@ -691,6 +730,14 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.retrieval.bm25.flavor, Bm25Flavor::Fulltext);
         assert_eq!(cfg.retrieval.bm25.k1, 1.5);
+
+        // snowball language is configurable; unknown values fail at
+        // validate() rather than at qdrant index creation
+        let mut cfg = RagnarokConfig::default();
+        cfg.retrieval.bm25.language = "german".into();
+        cfg.validate().unwrap();
+        cfg.retrieval.bm25.language = "klingon".into();
+        assert!(cfg.validate().is_err());
 
         // unknown flavor values fail strict parsing
         assert!(

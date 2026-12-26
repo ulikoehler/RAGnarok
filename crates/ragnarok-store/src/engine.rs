@@ -1,6 +1,6 @@
 use crate::bm25;
 use crate::spike::{SpikeFlavor, SpikeLexical};
-use crate::vector::{reciprocal_rank_fusion, ChunkVector, ScoredPoint, VectorEngine};
+use crate::vector::{reciprocal_rank_fusion, Bm25Query, ChunkVector, ScoredPoint, VectorEngine};
 use crate::MetadataStore;
 use ragnarok_core::config::{Bm25Config, Bm25Flavor, QdrantConfig};
 use ragnarok_core::scope::Permitted;
@@ -127,22 +127,41 @@ impl SearchEngine {
             }
             _ => {}
         }
+        // The BM25 flavor is recorded once and locked: points carry only
+        // one lexical representation (sparse vector XOR payload text),
+        // so switching flavors on an existing index would silently drop
+        // the channel — refuse with a reindex instruction instead, same
+        // contract as `vector_dim` above.
+        let flavor_name = match bm25.flavor {
+            Bm25Flavor::Sparse => "sparse",
+            Bm25Flavor::Fulltext => "fulltext",
+        };
+        match meta.get_setting("bm25_flavor_active").await {
+            Ok(Some(stored)) if stored != flavor_name => {
+                return Err(ragnarok_core::Error::Internal(format!(
+                    "bm25 flavor changed: index was built with \"{stored}\" but the \
+                     active config selects \"{flavor_name}\" — switch the flavor \
+                     back or reindex (reindex all documents so every chunk \
+                     carries the new lexical representation)"
+                )));
+            }
+            Ok(None) => {
+                let _ = meta.set_setting("bm25_flavor_active", flavor_name).await;
+            }
+            _ => {}
+        }
         let vectors = VectorEngine::open(
             &qdrant.resolved_url(),
             &qdrant.resolved_collection(),
             dense_dim,
+            &bm25,
         )
         .await?;
-        if bm25.flavor == Bm25Flavor::Fulltext {
-            return Err(ragnarok_core::Error::InvalidInput(
-                "retrieval.bm25.flavor = \"fulltext\" is not implemented yet \
-                 (scheduled for R1.3) — use \"sparse\""
-                    .into(),
-            ));
-        }
         // BM25 corpus stats must agree with the chunks table before any
         // vector is computed — one-time backfill on pre-R1.2 databases,
-        // no-op otherwise.
+        // no-op otherwise. Maintained under both flavors (R1.3): the
+        // sparse channel needs them for doc vectors, and keeping them
+        // warm makes a flavor switch + reindex honest.
         meta.bm25_ensure_stats().await?;
         let mut engine = Self::new(vectors, meta, embedder);
         engine.bm25 = bm25;
@@ -157,6 +176,16 @@ impl SearchEngine {
             );
         }
         Ok(Arc::new(engine))
+    }
+
+    /// Build the lexical-channel query input for the configured flavor:
+    /// app-side sparse weights for `sparse`, raw text for `fulltext`
+    /// (R1.3 — qdrant tokenizes/stems/scores it server-side).
+    fn bm25_query(&self, query: &str) -> Bm25Query {
+        match self.bm25.flavor {
+            Bm25Flavor::Sparse => Bm25Query::Sparse(bm25::query_vector(query)),
+            Bm25Flavor::Fulltext => Bm25Query::Text(query.to_string()),
+        }
     }
 
     /// Store a fully-embedded document: metadata + chunk offsets + vectors.
@@ -201,26 +230,36 @@ impl SearchEngine {
                 spike.remove_many(&stale_ids).await?;
             }
         }
-        // BM25 sparse vectors (R1.2): tokenise once, snapshot corpus
-        // stats for the term set, then bake `idf · tf_sat` weights —
-        // point-in-time IDF; R1.7's refresh rewrites them as stats drift.
-        // The stats snapshot precedes `replace_chunks`, so the new
-        // document's own chunks are not yet counted (standard BM25
-        // treats df as corpus state before this write).
-        let tokenized: Vec<Vec<String>> = chunks.iter().map(|c| bm25::tokenize(&c.text)).collect();
-        let mut terms: Vec<String> = tokenized
-            .iter()
-            .flatten()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        terms.shrink_to_fit();
-        let stats = self.meta.bm25_stats(&terms).await?;
-        let sparse: Vec<Vec<(u32, f32)>> = tokenized
-            .iter()
-            .map(|toks| bm25::doc_vector(toks, &self.bm25, &stats))
-            .collect();
+        // BM25 lexical vectors (R1.2/R1.3), selected by flavor:
+        // * `sparse` — tokenise once, snapshot corpus stats for the term
+        //   set, then bake `idf · tf_sat` weights (point-in-time IDF;
+        //   R1.7's refresh rewrites them as stats drift). The stats
+        //   snapshot precedes `replace_chunks`, so the new document's
+        //   own chunks are not yet counted (standard BM25 treats df as
+        //   corpus state before this write).
+        // * `fulltext` — no app-side weights at all: the chunk text is
+        //   duplicated into the point's `text` payload field and scored
+        //   by qdrant's BM25 text index server-side.
+        let sparse: Vec<Vec<(u32, f32)>> = if self.bm25.flavor == Bm25Flavor::Sparse {
+            let tokenized: Vec<Vec<String>> =
+                chunks.iter().map(|c| bm25::tokenize(&c.text)).collect();
+            let mut terms: Vec<String> = tokenized
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            terms.shrink_to_fit();
+            let stats = self.meta.bm25_stats(&terms).await?;
+            tokenized
+                .iter()
+                .map(|toks| bm25::doc_vector(toks, &self.bm25, &stats))
+                .collect()
+        } else {
+            vec![Vec::new(); chunks.len()]
+        };
+        let fulltext = self.bm25.flavor == Bm25Flavor::Fulltext;
         let items: Vec<ChunkVector<'_>> = chunks
             .iter()
             .zip(triples.iter())
@@ -230,6 +269,7 @@ impl SearchEngine {
                 doc_id: doc_id.as_str(),
                 triple: t,
                 bm25: bm,
+                text: fulltext.then_some(c.text.as_str()),
             })
             .collect();
         vectors.upsert_chunks(&items).await?;
@@ -310,7 +350,7 @@ impl SearchEngine {
                 None => {
                     self.vectors
                         .bm25_search(
-                            &bm25::query_vector(&req.query),
+                            self.bm25_query(&req.query),
                             req.limit.max(16),
                             VectorEngine::scope_filter(perm),
                         )
@@ -380,7 +420,7 @@ impl SearchEngine {
                 Some(spike) => spike.search(&req.query, req.fts_candidates, filter).await?,
                 None => {
                     self.vectors
-                        .bm25_search(&bm25::query_vector(&req.query), req.fts_candidates, filter)
+                        .bm25_search(self.bm25_query(&req.query), req.fts_candidates, filter)
                         .await?
                 }
             }
@@ -549,7 +589,7 @@ impl SearchEngine {
                 Some(spike) => spike.search(&req.query, req.fts_candidates, None).await?,
                 None => {
                     self.vectors
-                        .bm25_search(&bm25::query_vector(&req.query), req.fts_candidates, None)
+                        .bm25_search(self.bm25_query(&req.query), req.fts_candidates, None)
                         .await?
                 }
             }
@@ -595,6 +635,19 @@ mod tests {
         ragnarok_testsupport::QdrantTestCollection,
         Arc<SearchEngine>,
     ) {
+        engine_with(Default::default()).await
+    }
+
+    /// [`engine`] with an explicit `[retrieval.bm25]` config — the
+    /// flavor-mismatch and fulltext-channel tests need non-defaults.
+    pub(super) async fn engine_with(
+        bm25: Bm25Config,
+    ) -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let pg = ragnarok_testsupport::postgres()
             .await
@@ -610,7 +663,7 @@ mod tests {
             Arc::new(HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
-            Default::default(),
+            bm25,
         )
         .await
         .unwrap();
@@ -1288,5 +1341,108 @@ mod bm25_channel_tests {
         let hits = e.search(&req).await.unwrap();
         assert_eq!(hits.len(), 1, "post-upgrade lexical: {hits:?}");
         assert_eq!(hits[0].path, "/upgraded.txt");
+    }
+
+    fn fulltext_bm25() -> Bm25Config {
+        Bm25Config {
+            flavor: Bm25Flavor::Fulltext,
+            ..Default::default()
+        }
+    }
+
+    /// R1.3 acceptance: the `fulltext` flavor ensures the `text` payload
+    /// index at open, duplicates chunk text into point payloads, and
+    /// serves lexical queries — including Snowball stemming, which the
+    /// app-side sparse channel does not do.
+    #[tokio::test]
+    async fn fulltext_flavor_serves_lexical_and_stems() {
+        let (_t, _pg, col, e) = engine_with(fulltext_bm25()).await;
+
+        // the text payload index exists on the collection
+        let info: serde_json::Value = reqwest::Client::new()
+            .get(format!("{}/collections/{}", col.rest_url(), col.name()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            info["result"]["payload_schema"]["text"].is_object(),
+            "payload_schema: {}",
+            info["result"]["payload_schema"]
+        );
+
+        index(
+            &e,
+            "/running.txt",
+            "the nightly migration is running smoothly again",
+        )
+        .await;
+        index(&e, "/static.txt", "a static configuration reference").await;
+
+        // exact term
+        let mut req = SearchRequest::new("migration");
+        req.mode = Some("lexical".into());
+        req.limit = 5;
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits.len(), 1, "lexical: {hits:?}");
+        assert_eq!(hits[0].path, "/running.txt");
+
+        // stemming: english snowball reduces "running"→"run", so the
+        // bare stem matches (the sparse channel has no stemmer)
+        let mut req = SearchRequest::new("run");
+        req.mode = Some("lexical".into());
+        req.limit = 5;
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits.len(), 1, "stemmed lexical: {hits:?}");
+        assert_eq!(hits[0].path, "/running.txt");
+    }
+
+    /// R1.3 acceptance: the active flavor is recorded in
+    /// `runtime_settings` at first open; reopening with a different
+    /// flavor refuses with a reindex instruction (points carry only one
+    /// lexical representation).
+    #[tokio::test]
+    async fn flavor_switch_requires_reindex() {
+        let (t, pg, col, e) = engine().await;
+        assert_eq!(
+            e.meta
+                .get_setting("bm25_flavor_active")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sparse")
+        );
+        drop(e);
+
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let err = SearchEngine::open(
+            t.path(),
+            meta,
+            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            fulltext_bm25(),
+        )
+        .await
+        .err()
+        .expect("flavor switch must refuse to boot");
+        let msg = err.to_string();
+        assert!(msg.contains("bm25 flavor changed"), "{msg}");
+        assert!(msg.contains("reindex"), "{msg}");
+
+        // same flavor still opens fine
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        SearchEngine::open(
+            t.path(),
+            meta,
+            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            Default::default(),
+        )
+        .await
+        .unwrap();
     }
 }

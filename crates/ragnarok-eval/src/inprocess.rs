@@ -7,6 +7,7 @@ use crate::golden::{self, GoldenQuery};
 use crate::score;
 use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
 use anyhow::{Context, Result};
+use ragnarok_core::config::Bm25Config;
 use ragnarok_core::ResourceConfig;
 use ragnarok_core::{CrawlerConfig, QdrantConfig, SearchHit, Source, SourceConfig};
 use ragnarok_crawler::IngestPipeline;
@@ -25,6 +26,10 @@ pub struct InprocessRun {
     pub golden_path: PathBuf,
     pub label: String,
     pub tuning: SearchTuning,
+    /// BM25 flavor + params for the throwaway engine — defaults to
+    /// `[retrieval.bm25]` defaults (sparse). R1.3 runs `--bm25-flavor
+    /// fulltext` for the per-flavor comparison.
+    pub bm25: Bm25Config,
 }
 
 /// Read `corpus-truth.json` for artifact provenance (best-effort).
@@ -113,7 +118,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         embedder.clone(),
         dense_dim,
         &qcfg,
-        Default::default(),
+        opts.bm25.clone(),
     )
     .await?;
 

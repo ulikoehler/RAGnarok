@@ -21,14 +21,16 @@
 //! remaining FTS5 path formally).
 
 use qdrant_client::qdrant::{
-    quantization_config, r#match::MatchValue, vector_output, vectors_config, vectors_output,
-    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+    payload_index_params, quantization_config, r#match::MatchValue, vector_output, vectors_config,
+    vectors_output, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
     CreateVectorNameRequestBuilder, Distance, FieldType, Filter, GetPointsBuilder,
-    HnswConfigDiffBuilder, PointId, PointStruct, QueryPointsBuilder, ScalarQuantizationBuilder,
-    SparseVectorConfig, SparseVectorCreationConfigBuilder, SparseVectorParams, UpsertPointsBuilder,
-    Vector, VectorParamsBuilder, Vectors, VectorsConfigBuilder,
+    HnswConfigDiffBuilder, PointId, PointStruct, Query, QueryPointsBuilder,
+    ScalarQuantizationBuilder, SparseVectorConfig, SparseVectorCreationConfigBuilder,
+    SparseVectorParams, TextIndexParamsBuilder, TextQueryBuilder, TokenizerType,
+    UpsertPointsBuilder, Vector, VectorParamsBuilder, Vectors, VectorsConfigBuilder,
 };
 use qdrant_client::{Qdrant, QdrantError};
+use ragnarok_core::config::{Bm25Config, Bm25Flavor};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{ChunkId, EmbeddingTriple, Error, Result};
 use std::collections::HashMap;
@@ -41,6 +43,10 @@ const VEC_DENSE: &str = "dense";
 pub(crate) use crate::bm25::VEC_BM25;
 /// Payload key carrying the owning document id (scope filter target).
 const PAYLOAD_DOC_ID: &str = "doc_id";
+/// Payload field + fulltext index name for the R1.3 `fulltext` BM25
+/// flavor — the chunk text is duplicated into the payload and scored
+/// server-side (`TextIndexParams` BM25).
+const FIELD_TEXT: &str = "text";
 
 /// Minimum qdrant server version `(major, minor)` — 1.20 is the floor
 /// of `qdrant-client` 1.21's own compatibility window (same major,
@@ -185,13 +191,25 @@ pub struct CollectionStats {
 }
 
 /// One chunk's vectors for [`VectorEngine::upsert_chunks`]: the dense
-/// embedding plus the optional BM25 sparse vector (R1.2).
+/// embedding plus the lexical representation selected by the configured
+/// BM25 flavor — sparse `(index, weight)` pairs for `sparse`, the chunk
+/// text as a `text` payload field for `fulltext` (R1.3).
 pub struct ChunkVector<'a> {
     pub id: ChunkId,
     pub doc_id: &'a str,
     pub triple: &'a EmbeddingTriple,
     /// `(index, weight)` sparse pairs from [`crate::bm25::doc_vector`].
     pub bm25: &'a [(u32, f32)],
+    /// Chunk text duplicated into the payload — only set under the
+    /// `fulltext` flavor, which scores it server-side.
+    pub text: Option<&'a str>,
+}
+
+/// Query-side input to [`VectorEngine::bm25_search`]: the app pre-builds
+/// the sparse vector for `sparse` flavor, passes raw text for `fulltext`.
+pub enum Bm25Query {
+    Sparse(Vec<(u32, f32)>),
+    Text(String),
 }
 
 /// Combined engine: a `qdrant-client` handle + collection name. All
@@ -200,6 +218,9 @@ pub struct ChunkVector<'a> {
 pub struct VectorEngine {
     client: Qdrant,
     collection: String,
+    /// BM25 flavor + params — selects which lexical index is ensured at
+    /// open and how [`bm25_search`](Self::bm25_search) dispatches.
+    bm25: Bm25Config,
 }
 
 impl VectorEngine {
@@ -208,8 +229,15 @@ impl VectorEngine {
     /// the dense-only layout when absent. An existing collection whose
     /// `dense` vector size differs from `dense_dim` is a boot error —
     /// same "reindex required" contract `SearchEngine::open` enforces
-    /// on the metadata side.
-    pub async fn open(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
+    /// on the metadata side. `bm25` selects the lexical index ensured at
+    /// open: the `bm25` sparse vector is always present, the `text`
+    /// payload index is added under the `fulltext` flavor (R1.3).
+    pub async fn open(
+        url: &str,
+        collection: &str,
+        dense_dim: usize,
+        bm25: &Bm25Config,
+    ) -> Result<Self> {
         let client = Qdrant::from_url(url).build().map_err(|e| {
             Error::VectorStore(format!(
                 "cannot reach qdrant at {} — is the service running? \
@@ -221,6 +249,7 @@ impl VectorEngine {
         let engine = Self {
             client,
             collection: collection.to_string(),
+            bm25: bm25.clone(),
         };
         if !engine
             .client
@@ -234,12 +263,20 @@ impl VectorEngine {
         }
         engine.ensure_doc_id_index().await?;
         engine.ensure_bm25_sparse().await?;
+        if bm25.flavor == Bm25Flavor::Fulltext {
+            engine.ensure_text_index(&bm25.language).await?;
+        }
         Ok(engine)
     }
 
     /// Same as [`open`]; kept for call-site clarity.
-    pub async fn create(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
-        Self::open(url, collection, dense_dim).await
+    pub async fn create(
+        url: &str,
+        collection: &str,
+        dense_dim: usize,
+        bm25: &Bm25Config,
+    ) -> Result<Self> {
+        Self::open(url, collection, dense_dim, bm25).await
     }
 
     /// Connect for READ-ONLY inspection (`storage-report`): builds the
@@ -257,6 +294,7 @@ impl VectorEngine {
         Ok(Self {
             client,
             collection: collection.to_string(),
+            bm25: Bm25Config::default(),
         })
     }
 
@@ -379,6 +417,42 @@ impl VectorEngine {
         Ok(())
     }
 
+    /// `fulltext` flavor (R1.3): a `text` payload field index with word
+    /// tokenizer + lowercase + Snowball stemming (`language`) + server-
+    /// side BM25 scoring. Idempotent — skips when the schema already
+    /// carries the field. Points upserted before the index existed get
+    /// indexed retroactively by qdrant's optimizer.
+    async fn ensure_text_index(&self, language: &str) -> Result<()> {
+        let info = self
+            .client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
+        if info.payload_schema.contains_key(FIELD_TEXT) {
+            return Ok(());
+        }
+        let params = TextIndexParamsBuilder::new(TokenizerType::Word)
+            .lowercase(true)
+            .snowball_stemmer(language.to_string())
+            .bm25_scoring()
+            .build();
+        self.client
+            .create_field_index(
+                CreateFieldIndexCollectionBuilder::new(
+                    self.collection.as_str(),
+                    FIELD_TEXT,
+                    FieldType::Text,
+                )
+                .field_index_params(payload_index_params::IndexParams::TextIndexParams(params))
+                .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
     /// Refuse to open a collection built for a different embedding model —
     /// the vector space is model-bound, same contract as `vector_dim`.
     async fn verify_collection(&self, dense_dim: usize) -> Result<()> {
@@ -460,6 +534,7 @@ impl VectorEngine {
                 doc_id,
                 triple: t,
                 bm25: &[],
+                text: None,
             })
             .collect();
         self.upsert_chunks(&owned).await
@@ -483,6 +558,9 @@ impl VectorEngine {
                 }
                 let mut payload = serde_json::Map::new();
                 payload.insert(PAYLOAD_DOC_ID.into(), (*item.doc_id).into());
+                if let Some(text) = item.text {
+                    payload.insert(FIELD_TEXT.into(), (*text).into());
+                }
                 PointStruct::new(point_id(item.id), Vectors::from(named), payload)
             })
             .collect();
@@ -545,23 +623,38 @@ impl VectorEngine {
             .collect())
     }
 
-    /// BM25 lexical candidates: sparse-vector query against the `bm25`
-    /// named vector (R1.2). `query` is the `(index, weight)` vector from
-    /// [`crate::bm25::query_vector`] — binary term weights; the stored
-    /// document vectors already carry `idf · tf_sat`, so the dot
-    /// product is textbook BM25. Same scope-filter machinery as dense.
+    /// BM25 lexical candidates, dispatched on the configured flavor
+    /// (R1.2/R1.3): `Sparse` runs the app-side `(index, weight)` vector
+    /// from [`crate::bm25::query_vector`] against the `bm25` named
+    /// vector — the stored document vectors already carry `idf ·
+    /// tf_sat`, so the dot product is textbook BM25. `Text` issues a
+    /// server-side `TextQuery` against the `text` payload index with the
+    /// configured k1/b. Same scope-filter machinery as dense.
     pub async fn bm25_search(
         &self,
-        query: &[(u32, f32)],
+        query: Bm25Query,
         k: usize,
         filter: Option<Filter>,
     ) -> Result<Vec<ScoredPoint>> {
-        if k == 0 || query.is_empty() {
+        if k == 0 {
             return Ok(Vec::new());
         }
+        let (q, using): (Query, &str) = match (self.bm25.flavor, query) {
+            (Bm25Flavor::Sparse, Bm25Query::Sparse(v)) if !v.is_empty() => (v.into(), VEC_BM25),
+            (Bm25Flavor::Sparse, _) => return Ok(Vec::new()),
+            (Bm25Flavor::Fulltext, Bm25Query::Text(t)) if !t.trim().is_empty() => (
+                TextQueryBuilder::new(t)
+                    .k(self.bm25.k1)
+                    .b(self.bm25.b)
+                    .build()
+                    .into(),
+                FIELD_TEXT,
+            ),
+            (Bm25Flavor::Fulltext, _) => return Ok(Vec::new()),
+        };
         let mut req = QueryPointsBuilder::new(self.collection.as_str())
-            .query(query.to_vec())
-            .using(VEC_BM25)
+            .query(q)
+            .using(using)
             .limit(k as u64)
             .with_payload(false);
         if let Some(f) = filter {
@@ -749,7 +842,7 @@ mod tests {
     async fn engine(prefix: &str) -> (ragnarok_testsupport::QdrantTestCollection, VectorEngine) {
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve(prefix);
-        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
             .await
             .unwrap();
         (col, e)
@@ -779,7 +872,7 @@ mod tests {
         let col = q.reserve("vec_persist");
         let a = ChunkId::new();
         {
-            let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+            let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
                 .await
                 .unwrap();
             e.upsert(a, "doc-a", &triple(1.0, &["x"])).await.unwrap();
@@ -789,7 +882,7 @@ mod tests {
             e.snapshot().await.unwrap();
         }
         // reopen against the same server collection — no rebuild needed
-        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024)
+        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
             .await
             .unwrap();
         assert_eq!(e.len().await, 2);

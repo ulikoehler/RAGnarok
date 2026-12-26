@@ -11,6 +11,7 @@
 //! regresses beyond the configured thresholds — the CI gate.
 
 use clap::{Parser, ValueEnum};
+use ragnarok_core::config::{Bm25Config, Bm25Flavor};
 use ragnarok_eval::daemon::{self, DaemonAuth, DaemonRun};
 use ragnarok_eval::inprocess::{self, InprocessRun};
 use ragnarok_eval::{RunArtifact, SearchTuning};
@@ -22,6 +23,21 @@ enum Target {
     Inprocess,
     /// Drive an already-running daemon over its HTTP API.
     Http,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Bm25FlavorArg {
+    Sparse,
+    Fulltext,
+}
+
+impl From<Bm25FlavorArg> for Bm25Flavor {
+    fn from(v: Bm25FlavorArg) -> Self {
+        match v {
+            Bm25FlavorArg::Sparse => Bm25Flavor::Sparse,
+            Bm25FlavorArg::Fulltext => Bm25Flavor::Fulltext,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -46,6 +62,10 @@ struct Cli {
     /// comparisons are CLI invocations, not code changes.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// BM25 flavor for the in-process engine (R1.3 per-flavor runs;
+    /// ignored by --target http, which uses the daemon's own config).
+    #[arg(long, value_enum)]
+    bm25_flavor: Option<Bm25FlavorArg>,
     /// Write the run artifact JSON here (default: stdout is human table).
     #[arg(long)]
     out: Option<PathBuf>,
@@ -148,6 +168,10 @@ async fn main() -> anyhow::Result<()> {
                 golden_path: cli.golden.clone(),
                 label: cli.label.clone(),
                 tuning,
+                bm25: Bm25Config {
+                    flavor: cli.bm25_flavor.map(Into::into).unwrap_or_default(),
+                    ..Default::default()
+                },
             })
             .await?
         }

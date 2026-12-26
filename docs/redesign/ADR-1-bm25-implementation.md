@@ -214,3 +214,49 @@ RAGNAROK_SPIKE_BM25=<app|qdrant|fulltext> \
 Artifacts from this run: `/tmp/spike-results/*.json` (ephemeral —
 regenerate via the commands above; the numbers in this document are
 the record).
+
+## R1.3 addendum — `fulltext` flavor lands (2026-12-26)
+
+R1.3 implemented the ticket's second flavor on top of the R1.2 sparse
+channel, plus the selection machinery the epic requires:
+
+- **`[retrieval.bm25] language`** (default `"english"`) — Snowball
+  stemmer language for the fulltext payload index; validated against
+  the supported list at config load (`SNOWBALL_LANGUAGES`).
+- **Fulltext channel**: chunk text is duplicated into a `text` point
+  payload field; `VectorEngine::open` ensures a `TextIndexParams`
+  field index (word tokenizer, lowercase, snowball stemmer, BM25
+  scoring) when `flavor = "fulltext"`. Queries go through
+  `TextQuery`/`Bm25Params{k,b}` — same `doc_id` scope filter, same
+  fusion slots as sparse.
+- **Flavor lock**: the active flavor is recorded once in
+  `runtime_settings` (`bm25_flavor_active`); reopening with a
+  different flavor fails boot with a reindex instruction — points
+  carry exactly one lexical representation (sparse vector XOR payload
+  text), so a switch without reindex would silently kill the channel.
+  Mirrors the `vector_dim` contract.
+- **Dispatch**: `Bm25Query::{Sparse,Text}` + the stored
+  `Bm25Config` on `VectorEngine` select the query shape; the engine's
+  index path writes sparse vectors XOR payload text accordingly.
+  `bm25_terms`/`bm25_corpus` stats keep being maintained under both
+  flavors (cheap; keeps a future flavor-switch reindex honest).
+- **Eval**: `ragnarok-eval --bm25-flavor fulltext` (in-process only).
+
+### Per-flavor golden-set comparison (same corpus/seed/harness as above)
+
+| flavor | r@10 | exact-term r@10 | nDCG@10 |
+|--------|------|-----------------|---------|
+| dense-only | 0.0394 | 0.068 | 0.102 |
+| sparse (R1.2, production default) | 0.0603 | 0.123 | 0.147 |
+| **fulltext (R1.3)** | **0.0599** | **0.120** | **0.150** |
+
+Fulltext is statistically indistinguishable from sparse on this golden
+set — expected: both are BM25 over the same tokenizer-equivalent term
+space; fulltext adds Snowball stemming (helps `de`/inflection) but loses
+app-side IDF control and phrase-ish behavior differences wash out at
+this corpus size. Sparse stays the default (ADR-1's F1 rationale —
+scoring control, no payload duplication); fulltext is the operator
+opt-in for stemming/multilingual corpora.
+
+Artifacts: `/tmp/r13-results/fulltext.json` (ephemeral); sparse numbers
+are the frozen `eval/baselines/v2-r12-bm25-sparse.json`.
