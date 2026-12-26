@@ -34,6 +34,15 @@ strictly dominated duplicate of BM25 (README §1.2.4).
 
 ## R1.1 — ADR-1 spike: FTS5 vs shard-native BM25
 
+> **Superseded post-S9:** sqlite/qdrant-edge no longer exist, so the
+> FTS5-vs-shard-native framing is obsolete. The spike ran against the
+> four flavors that exist on current `main` (app-side sparse, qdrant
+> `qdrant/bm25` inference, qdrant fulltext index, postgres tsvector)
+> and its outcome is recorded in
+> [`ADR-1-bm25-implementation.md`](ADR-1-bm25-implementation.md) —
+> **recommended: qdrant `qdrant/bm25` inference, app-side sparse as
+> fallback.** The text below is kept for history.
+
 **Priority:** P0 · **Estimate:** 2–3 days · **Depends on:** R0.2
 
 ### Context / decision to make

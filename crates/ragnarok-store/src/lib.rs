@@ -20,6 +20,7 @@ pub mod pgbackup;
 pub mod pgmeta;
 pub mod pgmigrate;
 pub mod scope;
+pub mod spike;
 pub mod vector;
 
 pub use engine::{EngineStats, SearchEngine};
@@ -31,4 +32,5 @@ pub use pgbackup::RestoreReport;
 pub use pgmeta::MetadataDb as MetadataStore;
 pub use pgmeta::{MetadataDb, PgStorageStats, TableSize};
 pub use scope::{resolve_permitted, user_permitted};
+pub use spike::{SpikeFlavor, SpikeLexical};
 pub use vector::{maxsim, reciprocal_rank_fusion, CollectionStats, ScoredPoint, VectorEngine};
