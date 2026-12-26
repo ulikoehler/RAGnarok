@@ -595,3 +595,74 @@ impl Embedder for OnnxEmbedder {
             .map_err(|e| Error::Inference(format!("blocking join: {e}")))?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2.2 acceptance: token rows must equal the real tokenizer's
+    /// non-special token count (no CLS/SEP/PAD leakage). Runs only when
+    /// a provisioned bge-m3-int8 model exists locally — CI skips.
+    #[tokio::test]
+    async fn token_rows_match_real_tokenizer() {
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".local/share/ragnarok/models/bge-m3-int8");
+        if pick_graph_file(&dir).is_none() || !dir.join("tokenizer.json").exists() {
+            eprintln!("bge-m3-int8 not provisioned — skipping");
+            return;
+        }
+        let spec = crate::models::model_spec("bge-m3-int8").expect("spec");
+        let emb = OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, true).expect("load");
+
+        let text = "The quick brown fox jumps over the lazy dog.";
+        let out = emb.embed(text).await.expect("embed");
+        let rows = out.tokens.expect("multivec on → token rows").rows;
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row.len(), COLBERT_DIM);
+            let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((n - 1.0).abs() < 1e-4, "rows must be L2-normalized");
+        }
+
+        // ground truth: same tokenizer, same prefix, count non-specials
+        let mut tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        tok.with_truncation(Some(TruncationParams {
+            max_length: spec.max_seq,
+            ..Default::default()
+        }))
+        .unwrap();
+        let enc = tok
+            .encode(format!("{}{}", spec.doc_prefix, text), true)
+            .unwrap();
+        let expected = enc
+            .get_special_tokens_mask()
+            .iter()
+            .filter(|&&x| x == 0)
+            .count()
+            .min(64);
+        assert_eq!(
+            rows.len(),
+            expected,
+            "row count must equal non-special token count"
+        );
+    }
+
+    /// Same fixture with multivec off: no row extraction at all.
+    #[tokio::test]
+    async fn multivec_off_produces_no_rows() {
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".local/share/ragnarok/models/bge-m3-int8");
+        if pick_graph_file(&dir).is_none() || !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let spec = crate::models::model_spec("bge-m3-int8").expect("spec");
+        let emb = OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, false).expect("load");
+        let out = emb.embed("hello world").await.expect("embed");
+        assert!(out.tokens.is_none(), "multivec off → tokens None");
+        assert!(!out.dense.is_empty());
+    }
+}
