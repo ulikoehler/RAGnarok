@@ -50,6 +50,17 @@ pub struct EmailDedupConfig {
     /// pathological single-paragraph paste can't dominate registry
     /// decisions — default off until measured otherwise.
     pub max_paragraph_chars: usize,
+    /// R3.5: prepend a bounded `» `-prefixed excerpt of the nearest
+    /// preceding quoted paragraph to each *inline* reply segment
+    /// (new text strictly between quoted segments). Content-free
+    /// answers like "Ja, genau so." stay interpretable after dedup
+    /// masks the quote. Hashes are computed on pure text before
+    /// attachment, so excerpt cuts never fragment the registry.
+    pub inline_context: bool,
+    /// Per-excerpt character bound for [`Self::inline_context`] —
+    /// char-counted like the chunker's token estimate, cut at a word
+    /// boundary with an ellipsis. `0` disables excerpts.
+    pub inline_context_max_chars: usize,
 }
 
 impl Default for EmailDedupConfig {
@@ -58,6 +69,8 @@ impl Default for EmailDedupConfig {
             enabled: true,
             min_quote_depth: 1,
             max_paragraph_chars: 0,
+            inline_context: true,
+            inline_context_max_chars: 320,
         }
     }
 }

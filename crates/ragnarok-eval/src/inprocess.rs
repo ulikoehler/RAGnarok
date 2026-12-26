@@ -33,6 +33,9 @@ pub struct InprocessRun {
     pub retrieval: RetrievalConfig,
     /// `[multivec]` config for the throwaway engine (R2.4+ A/B runs).
     pub multivec: MultivecConfig,
+    /// `[email_dedup]` config for the throwaway pipeline (R3.5 A/B:
+    /// `--no-inline-context` disables excerpt attachment).
+    pub email_dedup: ragnarok_core::EmailDedupConfig,
     /// Total query passes. Pass 0 always scores every golden query
     /// (sequential); passes 1..repeat are latency-only timed loops
     /// (R1.6 fusion spike).
@@ -135,7 +138,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         &qcfg,
         opts.retrieval.clone(),
         opts.multivec.clone(),
-        ragnarok_core::EmailDedupConfig::default().enabled,
+        opts.email_dedup.enabled,
     )
     .await?;
 
@@ -150,7 +153,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         pool,
         bp,
         &CrawlerConfig::default(),
-        &ragnarok_core::EmailDedupConfig::default(),
+        &opts.email_dedup,
         tx,
     );
     let cancel = CancellationToken::new();

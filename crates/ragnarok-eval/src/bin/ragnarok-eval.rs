@@ -107,6 +107,10 @@ struct Cli {
     /// default-off type; R2.6).
     #[arg(long, value_delimiter = ',')]
     multivec_enable_types: Vec<String>,
+    /// Disable `[email_dedup] inline_context` excerpt attachment
+    /// (R3.5 A/B runs; in-process only).
+    #[arg(long)]
+    no_inline_context: bool,
     /// Document-row selection strategy (R2.7 matrix runs; default
     /// uniform).
     #[arg(long, value_enum)]
@@ -250,6 +254,10 @@ async fn main() -> anyhow::Result<()> {
                         mv.selection = s.into();
                     }
                     mv
+                },
+                email_dedup: ragnarok_core::EmailDedupConfig {
+                    inline_context: !cli.no_inline_context,
+                    ..Default::default()
                 },
                 repeat: cli.repeat,
                 concurrency: cli.concurrency,

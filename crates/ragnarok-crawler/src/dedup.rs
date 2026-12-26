@@ -327,6 +327,7 @@ mod tests {
             enabled: true,
             min_quote_depth: 2,
             max_paragraph_chars: 0,
+            ..EmailDedupConfig::default()
         };
         let mut blocks = vec![blk(&format!("> {para}"))];
         let plan = apply(&mut blocks, &existing, &c);
@@ -348,6 +349,7 @@ mod tests {
             enabled: true,
             min_quote_depth: 1,
             max_paragraph_chars: 100,
+            ..EmailDedupConfig::default()
         };
         let mut blocks = vec![blk(&format!("> {para}"))];
         let plan = apply(&mut blocks, &existing, &c);

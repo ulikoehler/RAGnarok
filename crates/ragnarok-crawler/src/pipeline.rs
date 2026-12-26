@@ -556,6 +556,12 @@ impl IngestPipeline {
             .claim_dedup(&doc_id.to_string(), &hashes, crate::dedup::SCHEME)
             .await?;
         let plan = crate::dedup::apply(&mut parsed.blocks, &skipped, &self.email_dedup);
+        // R3.5: inline replies get a bounded `» ` excerpt of their
+        // antecedent quote — attached AFTER hashing/masking so the
+        // registry never sees context, and into BOTH stored text and
+        // embed_text so the answer embeds with its context.
+        let inline =
+            crate::inline::attach(&mut parsed.blocks, plan.deduped_bytes, &self.email_dedup);
         // observability: per-doc dedup stats ride document metadata
         parsed
             .metadata
@@ -566,6 +572,12 @@ impl IngestPipeline {
         parsed
             .metadata
             .insert("dedup.bytes_saved".into(), plan.deduped_bytes.to_string());
+        parsed
+            .metadata
+            .insert("dedup.inline_segments".into(), inline.segments.to_string());
+        parsed
+            .metadata
+            .insert("dedup.inline_bytes".into(), inline.bytes.to_string());
         if plan.claims.is_empty() && plan.refs.is_empty() {
             return Ok(None);
         }
@@ -2040,6 +2052,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             enabled,
             min_quote_depth: 1,
             max_paragraph_chars: 0,
+            ..Default::default()
         }
     }
 
@@ -2397,5 +2410,133 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
         let audit = p.engine.meta.dedup_audit().await.unwrap();
         assert_eq!(audit.owners_missing, 0, "no dead owners may remain");
         let _ = reply_id;
+    }
+
+    // --------------------------------------------------------------
+    // R3.5 inline-reply bounded context excerpts
+    // --------------------------------------------------------------
+
+    /// German parent + inline-style reply: own answer sits BETWEEN two
+    /// quoted blocks → the answer chunk must carry a `» `-delimited
+    /// excerpt of its antecedent in BOTH stored text and embed input.
+    const DE_PARENT: &str = "From: a@x\r\nSubject: Projekt-Update\r\n\r\n\
+        Das Alpha-Szenario beschreibt den ersten Schritt des Plans.\r\n\r\n\
+        Der Beta-Abschnitt enthält die Details zur Umsetzung.\r\n";
+    const DE_INLINE_REPLY: &str = "From: b@x\r\nSubject: Re: Projekt-Update\r\n\r\n\
+        > Das Alpha-Szenario beschreibt den ersten Schritt des Plans.\r\n\r\n\
+        Ja, genau so — das bestätigt den Zeitplan.\r\n\r\n\
+        > Der Beta-Abschnitt enthält die Details zur Umsetzung.\r\n";
+    const DE_TOPPOST_REPLY: &str = "From: c@x\r\nSubject: Re: Projekt-Update\r\n\r\n\
+        Alles klar, danke für die Rückmeldung.\r\n\r\n\
+        > Das Alpha-Szenario beschreibt den ersten Schritt des Plans.\r\n";
+
+    #[tokio::test]
+    async fn email_inline_reply_gets_bounded_context_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/de-p1.eml", DE_PARENT.as_bytes())
+            .await
+            .unwrap();
+        p.ingest_virtual(&src, "imap://INBOX/de-r1.eml", DE_INLINE_REPLY.as_bytes())
+            .await
+            .unwrap();
+        p.ingest_virtual(&src, "imap://INBOX/de-r2.eml", DE_TOPPOST_REPLY.as_bytes())
+            .await
+            .unwrap();
+
+        // inline reply: metadata counters + chunk inspection
+        let rec = doc_rec(&p, &src, "imap://INBOX/de-r1.eml").await;
+        assert_eq!(
+            rec.metadata
+                .get("dedup.inline_segments")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            rec.metadata
+                .get("dedup.inline_bytes")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                > 0
+        );
+        let chunks = p.engine.meta.chunks_for_document(rec.id).await.unwrap();
+        let answer = chunks
+            .iter()
+            .find(|c| c.text.contains("Ja, genau so"))
+            .expect("answer chunk must exist");
+        // stored (display) text: delimited excerpt precedes the reply
+        let ctx = answer.text.find("» Das Alpha-Szenario").unwrap();
+        let reply = answer.text.find("Ja, genau so").unwrap();
+        assert!(ctx < reply);
+        assert!(answer.text[ctx..reply].contains("\n\n"));
+        // embed input carries the same context — `embed_text` is
+        // transient (not persisted), so the embed-side assertion lives
+        // in `inline::tests::chunk_embed_input_carries_excerpt_not_deduped_quote`
+        // which runs the identical dedup→attach→chunk transform.
+
+        // top-post reply: new text precedes the first quote → no excerpt
+        let rec2 = doc_rec(&p, &src, "imap://INBOX/de-r2.eml").await;
+        assert_eq!(
+            rec2.metadata
+                .get("dedup.inline_segments")
+                .map(String::as_str),
+            Some("0")
+        );
+    }
+
+    /// R3.5 retrieval demonstration: a query on the ANTECEDENT's terms
+    /// surfaces the inline reply only when context excerpts are
+    /// attached — the masked quote contributes nothing to any channel.
+    #[tokio::test]
+    async fn email_inline_context_surfaces_reply_for_antecedent_query() {
+        async fn ingest(dir: &std::path::Path, inline: bool) -> std::sync::Arc<IngestPipeline> {
+            let mut cfg = dedup_cfg(true);
+            cfg.inline_context = inline;
+            let p = pipeline_cfg(dir, &CrawlerConfig::default(), &cfg).await;
+            let src = SourceId::from("imap");
+            p.ingest_virtual(&src, "imap://INBOX/de-p1.eml", DE_PARENT.as_bytes())
+                .await
+                .unwrap();
+            p.ingest_virtual(&src, "imap://INBOX/de-r1.eml", DE_INLINE_REPLY.as_bytes())
+                .await
+                .unwrap();
+            p
+        }
+        let reply_id =
+            ragnarok_core::document_id(&SourceId::from("imap"), "imap://INBOX/de-r1.eml");
+
+        let dir_on = tempfile::tempdir().unwrap();
+        let p_on = ingest(dir_on.path(), true).await;
+        let dir_off = tempfile::tempdir().unwrap();
+        let p_off = ingest(dir_off.path(), false).await;
+
+        let hits_on = p_on
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("Alpha-Szenario"))
+            .await
+            .unwrap();
+        let hits_off = p_off
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("Alpha-Szenario"))
+            .await
+            .unwrap();
+        let score_of = |hits: &[ragnarok_core::SearchHit]| {
+            hits.iter()
+                .find(|h| h.document_id == reply_id)
+                .map(|h| h.score)
+        };
+        let (on, off) = (score_of(&hits_on), score_of(&hits_off));
+        // retrieval isn't boolean — the masked reply can still surface
+        // on dense-vector noise. The demonstration: context lifts the
+        // reply's antecedent-query score decisively.
+        assert!(
+            on.unwrap_or(0.0) > off.unwrap_or(0.0) * 2.0,
+            "context must decisively improve the antecedent-query score: \
+             on={on:?} off={off:?} hits_on={hits_on:?} hits_off={hits_off:?}"
+        );
+        // and the surfaced hit shows the delimited context to the user
+        let hit = hits_on.iter().find(|h| h.document_id == reply_id).unwrap();
+        assert!(hit.text.contains("» Das Alpha-Szenario"));
     }
 }

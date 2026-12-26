@@ -332,7 +332,26 @@ min_quote_depth = 1     # dedup applies to quotes at this depth and
                         # (depth 0) is always eligible
 max_paragraph_chars = 0 # quoted paragraphs longer than this bypass
                         # dedup entirely; 0 = no cap
+inline_context = true   # R3.5: inline replies (new text strictly
+                        # between quoted blocks) get a bounded
+                        # `» `-prefixed excerpt of the nearest
+                        # preceding quoted paragraph prepended to
+                        # BOTH stored chunk text and the embed input —
+                        # content-free answers like "Ja, genau so."
+                        # stay interpretable after the quote is masked
+inline_context_max_chars = 320  # per-excerpt char bound, cut at a
+                        # word boundary with an ellipsis; 0 disables
 ```
+
+Context excerpts are capped per document at
+`min(dedup.bytes_saved, 8 × inline_context_max_chars × inline
+segments)` so pathological alternating replies can't re-inflate the
+document; per-doc counters ride `dedup.inline_segments` /
+`dedup.inline_bytes` in `documents.metadata`. Paragraph hashes are
+computed on the pure text **before** excerpts attach — context is
+annotation, never part of the dedup hash input. Top-posted and
+bottom-posted replies, unprefixed Outlook-style inline replies, and
+non-email docs get no excerpts.
 
 Per-document stats (`dedup.paragraphs`/`dedup.deduped`/
 `dedup.bytes_saved`) ride `documents.metadata`. Scope: `DocType::Email`

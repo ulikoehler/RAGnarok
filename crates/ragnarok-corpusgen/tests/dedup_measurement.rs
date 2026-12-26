@@ -50,6 +50,8 @@ struct Totals {
     deduped_paragraphs: usize,
     claims: usize,
     unique_hashes: usize,
+    inline_segments: usize,
+    inline_bytes: usize,
 }
 
 /// Run the dedup plan + chunker over every mail doc in `order`,
@@ -85,7 +87,13 @@ fn measure(
                     }
                 }
             }
-            (dedup::apply(&mut doc.blocks, &skipped, cfg), all)
+            let plan = dedup::apply(&mut doc.blocks, &skipped, cfg);
+            // R3.5: inline context attaches after masking, before
+            // chunking — its bytes count toward embed tokens.
+            let inl = ragnarok_crawler::inline::attach(&mut doc.blocks, plan.deduped_bytes, cfg);
+            t.inline_segments += inl.segments;
+            t.inline_bytes += inl.bytes;
+            (plan, all)
         } else {
             (dedup::DedupPlan::default(), Vec::new())
         };
@@ -199,7 +207,8 @@ fn dedup_embedding_token_reduction_ci_corpus() {
         "R3.3 dedup measurement (ci corpus, {} emails, parents-first order):\n\
          \x20 ON : {} chunks | {} text tokens → {} embed tokens ({:.1}% less) | \
          {} fully-deduped chunks ({:.1}% of chunks → zero vector points) | \
-         {} paragraphs, {} deduped, {} registry claims\n\
+         {} paragraphs, {} deduped, {} registry claims | \
+         {} inline excerpts ({} bytes)\n\
          \x20 OFF: {} chunks | {} embed tokens (identical chunking)\n\
          \x20 registry size: {} unique hashes",
         a.docs,
@@ -212,6 +221,8 @@ fn dedup_embedding_token_reduction_ci_corpus() {
         a.paragraphs,
         a.deduped_paragraphs,
         a.claims,
+        a.inline_segments,
+        a.inline_bytes,
         b.chunks,
         b.embed_tokens,
         a.unique_hashes,
