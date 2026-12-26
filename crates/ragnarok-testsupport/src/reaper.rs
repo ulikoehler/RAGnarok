@@ -83,10 +83,7 @@ fn proc_starttime(_pid: i32) -> Option<u64> {
 fn proc_ppid(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after = stat.rsplit_once(')')?.1;
-    after
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
+    after.split_whitespace().nth(1).and_then(|s| s.parse().ok())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -150,9 +147,7 @@ pub fn sweep_stale(pidfile: &std::path::Path) {
                 // Owner is gone → orphan. Guard against the service pid
                 // having been recycled: when we recorded a start time
                 // and can read the current one, they must match.
-                if let (Ok(rec), Some(cur)) =
-                    (start.parse::<u64>(), proc_starttime(pid))
-                {
+                if let (Ok(rec), Some(cur)) = (start.parse::<u64>(), proc_starttime(pid)) {
                     if rec != 0 && rec != cur {
                         continue;
                     }
