@@ -378,6 +378,7 @@ impl IngestPipeline {
     }
 
     /// Shared tail of both ingest paths: parse → chunk → embed → store.
+    #[allow(clippy::too_many_arguments)]
     async fn index_bytes(
         &self,
         source_id: &SourceId,
