@@ -78,6 +78,11 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2)
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
+- `crates/ragnarok-corpusgen` — deterministic synthetic eval corpus
+  (R0.3): seeded maildir `.eml` threads (gt/Outlook/inline-reply styles,
+  DE+EN, multipart/HTML, attachments) + fs docs + `corpus-truth.json`
+  quote-edge ground truth for R3 dedup measurement. `--profile
+  small|ci|full`, accidental-duplicate rate asserted < 1 %
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
   **Multi-user auth** (`auth.rs`): Argon2 password hashes, opaque session
   tokens (`Authorization: Bearer` or `?token=` for WS/iframes),
