@@ -54,7 +54,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RAGNAROK_TEST_EXTERNAL: postgres://ragnarok:ci@127.0.0.1:5432/postgres,http://127.0.0.1:6333,http://127.0.0.1:6334
-      CURRENT_BASELINE: eval/baselines/v2-r12-bm25-sparse.json
+      CURRENT_BASELINE: eval/baselines/v2-r18-bm25-hybrid.json
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
