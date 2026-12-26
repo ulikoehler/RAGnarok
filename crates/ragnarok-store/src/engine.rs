@@ -57,6 +57,8 @@ pub struct SearchEngine {
     /// rescore window (`rescore_factor`/`rescore_min`) and default
     /// blend `weight` — a request's `colbert_weight` overrides it.
     multivec: MultivecConfig,
+    /// `[email_dedup] enabled` — feeds the R4.1 staleness probe.
+    dedup_enabled: bool,
     /// R2.6: last multivec index-policy fingerprint verified/written
     /// to `runtime_settings` — `None` until the first indexed document
     /// checks it, so each boot costs at most one settings read.
@@ -132,6 +134,7 @@ impl SearchEngine {
             spike: None,
             retrieval: RetrievalConfig::default(),
             multivec: MultivecConfig::default(),
+            dedup_enabled: false,
             multivec_fp: std::sync::Mutex::new(None),
         }
     }
@@ -151,8 +154,6 @@ impl SearchEngine {
 
     /// R4.1: the live [`StalenessProbe`] — everything the unified
     /// staleness classification compares document stamps against.
-    /// `dedup` stays `None` until the R3 dedup pipeline stamps
-    /// `metadata["dedup.scheme"]` (forward-compatible slot).
     pub async fn staleness_probe(&self) -> Result<StalenessProbe> {
         let flavor = match self.retrieval.bm25.flavor {
             Bm25Flavor::Sparse => "sparse",
@@ -171,7 +172,10 @@ impl SearchEngine {
             multivec_enabled_for: Arc::new(move |dt| mv.enabled_for(dt)),
             bm25_flavor: flavor.to_owned(),
             bm25_flavor_active,
-            dedup: None,
+            dedup: Some(crate::staleness::DedupProbe {
+                enabled: self.dedup_enabled,
+                scheme: ragnarok_core::config::EMAIL_DEDUP_SCHEME.to_owned(),
+            }),
         })
     }
 
@@ -206,6 +210,7 @@ impl SearchEngine {
     /// Open an engine: `data_dir` for local state, `meta` for the
     /// the metadata backend (postgres), `qdrant`
     /// for the vector server (S5).
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         data_dir: &Path,
         meta: Arc<MetadataStore>,
@@ -214,6 +219,7 @@ impl SearchEngine {
         qdrant: &QdrantConfig,
         retrieval: RetrievalConfig,
         multivec: MultivecConfig,
+        dedup_enabled: bool,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         // the store's dense dimension is model-bound — refuse to open a
@@ -272,6 +278,7 @@ impl SearchEngine {
         let mut engine = Self::new(vectors, meta, embedder);
         engine.retrieval = retrieval;
         engine.multivec = multivec;
+        engine.dedup_enabled = dedup_enabled;
         if let Some(flavor) = SpikeFlavor::from_env() {
             engine.spike = Some(
                 SpikeLexical::open(
@@ -1139,6 +1146,7 @@ mod tests {
             &qdrant_config(&col),
             retrieval,
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -1237,6 +1245,7 @@ mod tests {
             &qdrant_config(&col),
             Default::default(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -1809,6 +1818,7 @@ mod bm25_channel_tests {
             &qdrant_config(&col),
             Default::default(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -1908,6 +1918,7 @@ mod bm25_channel_tests {
             &qdrant_config(&col),
             fulltext_retrieval(),
             Default::default(),
+            false,
         )
         .await
         .err()
@@ -1926,6 +1937,7 @@ mod bm25_channel_tests {
             &qdrant_config(&col),
             Default::default(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2117,6 +2129,7 @@ mod bm25_refresh_tests {
             &qdrant_config(&col),
             retrieval,
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2501,6 +2514,7 @@ mod multivec_storage_tests {
                 enabled: true,
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
@@ -2888,6 +2902,7 @@ mod multivec_storage_tests {
             &qdrant_config(&col),
             RetrievalConfig::default(),
             mvcfg,
+            false,
         )
         .await
         .unwrap();
@@ -3025,6 +3040,64 @@ mod staleness_tests {
         assert_eq!(r.docs[0].dimensions, vec![StaleDimension::Embedder]);
     }
 
+    /// R4.1 × R3.3: with `[email_dedup]` enabled, email docs lacking
+    /// the `dedup.scheme` stamp flag the Dedup dimension; stamping
+    /// clears it; non-email docs never flag.
+    #[tokio::test]
+    async fn dedup_scheme_stamp_flags_unstamped_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_stale_dedup")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_stale_dedup");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            Default::default(),
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // an email doc with NO dedup stamp (pre-R3.3 index) + a text doc
+        let eml = index(&e, "/m.eml", "email body text").await;
+        let txt = index(&e, "/t.txt", "plain text doc").await;
+        let client = pg.connect().await.unwrap();
+        client
+            .execute(
+                "UPDATE documents SET doc_type='email' WHERE id=$1",
+                &[&eml.to_string()],
+            )
+            .await
+            .unwrap();
+
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.stale_by_dedup, 1);
+        let d = r.docs.iter().find(|d| d.id == eml).unwrap();
+        assert!(d.dimensions.contains(&StaleDimension::Dedup));
+        assert!(!r.docs.iter().any(|d| d.id == txt));
+
+        // stamp it → clean
+        client
+            .execute(
+                "UPDATE documents SET metadata = metadata ||                  '{\"dedup.scheme\": \"dedup_v1\"}'::jsonb WHERE id=$1",
+                &[&eml.to_string()],
+            )
+            .await
+            .unwrap();
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.stale_by_dedup, 0);
+        assert_eq!(r.stale_docs, 0);
+    }
+
     /// Reopening under a different `[multivec]` policy makes every
     /// stamped document multivec-stale — the R2.6 fingerprint now has a
     /// per-document consumer.
@@ -3052,6 +3125,7 @@ mod staleness_tests {
             &qdrant_config(&col),
             RetrievalConfig::default(),
             cfg_a,
+            false,
         )
         .await
         .unwrap();
@@ -3072,6 +3146,7 @@ mod staleness_tests {
             &qdrant_config(&col),
             RetrievalConfig::default(),
             cfg_b,
+            false,
         )
         .await
         .unwrap();
@@ -3152,6 +3227,7 @@ mod staleness_tests {
                 enabled: true,
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
@@ -3172,6 +3248,7 @@ mod staleness_tests {
                 doc_types: types,
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();

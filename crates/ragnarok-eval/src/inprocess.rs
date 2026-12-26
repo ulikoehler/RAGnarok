@@ -135,6 +135,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         &qcfg,
         opts.retrieval.clone(),
         opts.multivec.clone(),
+        ragnarok_core::EmailDedupConfig::default().enabled,
     )
     .await?;
 

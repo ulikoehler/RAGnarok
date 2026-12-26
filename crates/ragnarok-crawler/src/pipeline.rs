@@ -454,6 +454,14 @@ impl IngestPipeline {
             && self.email_dedup.enabled
             && !path_str.contains("#att:")
         {
+            // R4.1 staleness stamp: EVERY dedup-eligible email doc gets
+            // the scheme tag — even ones with zero dedup-relevant
+            // paragraphs — so `only_stale` reindex and the boot warning
+            // see a consistent fingerprint (unstamped = pre-dedup).
+            parsed.metadata.insert(
+                ragnarok_store::staleness::DEDUP_SCHEME_META_KEY.into(),
+                crate::dedup::SCHEME.into(),
+            );
             self.plan_email_dedup(&mut parsed, doc_id).await?
         } else {
             None
@@ -1301,6 +1309,7 @@ mod tests {
             &qcfg,
             Default::default(),
             Default::default(),
+            email_dedup.enabled,
         )
         .await
         .unwrap();

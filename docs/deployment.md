@@ -294,7 +294,7 @@ always exact).
 | `[multivec] enabled`, `selection`, `row_budget`, `budget_ratio_percent`, `min_rows`, `doc_types` | per-doc `metadata.mv_fp` fingerprint | `only_stale` reindex |
 | `[multivec] weight`, `rescore_factor`, `rescore_min` | none — query-time only | none |
 | BM25 IDF drift (corpus growth) | not staleness | `POST /api/v1/admin/bm25/refresh` (or `auto_refresh_interval_hours`) |
-| `[email_dedup]` scheme (R3.3) | per-doc `metadata.dedup.scheme` | `only_stale` reindex (dimension activates when the dedup pipeline lands) |
+| `[email_dedup]` scheme (R3.3) | per-doc `metadata.dedup.scheme` | `only_stale` reindex |
 | `[crawler]` chunking / preprocessing knobs | **no fingerprint** | full reindex — these change chunk boundaries, which no stamp tracks |
 | qdrant collection / postgres restore | n/a | full reindex after restore |
 

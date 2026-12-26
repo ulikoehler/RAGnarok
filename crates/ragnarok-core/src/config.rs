@@ -21,6 +21,10 @@ pub struct RagnarokConfig {
     pub sources: Vec<Source>,
 }
 
+/// Registry scheme tag stamped on `dedup_paragraphs.scheme` rows and
+/// `documents.metadata["dedup.scheme"]` (R3.3/R4.1 staleness probe).
+pub const EMAIL_DEDUP_SCHEME: &str = "dedup_v1";
+
 /// Cross-document email quote dedup (`[email_dedup]`, epic R3 / R3.3).
 /// When enabled, quoted paragraphs of `DocType::Email` documents that
 /// are byte-identical (after conservative normalization) to content

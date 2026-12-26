@@ -666,6 +666,7 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         &cfg.storage.qdrant_config(),
         cfg.retrieval.clone(),
         cfg.multivec.clone(),
+        cfg.email_dedup.enabled,
     )
     .await?;
     // storage preflight summary — backend names/versions only, never

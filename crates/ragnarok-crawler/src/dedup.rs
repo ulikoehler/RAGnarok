@@ -19,13 +19,15 @@
 //! same-width spaces, newlines kept) so the chunker can slice
 //! `embed_text` at the same offsets as `text`.
 
-use crate::quotes::{self, DEDUP_SCHEME};
+use crate::quotes;
 use ragnarok_core::config::EmailDedupConfig;
 use ragnarok_core::model::TextBlock;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// Registry scheme tag stored on `dedup_paragraphs.scheme` rows.
-pub const SCHEME: &str = DEDUP_SCHEME;
+/// Registry scheme tag stored on `dedup_paragraphs.scheme` rows and
+/// `documents.metadata["dedup.scheme"]` — shared with the R4.1
+/// staleness probe via `ragnarok_core::config::EMAIL_DEDUP_SCHEME`.
+pub const SCHEME: &str = ragnarok_core::config::EMAIL_DEDUP_SCHEME;
 
 /// One dedup-relevant paragraph lifted out of a text block.
 struct Hit {

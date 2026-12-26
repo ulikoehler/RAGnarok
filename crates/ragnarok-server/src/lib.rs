@@ -257,6 +257,7 @@ mod tests {
             &qcfg,
             Default::default(),
             Default::default(),
+            true,
         )
         .await
         .unwrap();
