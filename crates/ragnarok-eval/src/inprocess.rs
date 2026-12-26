@@ -1,0 +1,180 @@
+//! `--target inprocess` — throwaway postgres + qdrant via the S1
+//! test-support harness, real ingestion pipeline, in-process
+//! `SearchEngine`. This is the fast path; the mandatory external-daemon
+//! mode lives in [`crate::daemon`].
+
+use crate::golden::{self, GoldenQuery};
+use crate::score;
+use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
+use anyhow::{Context, Result};
+use ragnarok_core::{CrawlerConfig, QdrantConfig, SearchHit, Source, SourceConfig};
+use ragnarok_crawler::IngestPipeline;
+use ragnarok_inference::{HashingEmbedder, InferencePool};
+use ragnarok_core::ResourceConfig;
+use ragnarok_resource::ResourceMonitor;
+use ragnarok_store::{MetadataDb, SearchEngine};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// Everything needed for one in-process eval run.
+pub struct InprocessRun {
+    /// Corpus root containing `maildir/`, `docs/` and `corpus-truth.json`.
+    pub corpus_dir: PathBuf,
+    pub golden_path: PathBuf,
+    pub label: String,
+    pub tuning: SearchTuning,
+}
+
+/// Read `corpus-truth.json` for artifact provenance (best-effort).
+fn corpus_info(corpus_dir: &Path) -> CorpusInfo {
+    let p = corpus_dir.join("corpus-truth.json");
+    let v: serde_json::Value = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    CorpusInfo {
+        profile: v.get("profile").and_then(|x| x.as_str()).map(str::to_string),
+        seed: v.get("seed").and_then(|x| x.as_u64()),
+    }
+}
+
+/// Build the `SearchRequest` for one golden query. `limit` is raised to
+/// at least 20 so recall@20 is measurable.
+fn request_for(q: &GoldenQuery, tuning: &SearchTuning) -> ragnarok_core::SearchRequest {
+    let mut req = tuning.apply(&q.query);
+    req.limit = req.limit.max(20);
+    req
+}
+
+/// Score hits against the golden relevant set. Dedupe by document_id —
+/// a doc's best (first) chunk rank counts; the doc path is unique per
+/// document so path-dedup downstream stays consistent.
+fn score_hits(q: &GoldenQuery, hits: &[SearchHit]) -> (score::QueryScore, Vec<(String, u8, usize)>) {
+    let mut seen_docs = std::collections::HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    for h in hits {
+        if seen_docs.insert(h.document_id) {
+            paths.push(h.path.clone());
+        }
+    }
+    crate::score_hit_paths(q, &paths)
+}
+
+pub(crate) fn to_query_result(q: &GoldenQuery, s: score::QueryScore, matched: Vec<(String, u8, usize)>) -> QueryResult {
+    QueryResult {
+        query: q.query.clone(),
+        tags: q.tags.clone(),
+        relevant_count: q.relevant.len(),
+        recall_at_5: s.recall_at_5,
+        recall_at_10: s.recall_at_10,
+        recall_at_20: s.recall_at_20,
+        mrr_at_10: s.mrr_at_10,
+        ndcg_at_10: s.ndcg_at_10,
+        matched,
+    }
+}
+
+/// Ingest `maildir/` + `docs/` through the real pipeline, then run every
+/// golden query through `SearchEngine::search`.
+pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
+    let golden_queries = golden::load(&opts.golden_path)?;
+    let corpus = corpus_info(&opts.corpus_dir);
+
+    // --- throwaway backends -------------------------------------------------
+    let pg = ragnarok_testsupport::postgres().await;
+    // declare the db guard FIRST so it drops LAST (after meta/engine pools)
+    let db = pg.database("eval").await?;
+    let qdrant = ragnarok_testsupport::qdrant().await;
+    let col = qdrant.reserve("evalchunks");
+
+    let meta = Arc::new(MetadataDb::connect(db.url(), 8).await?);
+    let embedder: Arc<dyn ragnarok_inference::Embedder> =
+        Arc::new(HashingEmbedder::default());
+    let dense_dim = embedder.dense_dim();
+    let data_dir = tempfile::tempdir()?;
+    let qcfg = QdrantConfig {
+        url: Some(col.grpc_url().to_string()),
+        collection: Some(col.name().to_string()),
+    };
+    let engine = SearchEngine::open(data_dir.path(), meta.clone(), embedder.clone(), dense_dim, &qcfg)
+        .await?;
+
+    // --- ingestion through the real pipeline ---------------------------------
+    let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());
+    let bp = monitor.controller();
+    let pool = InferencePool::new(embedder, 2, 8, bp.clone());
+    let (tx, _rx) = broadcast::channel(256);
+    let pipeline = IngestPipeline::new(
+        engine.clone(),
+        pool,
+        bp,
+        &CrawlerConfig::default(),
+        tx,
+    );
+    let cancel = CancellationToken::new();
+
+    let mail_src = Source::new(
+        "eval-mail",
+        SourceConfig::Maildir {
+            path: opts.corpus_dir.join("maildir"),
+            include_subfolders: true,
+            poll_interval_secs: 300,
+        },
+    );
+    let docs_src = Source::new(
+        "eval-docs",
+        SourceConfig::FileSystem {
+            path: opts.corpus_dir.join("docs"),
+            recursive: true,
+            include: vec![],
+            exclude: vec![],
+            watch: false,
+        },
+    );
+    meta.upsert_source(&mail_src).await?;
+    meta.upsert_source(&docs_src).await?;
+
+    let indexed_mail = pipeline
+        .remote_cycle(&mail_src, &cancel)
+        .await
+        .context("maildir ingest cycle")?;
+    tracing::info!(indexed_mail, "eval: maildir ingested");
+    pipeline.run_fs_source(docs_src, cancel.clone()).await;
+    let stats = engine.stats().await?;
+    tracing::info!(docs = stats.documents, "eval: ingestion complete");
+
+    // --- queries ---------------------------------------------------------------
+    let mut results = Vec::with_capacity(golden_queries.len());
+    for q in &golden_queries {
+        let req = request_for(q, &opts.tuning);
+        let hits = engine.search(&req).await?;
+        let (s, matched) = score_hits(q, &hits);
+        results.push(to_query_result(q, s, matched));
+    }
+
+    // explicit teardown order: engine/meta pools before the pg database
+    // guard drops, or postgres refuses to drop a database with open
+    // connections.
+    drop(engine);
+    drop(meta);
+    drop(col);
+    drop(db);
+
+    Ok(RunArtifact::assemble(
+        opts.label,
+        "inprocess".to_string(),
+        corpus,
+        opts.tuning.to_json(),
+        results,
+    ))
+}
+
+/// Convenience: load golden + corpus info without running (used by tests).
+pub fn inspect(corpus_dir: &Path, golden_path: &Path) -> Result<(CorpusInfo, Vec<GoldenQuery>)> {
+    Ok((corpus_info(corpus_dir), golden::load(golden_path)?))
+}
+
+/// Re-exported for callers that only need the metric type.
+pub type EvalMetrics = Metrics;

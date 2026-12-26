@@ -3358,6 +3358,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragnarok-eval"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "ragnarok-core",
+ "ragnarok-corpusgen",
+ "ragnarok-crawler",
+ "ragnarok-inference",
+ "ragnarok-resource",
+ "ragnarok-store",
+ "ragnarok-testsupport",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "ragnarok-inference"
 version = "2.0.0"
 dependencies = [
