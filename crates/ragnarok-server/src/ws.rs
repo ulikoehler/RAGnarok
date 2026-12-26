@@ -82,9 +82,16 @@ mod tests {
         };
         std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine = SearchEngine::open(dir.path(), meta, embedder.clone(), 1024, &qcfg)
-            .await
-            .unwrap();
+        let engine = SearchEngine::open(
+            dir.path(),
+            meta,
+            embedder.clone(),
+            1024,
+            &qcfg,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 1, 4, bp);
         let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());

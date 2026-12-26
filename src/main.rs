@@ -648,6 +648,7 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         embedder.clone(),
         embedder.dense_dim(),
         &cfg.storage.qdrant_config(),
+        cfg.retrieval.bm25.clone(),
     )
     .await?;
     // storage preflight summary — backend names/versions only, never

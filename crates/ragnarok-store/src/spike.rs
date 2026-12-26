@@ -20,6 +20,7 @@
 //! channel. All flavors are measurement scaffolding for the R1.2–R1.8 epic —
 //! the report lives in `docs/redesign/`.
 
+use crate::bm25::{term_index, tokenize};
 use crate::vector::{chunk_id, point_id, qdrant_err, ScoredPoint};
 use qdrant_client::qdrant::{
     payload_index_params, vectors_config, CreateCollectionBuilder,
@@ -385,27 +386,6 @@ fn point_struct(id: ChunkId, doc_id: &str, vectors: Vectors, text: Option<&str>)
         payload.insert(FIELD_TEXT.into(), t.into());
     }
     PointStruct::new(point_id(id), vectors, payload)
-}
-
-/// Lowercase alphanumeric-run tokenizer shared by the app flavor's document
-/// and query sides. min length 2 drops noise tokens (`a`, `I`, `-`).
-fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|t| t.chars().count() >= 2)
-        .collect()
-}
-
-/// Stable term → sparse index: FNV-1a over the token bytes folded into u32.
-/// Collisions are possible but rare at corpus scale; the eval report notes
-/// the approximation.
-fn term_index(term: &str) -> u32 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in term.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    (h >> 32) as u32
 }
 
 /// BM25 document-side weight per unique term (without idf — the sparse

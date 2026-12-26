@@ -2,6 +2,7 @@
 //! refuse-newer-schema, credential scrubbing. All against the S1
 //! spawnable postgres harness — never sqlite.
 
+use ragnarok_store::pgmigrate::NEWEST_VERSION;
 use ragnarok_store::Pg;
 use ragnarok_testsupport::postgres;
 
@@ -24,6 +25,8 @@ const TABLES: &[&str] = &[
     "api_keys",
     "audit_log",
     "saved_searches",
+    "bm25_terms",
+    "bm25_corpus",
 ];
 
 #[tokio::test]
@@ -43,7 +46,7 @@ async fn migrate_creates_full_schema() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    assert_eq!(versions, vec![1]);
+    assert_eq!(versions, (1..=NEWEST_VERSION).collect::<Vec<_>>());
 
     let names: Vec<String> = client
         .query(
@@ -79,7 +82,7 @@ async fn migrate_is_idempotent() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(n, 1);
+    assert_eq!(n, i64::from(NEWEST_VERSION));
     drop(client);
     pg.close().await;
     db.close().await.unwrap();
@@ -104,7 +107,9 @@ async fn newer_schema_refuses_to_boot() {
     let err = pg.migrate().await.unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("schema v99 is newer than this binary supports (v1)"),
+        msg.contains(&format!(
+            "schema v99 is newer than this binary supports (v{NEWEST_VERSION})"
+        )),
         "unexpected error: {msg}"
     );
     pg.close().await;
@@ -127,7 +132,11 @@ async fn concurrent_migrations_serialize() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(n, 1, "exactly one migration row despite the race");
+    assert_eq!(
+        n,
+        i64::from(NEWEST_VERSION),
+        "exactly one migration row per version despite the race"
+    );
     drop(client);
     pg1.close().await;
     pg2.close().await;

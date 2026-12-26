@@ -3,6 +3,7 @@
 //! count verification against the manifest, identity-sequence reset,
 //! and snapshot consistency while writers are active.
 
+use ragnarok_store::pgmigrate::NEWEST_VERSION;
 use ragnarok_store::MetadataDb;
 use ragnarok_testsupport::{postgres, PgTestDb};
 
@@ -50,7 +51,8 @@ async fn seed(t: &PgTestDb) {
              VALUES (1,'http://x','k','m');
          INSERT INTO runtime_settings VALUES ('k1','v1');
          INSERT INTO audit_log (ts,actor,actor_kind,action)
-             VALUES (1,'a','user','login');",
+             VALUES (1,'a','user','login');
+         INSERT INTO bm25_terms (term, df) VALUES ('hello',1),('world',1);",
     )
     .await
     .unwrap();
@@ -60,6 +62,8 @@ const TABLES: &[(&str, i64)] = &[
     ("api_keys", 1),
     ("audit_log", 1),
     ("blobs", 1),
+    ("bm25_corpus", 1), // migration seeds the singleton stats row
+    ("bm25_terms", 2),
     ("chat_messages", 1),
     ("chat_settings", 1),
     ("chat_threads", 1),
@@ -99,7 +103,7 @@ async fn dump_restore_roundtrip() {
     // wipe-and-restore into a FRESH database — the drill
     let (dst, m2) = db("pgdump_dst").await;
     let rep = m2.restore_from(&backup).await.unwrap();
-    assert_eq!(rep.schema_version, 1);
+    assert_eq!(rep.schema_version, NEWEST_VERSION);
     assert!(!rep.missing_tables.iter().any(|t| t == "_schema_migrations"));
 
     let c = dst.connect().await.unwrap();
@@ -242,9 +246,14 @@ async fn dump_empty_database() {
     m.backup_to(&backup).await.unwrap();
     let (t2, m2) = db("pgdump_empty_dst").await;
     let rep = m2.restore_from(&backup).await.unwrap();
-    assert!(rep.tables.iter().all(|(_, n)| *n == 0));
+    // bm25_corpus legitimately holds the migration-seeded singleton row
+    assert!(rep
+        .tables
+        .iter()
+        .all(|(n, c)| *c == 0 || n == "bm25_corpus"));
     let c = t2.connect().await.unwrap();
     for (t, _) in TABLES {
-        assert_eq!(count(&c, t).await, 0, "table {t}");
+        let want = i64::from(*t == "bm25_corpus");
+        assert_eq!(count(&c, t).await, want, "table {t}");
     }
 }

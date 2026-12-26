@@ -113,6 +113,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         embedder.clone(),
         dense_dim,
         &qcfg,
+        Default::default(),
     )
     .await?;
 

@@ -19,11 +19,14 @@ const MIGRATION_LOCK_KEY: i64 = 0x5241_474E_4152_4F4B;
 
 /// `(version, sql)` pairs in apply order — the file list is the source
 /// of truth; adding a migration means adding a file and a row here.
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_bm25_stats.sql")),
+];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 1;
+pub const NEWEST_VERSION: i32 = 2;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))
