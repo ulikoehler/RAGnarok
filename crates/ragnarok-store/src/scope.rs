@@ -17,7 +17,7 @@ use ragnarok_core::scope::{CompiledFilter, Permitted, ScopeFilter};
 use ragnarok_core::{Error, Result};
 use std::collections::HashSet;
 
-use crate::metastore::MetadataStore;
+use crate::MetadataStore;
 
 /// Resolve an ad-hoc `ScopeFilter` against the archive: docs matching
 /// `include AND NOT exclude` become the whitelist; if the filter has no
@@ -143,8 +143,14 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
 
-    async fn db() -> MetadataStore {
-        MetadataStore::sqlite_memory().unwrap()
+    async fn db() -> (ragnarok_testsupport::PgTestDb, MetadataStore) {
+        let t = ragnarok_testsupport::postgres()
+            .await
+            .database("scope")
+            .await
+            .unwrap();
+        let m = MetadataStore::connect(t.url(), 4).await.unwrap();
+        (t, m)
     }
 
     async fn doc(
@@ -192,7 +198,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_path_and_email_scopes() {
-        let db = db().await;
+        let (_t, db) = db().await;
         let s = src_fs(&db, "docs", "/srv/docs").await;
         let a = doc(&db, &s, "/srv/docs/reports/r1.pdf", DocType::Pdf, &[]).await;
         let b = doc(
@@ -215,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn exclude_without_include_blacklists() {
-        let db = db().await;
+        let (_t, db) = db().await;
         let s = src_fs(&db, "docs", "/srv/docs").await;
         let a = doc(&db, &s, "/srv/docs/keep.txt", DocType::Text, &[]).await;
         let b = doc(&db, &s, "/srv/docs/tmp/x.txt", DocType::Text, &[]).await;
@@ -230,7 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_grants_compose_allow_and_deny() {
-        let db = db().await;
+        let (_t, db) = db().await;
         let s = src_fs(&db, "docs", "/srv/docs").await;
         let public = doc(&db, &s, "/srv/docs/public/a.txt", DocType::Text, &[]).await;
         let secret = doc(&db, &s, "/srv/docs/secret/b.txt", DocType::Text, &[]).await;
@@ -279,7 +285,7 @@ mod tests {
 
     #[tokio::test]
     async fn effective_scope_intersects_request_with_grants() {
-        let db = db().await;
+        let (_t, db) = db().await;
         let s = src_fs(&db, "docs", "/srv/docs").await;
         let in_scope = doc(&db, &s, "/srv/docs/public/a.pdf", DocType::Pdf, &[]).await;
         let right_type_out = doc(&db, &s, "/srv/docs/private/b.pdf", DocType::Pdf, &[]).await;
@@ -307,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn filter_crud_and_visibility() {
-        let db = db().await;
+        let (_t, db) = db().await;
         db.create_user("u1", "u", "h", "user").await.unwrap();
         db.create_user("u2", "v", "h", "user").await.unwrap();
         let f = uuid::Uuid::new_v4().to_string();

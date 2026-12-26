@@ -5,7 +5,7 @@ Monitors filesystem sources, PDFs, Office docs, emails and strictly
 read-only IMAP mailboxes; produces BGE-M3-style triple embeddings
 (dense in the selected model's dim + sparse lexical + ColBERT 128d
 token vectors — see the model registry under ragnarok-server); stores
-them in an embedded vector engine with SQLite metadata; serves a REST
+them in a Qdrant vector store with postgres metadata; serves a REST
 + WebSocket API and an embedded single-page UI.
 
 ## Workspace
@@ -74,8 +74,8 @@ them in an embedded vector engine with SQLite metadata; serves a REST
   (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
   quant pinned, `doc_id` keyword payload index; dense-only bridge —
   colbert multivector returns in R2, lexical sparse retired in R1.5) +
-  `MetadataStore` (SQLite or postgres via `[storage.postgres]`) +
-  `SearchEngine` (RRF hybrid dense+FTS5; MaxSim rescore disabled until R2)
+  `MetadataDb` (postgres — the only metadata backend since S9) +
+  `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2)
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
@@ -394,18 +394,17 @@ backend `pg_pool_{size,available,waiting,max_size}`; per-source
 with state ∈ indexed/total/error.
 
 Backups (S8): `POST /api/v1/admin/backup` writes
-`ragnarok-backup-<ts>.pgdump.gz` (postgres: gzip-JSONL dump of every
-user table in one repeatable-read txn — `ragnarok-store/src/pgbackup.rs`,
-`to_jsonb` rows → `jsonb_populate_recordset` restore, FK-ordered,
-identity sequences reset, manifest row-count verification) or `.db`
-(sqlite `VACUUM INTO`, transitional until S9) into
+`ragnarok-backup-<ts>.pgdump.gz` — gzip-JSONL dump of every user table
+in one repeatable-read txn (`ragnarok-store/src/pgbackup.rs`, `to_jsonb`
+rows → `jsonb_populate_recordset` restore, FK-ordered, identity
+sequences reset, manifest row-count verification) — into
 `<data_dir>/backups/`. Restore: `ragnarok restore-backup <file> [--yes]`
-— pg = live logical restore, sqlite = file replacement with daemon
-stopped; vectors are never backed up (reindex after).
+— live logical restore, daemon stopped; vectors are never backed up
+(reindex after).
 
 ## Audit log
 
-`audit_log` (sqlite) records security-relevant actions with
+`audit_log` (postgres) records security-relevant actions with
 `actor`/`actor_kind` (`session`/`apikey`/`admin`/`anonymous`), `action`,
 `target`, `detail` — emitted at login ok/fail, search, document
 delete/reindex, source add/delete/poll, api-key create/delete, runtime

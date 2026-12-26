@@ -8,14 +8,13 @@
 //!   scope filtering
 //!
 //! The ColBERT multivector returns in epic R2; the lexical sparse vector
-//! is retired (R1.5). [`SqliteMetadataDb`] (SQLite) / the postgres
-//! backend (S3/S4) track files, chunks, offsets and IMAP sync state.
+//! is retired (R1.5). [`MetadataDb`] (postgres, the only backend since
+//! S9) tracks files, chunks, offsets and IMAP sync state.
 //! [`SearchEngine`] fuses dense + BM25 candidates via Reciprocal Rank
 //! Fusion (ColBERT MaxSim rescoring returns in R2).
 
 pub mod engine;
 pub mod metadata;
-pub mod metastore;
 pub mod pg;
 pub mod pgbackup;
 pub mod pgmeta;
@@ -24,10 +23,12 @@ pub mod scope;
 pub mod vector;
 
 pub use engine::{EngineStats, SearchEngine};
-pub use metadata::{DocumentListFilter, SqliteMetadataDb};
-pub use metastore::MetadataStore;
+pub use metadata::DocumentListFilter;
 pub use pg::{Pg, PgPoolStats};
 pub use pgbackup::RestoreReport;
 pub use pgmeta::MetadataDb;
+/// Historical handle name — postgres is the only metadata backend
+/// since S9 (the sqlite `MetadataStore` enum is gone).
+pub use pgmeta::MetadataDb as MetadataStore;
 pub use scope::{resolve_permitted, user_permitted};
 pub use vector::{maxsim, reciprocal_rank_fusion, ScoredPoint, VectorEngine};

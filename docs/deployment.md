@@ -48,25 +48,21 @@ snapshots remain the fastest point-in-time option.
 
 `POST /api/v1/admin/backup` (admin bearer) writes a consistent snapshot
 to `ragnarok-data/backups/` and `GET/DELETE /api/v1/admin/backups[/{name}]`
-manage the set. The format follows the metadata backend:
-
-- **postgres** → `ragnarok-backup-<ts>.pgdump.gz`: an application-side
-  portable dump — gzip JSONL of every user table (`documents`, `chunks`,
-  `blobs`, users/sessions, chat state, filters/grants, api keys, audit,
-  saved searches, settings) captured inside **one repeatable-read
-  transaction**, so the snapshot is a single instant even while the
-  daemon keeps writing. `_schema_migrations` is excluded (migration
-  state belongs to the migrator). Long dumps under heavy write load
-  extend the snapshot's WAL horizon — schedule backups in low-traffic
-  windows.
-- **sqlite** (legacy, until S9) → `ragnarok-backup-<ts>.db`: a
-  `VACUUM INTO` image, restored by file replacement.
+manage the set. Postgres is the only metadata backend (S9), so every
+backup is `ragnarok-backup-<ts>.pgdump.gz`: an application-side
+portable dump — gzip JSONL of every user table (`documents`, `chunks`,
+`blobs`, users/sessions, chat state, filters/grants, api keys, audit,
+saved searches, settings) captured inside **one repeatable-read
+transaction**, so the snapshot is a single instant even while the
+daemon keeps writing. `_schema_migrations` is excluded (migration
+state belongs to the migrator). Long dumps under heavy write load
+extend the snapshot's WAL horizon — schedule backups in low-traffic
+windows.
 
 **Vectors are never in the backup** — the qdrant collection is derived
 state; reindex after a restore (`POST /api/v1/admin/reindex` or the UI).
 
-Restore with the CLI (daemon stopped for sqlite; for postgres stop it
-too — a live restore races writers):
+Restore with the CLI (stop the daemon first — a live restore races writers):
 
 ```bash
 ragnarok restore-backup /data/backups/ragnarok-backup-….pgdump.gz   # prompts; --yes skips
@@ -103,7 +99,7 @@ Environment overrides:
 
 | Variable | Effect |
 |---|---|
-| `RAGNAROK_PG_URL` | postgres DSN — **alone this opts into postgres** (no `[storage.postgres]` table needed); unset = legacy SQLite at `data_dir/ragnarok.db` |
+| `RAGNAROK_PG_URL` | postgres DSN — **required**: alone it satisfies the metadata backend (no `[storage.postgres]` table needed); boot fails when neither this nor `url` resolves |
 | `RAGNAROK_QDRANT_URL` | qdrant gRPC endpoint; default `http://127.0.0.1:6334` — qdrant is a hard dependency, there is no embedded fallback |
 
 Other runtime env vars: `RAGNAROK_ADMIN_PASSWORD` (bootstrap admin),

@@ -2,8 +2,8 @@
 //! record (epics S3+S4). Async `tokio-postgres` over the [`Pg`] pool;
 //! concurrency is postgres's job — no mutex anywhere.
 //!
-//! Ported 1:1 from `SqliteMetadataDb` (metadata.rs): same method names
-//! and semantics, `async` added, `?`→`$n` params. Deliberate
+//! Ported 1:1 from the retired sqlite `SqliteMetadataDb`: same method
+//! names and semantics, `async` added, `?`→`$n` params. Deliberate
 //! differences: `lexical_search` is a stub until epic R1 lands a BM25
 //! channel. Backups are the S8 application-side portable dump
 //! ([`crate::pgbackup`]).
@@ -2057,7 +2057,7 @@ impl MetadataDb {
         Ok(out)
     }
 
-    // ------------------------------------------------------------ sqlite-only surface
+    // ------------------------------------------------------------ backup surface
 
     /// Portable application-side dump (S8): gzip JSONL snapshot of every
     /// user table inside one repeatable-read transaction. See
@@ -2075,16 +2075,9 @@ impl MetadataDb {
         crate::pgbackup::restore(self.pg(), src).await
     }
 
-    /// deadpool occupancy for `/metrics`; `None` never happens on this
-    /// backend (kept symmetric with the sqlite arm).
+    /// deadpool occupancy for `/metrics`.
     pub fn pg_pool_stats(&self) -> crate::pg::PgPoolStats {
         self.pg.pool_stats()
-    }
-
-    /// sqlite-only compatibility shim: returns the sqlite path marker.
-    /// Postgres has no single file — callers must not rely on this.
-    pub fn path(&self) -> &std::path::Path {
-        std::path::Path::new(":memory:")
     }
 }
 

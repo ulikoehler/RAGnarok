@@ -1,18 +1,16 @@
 //! Admin backup endpoints — consistent snapshots of the whole metadata
 //! database (documents, chunks, blobs, users, sessions, chat state,
-//! filters/grants, audit log) plus list/download/delete management.
+//! filters/grants, api keys, audit log, saved searches, settings) plus
+//! list/download/delete management.
 //!
-//! Two file formats, chosen by the active metadata backend:
-//! - **sqlite** (`*.db`): `VACUUM INTO` — a byte-identical sqlite image.
-//!   Transitional until epic S9 removes the backend; restored by
-//!   replacing the database file while the daemon is stopped.
-//! - **postgres** (`*.pgdump.gz`): application-side portable dump —
-//!   gzip JSONL of every user table from one repeatable-read
-//!   transaction (see `ragnarok_store::pgbackup`). Restored via
-//!   `ragnarok restore-backup`.
+//! Postgres is the only metadata backend since S9: snapshots are
+//! `ragnarok-backup-<ts>.pgdump.gz` — the application-side portable
+//! dump from `ragnarok_store::pgbackup` (gzip JSONL of every user table
+//! inside one repeatable-read transaction). Restore via
+//! `ragnarok restore-backup`.
 //!
-//! The vector store is intentionally excluded in both cases: it is a
-//! derived index, rebuilt from the indexed content via a reindex.
+//! The vector store is intentionally excluded: it is a derived index,
+//! rebuilt from the indexed content via a reindex.
 
 use crate::auth::AdminAuth;
 use crate::routes::{audit_admin, ApiError};
@@ -22,32 +20,16 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use ragnarok_store::MetadataStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const PREFIX: &str = "ragnarok-backup-";
-
-/// Backup file extension for the active metadata backend.
-fn backup_ext(st: &AppState) -> &'static str {
-    match &*st.engine.meta {
-        MetadataStore::Postgres(_) => ".pgdump.gz",
-        MetadataStore::Sqlite(_) => ".db",
-    }
-}
+const EXTS: [&str; 2] = [".pgdump.gz", ".db"]; // .db: pre-S9 files may still exist
 
 fn backups_dir(st: &AppState) -> PathBuf {
     if st.data_dir.as_os_str().is_empty() {
-        // bare test harnesses without with_data_dir: keep the old
-        // db-adjacent location
-        return st
-            .engine
-            .meta
-            .path()
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("backups");
+        // bare test harnesses without with_data_dir
+        return PathBuf::from("backups");
     }
     st.data_dir.join("backups")
 }
@@ -55,7 +37,7 @@ fn backups_dir(st: &AppState) -> PathBuf {
 /// Validate a client-supplied backup filename: only files we created,
 /// no path traversal.
 fn safe_name(name: &str) -> Result<String, ApiError> {
-    let known_ext = name.ends_with(".db") || name.ends_with(".pgdump.gz");
+    let known_ext = EXTS.iter().any(|e| name.ends_with(e));
     if name.starts_with(PREFIX) && known_ext && !name.contains(['/', '\\']) && !name.contains("..") {
         Ok(name.to_owned())
     } else {
@@ -64,7 +46,7 @@ fn safe_name(name: &str) -> Result<String, ApiError> {
 }
 
 fn is_backup_name(name: &str) -> bool {
-    name.starts_with(PREFIX) && (name.ends_with(".db") || name.ends_with(".pgdump.gz"))
+    name.starts_with(PREFIX) && EXTS.iter().any(|e| name.ends_with(e))
 }
 
 fn entry(dir: &std::path::Path, name: &str) -> Option<serde_json::Value> {
@@ -79,26 +61,18 @@ fn entry(dir: &std::path::Path, name: &str) -> Option<serde_json::Value> {
 }
 
 /// `POST /api/v1/admin/backup` — snapshot the database to
-/// `<data_dir>/backups/ragnarok-backup-<unix_ts>.<ext>` and return its info.
+/// `<data_dir>/backups/ragnarok-backup-<unix_ts>.pgdump.gz` and return
+/// its info.
 pub async fn create(
     State(st): State<Arc<AppState>>,
     a: AdminAuth,
 ) -> Result<impl IntoResponse, ApiError> {
-    // sqlite `:memory:` has no file to VACUUM INTO; postgres always works
-    if matches!(&*st.engine.meta, MetadataStore::Sqlite(_))
-        && st.engine.meta.path().as_os_str() == ":memory:"
-    {
-        return Err(ragnarok_core::Error::InvalidInput(
-            "backup requires a file-backed database".into(),
-        )
-        .into());
-    }
     let dir = backups_dir(&st);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let name = format!("{PREFIX}{ts}{}", backup_ext(&st));
+    let name = format!("{PREFIX}{ts}.pgdump.gz");
     let dest = dir.join(&name);
     st.engine.meta.backup_to(&dest).await?;
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);

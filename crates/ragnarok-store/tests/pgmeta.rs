@@ -1,5 +1,5 @@
 //! S3/S4 acceptance tests: the async postgres `MetadataDb` port must be
-//! behaviorally identical to `SqliteMetadataDb` for every domain —
+//! covering every metadata domain —
 //! documents/chunks, sources, IMAP state, blobs, users/sessions/api
 //! keys, filters/grants/scope rows, saved searches, audit, runtime and
 //! chat tables. All against the S1 spawnable postgres harness.

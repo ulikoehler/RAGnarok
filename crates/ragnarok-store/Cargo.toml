@@ -2,7 +2,7 @@
 name = "ragnarok-store"
 version = "2.0.0"
 edition.workspace = true
-description = "Embedded vector store (Qdrant-compatible collection layout) and SQLite metadata layer"
+description = "Vector store (Qdrant server) and postgres metadata layer"
 
 [dependencies]
 ragnarok-core.workspace = true
@@ -17,7 +17,6 @@ chrono.workspace = true
 parking_lot.workspace = true
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
-rusqlite = { version = "0.41", features = ["bundled"] }
 flate2 = "1"
 qdrant-client = "1.21"
 

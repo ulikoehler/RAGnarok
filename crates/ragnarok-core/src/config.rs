@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RagnarokConfig {
-    /// Base directory for all persisted state (SQLite, vector index, snapshots).
+    /// Base directory for all persisted state (backups, models, telemetry).
     pub data_dir: PathBuf,
     pub server: ServerConfig,
     pub resources: ResourceConfig,
@@ -18,9 +18,10 @@ pub struct RagnarokConfig {
     pub sources: Vec<Source>,
 }
 
-/// External storage backends. `[storage.postgres]` opts into PostgreSQL
-/// as the metadata system of record (epic S); absent = legacy SQLite
-/// path stays in effect until the S3–S5 cutover.
+/// External storage backends. `[storage.postgres]` is REQUIRED —
+/// postgres is the only metadata system of record since S9 (epic S);
+/// a missing section falls back to `RAGNAROK_PG_URL`, and boot fails
+/// when neither resolves.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
@@ -518,10 +519,6 @@ impl RagnarokConfig {
         Ok(())
     }
 
-    pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("ragnarok.db")
-    }
-
     /// Validate numeric invariants; called once at startup.
     pub fn validate(&self) -> Result<()> {
         let r = &self.resources;
@@ -772,7 +769,6 @@ mod tests {
     #[test]
     fn derived_paths() {
         let cfg = RagnarokConfig::default();
-        assert!(cfg.db_path().ends_with("ragnarok.db"));
         assert!(cfg.data_dir.ends_with("ragnarok"));
     }
 }
