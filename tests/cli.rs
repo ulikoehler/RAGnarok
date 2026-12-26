@@ -471,12 +471,25 @@ fn storage_report_json_schema_v1() {
     assert_eq!(v["schema"], 1);
     assert!(v["generated_at"].is_string());
     assert!(v["postgres"]["database_bytes"].as_i64().unwrap() > 0);
-    assert!(v["postgres"]["tables"].as_array().unwrap().iter().any(|t| t["table"] == "documents"));
+    assert!(v["postgres"]["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["table"] == "documents"));
     assert_eq!(v["vector"]["collection"], col);
     assert_eq!(v["vector"]["present"], false);
     assert!(v["vector"]["methodology"].is_string());
-    for k in ["documents", "chunks", "avg_chunk_tokens", "source_bytes", "text_bytes"] {
-        assert!(v["corpus"][k].is_number() || v["corpus"][k].is_null(), "corpus.{k}");
+    for k in [
+        "documents",
+        "chunks",
+        "avg_chunk_tokens",
+        "source_bytes",
+        "text_bytes",
+    ] {
+        assert!(
+            v["corpus"][k].is_number() || v["corpus"][k].is_null(),
+            "corpus.{k}"
+        );
     }
     for k in [
         "total_bytes",

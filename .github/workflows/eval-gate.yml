@@ -1,0 +1,55 @@
+name: Eval gate
+
+# Retrieval regression gate (R0.4). Path-filtered: only PRs touching
+# retrieval-affecting crates pay the ~2 min eval cost. The "current"
+# baseline is the single CURRENT_BASELINE line below — bump it
+# deliberately (with PR justification) when an epic lands, per
+# docs/redesign/eval-harness.md.
+
+on:
+  pull_request:
+    paths:
+      - "crates/ragnarok-store/**"
+      - "crates/ragnarok-crawler/**"
+      - "crates/ragnarok-inference/**"
+      - "crates/ragnarok-eval/**"
+      - "crates/ragnarok-corpusgen/**"
+      - "crates/ragnarok-testsupport/**"
+      - "crates/ragnarok-core/**"
+      - "eval/baselines/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/eval-gate.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  # Single source of truth for "which baseline is current".
+  CURRENT_BASELINE: eval/baselines/v2-postgres-dense-only.json
+
+jobs:
+  eval:
+    name: golden-set regression gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system deps (OCR parser)
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
+      - name: Cache test service binaries (postgres + qdrant)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ragnarok-testsupport
+          key: testbins-${{ hashFiles('Cargo.lock') }}
+          restore-keys: testbins-
+      - name: Generate ci corpus (deterministic seed)
+        run: cargo run -q -p ragnarok-corpusgen -- --profile ci --out "$RUNNER_TEMP/corpus"
+      - name: Run eval against in-process backends
+        run: |
+          cargo run -q -p ragnarok-eval --bin ragnarok-eval -- \
+            --target inprocess \
+            --corpus "$RUNNER_TEMP/corpus" \
+            --golden crates/ragnarok-eval/golden/golden-ci.jsonl \
+            --label "pr-${{ github.event.pull_request.number }}" \
+            --out "$RUNNER_TEMP/eval-current.json" \
+            --baseline "$CURRENT_BASELINE"

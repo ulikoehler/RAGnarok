@@ -1,0 +1,2823 @@
+{
+  "schema": 1,
+  "label": "v2-postgres-dense-only",
+  "target": "inprocess",
+  "corpus": {
+    "profile": "ci",
+    "seed": 1386232846
+  },
+  "search": {
+    "colbert_weight": null,
+    "dense_candidates": null,
+    "exact_boost": null,
+    "expand": null,
+    "fts_candidates": null,
+    "limit": null,
+    "mmr_lambda": null,
+    "mode": null,
+    "rerank_top": null,
+    "rrf_k": null,
+    "sparse_candidates": null
+  },
+  "metrics": {
+    "queries": 120,
+    "recall_at_5": 0.023199712643678164,
+    "recall_at_10": 0.039366379310344826,
+    "recall_at_20": 0.0555549758015729,
+    "mrr_at_10": 0.207308201058201,
+    "ndcg_at_10": 0.10170322090644221
+  },
+  "per_tag": {
+    "de": {
+      "queries": 31,
+      "recall_at_5": 0.023407489803485355,
+      "recall_at_10": 0.04808490915832407,
+      "recall_at_20": 0.059590285502410106,
+      "mrr_at_10": 0.23803123399897594,
+      "ndcg_at_10": 0.11824921526864582
+    },
+    "email-metadata": {
+      "queries": 16,
+      "recall_at_5": 0.0125,
+      "recall_at_10": 0.016666666666666666,
+      "recall_at_20": 0.029166666666666667,
+      "mrr_at_10": 0.13020833333333331,
+      "ndcg_at_10": 0.05399685653917551
+    },
+    "en": {
+      "queries": 81,
+      "recall_at_5": 0.025411522633744858,
+      "recall_at_10": 0.03991769547325103,
+      "recall_at_20": 0.05949750920511155,
+      "mrr_at_10": 0.21602488732118363,
+      "ndcg_at_10": 0.10541556586969185
+    },
+    "exact-term": {
+      "queries": 33,
+      "recall_at_5": 0.042695924764890286,
+      "recall_at_10": 0.06789794496691048,
+      "recall_at_20": 0.0858564776622853,
+      "mrr_at_10": 0.34439634439634437,
+      "ndcg_at_10": 0.1642900530530698
+    },
+    "fs-doc": {
+      "queries": 8,
+      "recall_at_5": 0.021875,
+      "recall_at_10": 0.04375,
+      "recall_at_20": 0.0625,
+      "mrr_at_10": 0.065625,
+      "ndcg_at_10": 0.04209252105868055
+    },
+    "quoted-thread": {
+      "queries": 10,
+      "recall_at_5": 0.003333333333333333,
+      "recall_at_10": 0.01,
+      "recall_at_20": 0.01,
+      "mrr_at_10": 0.05,
+      "ndcg_at_10": 0.02336508082431053
+    },
+    "semantic": {
+      "queries": 45,
+      "recall_at_5": 0.02148148148148148,
+      "recall_at_10": 0.039259259259259265,
+      "recall_at_20": 0.06148148148148148,
+      "mrr_at_10": 0.2311904761904762,
+      "ndcg_at_10": 0.11885497948183106
+    }
+  },
+  "queries": [
+    {
+      "query": "invoice INV-2024-0001 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/txt/document-0020.txt",
+          3,
+          11
+        ]
+      ]
+    },
+    {
+      "query": "Rechnung INV-2024-0010 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 10,
+      "recall_at_5": 0.1,
+      "recall_at_10": 0.2,
+      "recall_at_20": 0.2,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.2697128704798197,
+      "matched": [
+        [
+          "maildir/.Sent/cur/6890da6d.Md0cfce.531.host:2,",
+          3,
+          1
+        ],
+        [
+          "maildir/.Projects/cur/dd08b9b4.Mc5b732.4c7.host:2,",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "invoice INV-2024-0019 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 19,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.05263157894736842,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "maildir/.Archive/cur/476965cc.Med4f13.4d3.host:2,",
+          3,
+          14
+        ]
+      ]
+    },
+    {
+      "query": "Rechnung INV-2024-0028 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 25,
+      "recall_at_5": 0.04,
+      "recall_at_10": 0.08,
+      "recall_at_20": 0.12,
+      "mrr_at_10": 0.3333333333333333,
+      "ndcg_at_10": 0.12507345593426572,
+      "matched": [
+        [
+          "maildir/.Archive/cur/2b7fab54.Mdd96dc.2b5.host:2,",
+          2,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/f415fc6b.M3a5be9.2b4.host:2,",
+          3,
+          6
+        ],
+        [
+          "maildir/.Projects/cur/b2cb1f3.M70d95c.35a.host:2,S",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "invoice INV-2024-0037 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 5,
+      "recall_at_5": 0.4,
+      "recall_at_10": 0.4,
+      "recall_at_20": 0.6,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.3742278735283574,
+      "matched": [
+        [
+          "maildir/.Projects/cur/6af30122.M4e17f1.17.host:2,S",
+          2,
+          0
+        ],
+        [
+          "maildir/.Projects/cur/dc6e2c5c.Me07b3e.16.host:2,S",
+          3,
+          2
+        ],
+        [
+          "maildir/.Projects/cur/b73d703.Mad47ee.18.host:2,S",
+          2,
+          15
+        ]
+      ]
+    },
+    {
+      "query": "Rechnung INV-2024-0046 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 16,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "invoice INV-2024-0055 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 11,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RE-2024-0004 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 21,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "invoice RE-2024-0013 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 1,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RE-2024-0022 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 10,
+      "recall_at_5": 0.1,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.3159643654927256,
+      "matched": [
+        [
+          "maildir/.Projects/new/78876ff6.Md0972a.1d1.host",
+          3,
+          0
+        ]
+      ]
+    },
+    {
+      "query": "invoice RE-2024-0031 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 5,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RE-2024-0040 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 13,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "invoice RE-2024-0049 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 13,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RE-2024-0058 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 29,
+      "recall_at_5": 0.06896551724137931,
+      "recall_at_10": 0.06896551724137931,
+      "recall_at_20": 0.06896551724137931,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.1562517031703461,
+      "matched": [
+        [
+          "maildir/.Archive/cur/2b7fab54.Mdd96dc.2b5.host:2,",
+          2,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/f415fc6b.M3a5be9.2b4.host:2,",
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "query": "invoice RG-2024-0007 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 13,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RG-2024-0016 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 9,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "invoice RG-2024-0025 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 13,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RG-2024-0034 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 8,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.125,
+      "recall_at_20": 0.125,
+      "mrr_at_10": 0.16666666666666666,
+      "ndcg_at_10": 0.10541244873510737,
+      "matched": [
+        [
+          "docs/notes/memo-0027.md",
+          3,
+          5
+        ]
+      ]
+    },
+    {
+      "query": "invoice RG-2024-0043 payment status",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 5,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RG-2024-0052 bitte pr\u00fcfen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 5,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "ERR-AUTH-1180 alert last night",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.2416065748886383,
+      "matched": [
+        [
+          "maildir/.Archive/cur/dc284fc.Mf2a5d7.59e.host:2,S",
+          3,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/142a8109.M1907ff.59f.host:2,S",
+          2,
+          4
+        ],
+        [
+          "maildir/cur/a5d3155d.Ma523bf.25e.host:2,S",
+          3,
+          8
+        ],
+        [
+          "docs/code/module_133.rs",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "Fehler ERR-DB-2077 beim n\u00e4chtlichen Lauf",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.13333333333333333,
+      "recall_at_20": 0.2,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.34713572450557056,
+      "matched": [
+        [
+          "docs/notes/memo-0120.md",
+          3,
+          1
+        ],
+        [
+          "maildir/.Projects/cur/ea4294d5.M60cf15.5ad.host:2,S",
+          3,
+          5
+        ],
+        [
+          "maildir/.Archive/cur/5b91d0b0.M9e19cc.1dd.host:2,S",
+          3,
+          8
+        ],
+        [
+          "maildir/.Projects/cur/8bea772c.M4fe1b4.70.host:2,",
+          3,
+          9
+        ],
+        [
+          "maildir/.Archive/cur/d298d565.Me5b090.2ea.host:2,S",
+          3,
+          15
+        ],
+        [
+          "maildir/cur/b30c95c3.Mc08a18.547.host:2,S",
+          3,
+          17
+        ]
+      ]
+    },
+    {
+      "query": "ERR-LOCK-6630 alert last night",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.22009176629808017,
+      "matched": [
+        [
+          "maildir/.Projects/cur/fe449aa9.M7c910c.6e.host:2,S",
+          3,
+          0
+        ]
+      ]
+    },
+    {
+      "query": "Fehler ERR-NET-3301 beim n\u00e4chtlichen Lauf",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.2808815010511816,
+      "matched": [
+        [
+          "maildir/.Projects/cur/5acd5f5.Mca4801.5b.host:2,S",
+          3,
+          1
+        ],
+        [
+          "maildir/.Projects/cur/388e15cc.M9ef8f0.3f1.host:2,",
+          3,
+          5
+        ],
+        [
+          "maildir/.Archive/cur/349def1d.M3c515c.c4.host:2,S",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "ERR-QUEUE-5520 alert last night",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.16666666666666666,
+      "recall_at_10": 0.16666666666666666,
+      "recall_at_20": 0.23333333333333334,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.6489315753318466,
+      "matched": [
+        [
+          "maildir/.Projects/cur/244a361a.Ma43cc6.a4.host:2,S",
+          3,
+          0
+        ],
+        [
+          "maildir/.Projects/cur/5804c8bb.M4e7007.ab.host:2,S",
+          3,
+          1
+        ],
+        [
+          "maildir/.Sent/cur/24456f8e.M877a5d.46b.host:2,S",
+          3,
+          2
+        ],
+        [
+          "maildir/.Sent/cur/54f5e7bc.M89af9b.58f.host:2,S",
+          3,
+          3
+        ],
+        [
+          "docs/code/module_094.rs",
+          3,
+          4
+        ],
+        [
+          "docs/code/script_034.py",
+          3,
+          10
+        ],
+        [
+          "maildir/.Projects/cur/435db8c4.Mb24684.29a.host:2,S",
+          3,
+          13
+        ]
+      ]
+    },
+    {
+      "query": "Fehler Fehlercode DB-7731 beim n\u00e4chtlichen Lauf",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.13333333333333333,
+      "recall_at_20": 0.16666666666666666,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.4666423217456663,
+      "matched": [
+        [
+          "maildir/.Projects/cur/e38ad73f.M8a3ea1.5c0.host:2,S",
+          3,
+          0
+        ],
+        [
+          "maildir/new/471e8b50.M857faf.30b.host",
+          3,
+          3
+        ],
+        [
+          "maildir/.Projects/cur/53787581.M78bc51.448.host:2,S",
+          3,
+          5
+        ],
+        [
+          "maildir/.Archive/cur/8fcad967.Mc5fe07.2b0.host:2,",
+          3,
+          6
+        ],
+        [
+          "maildir/.Sent/cur/2d27808f.M56f240.207.host:2,S",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "HTTP 502 Bad Gateway alert last night",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.1,
+      "recall_at_10": 0.2,
+      "recall_at_20": 0.2,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.5864705783196168,
+      "matched": [
+        [
+          "maildir/.Archive/cur/8e53611d.Mca6372.45b.host:2,S",
+          3,
+          0
+        ],
+        [
+          "maildir/.Archive/cur/9e35b99d.Mfa5000.64.host:2,",
+          3,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/62fe2d7c.M30fd7a.476.host:2,S",
+          3,
+          4
+        ],
+        [
+          "maildir/.Sent/cur/db686b05.Med356f.4a9.host:2,S",
+          3,
+          6
+        ],
+        [
+          "maildir/.Sent/cur/66b98eb9.Ma913ec.ff.host:2,S",
+          3,
+          7
+        ],
+        [
+          "maildir/.Archive/cur/2207a9f5.M711e39.68.host:2,S",
+          2,
+          8
+        ]
+      ]
+    },
+    {
+      "query": "Fehler TLS handshake failure beim n\u00e4chtlichen Lauf",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.16666666666666666,
+      "recall_at_10": 0.23333333333333334,
+      "recall_at_20": 0.26666666666666666,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.7909506325094736,
+      "matched": [
+        [
+          "maildir/cur/1412cd4f.Ma64b95.18c.host:2,S",
+          3,
+          0
+        ],
+        [
+          "maildir/.Sent/cur/8857a37d.Mb4087e.213.host:2,S",
+          3,
+          1
+        ],
+        [
+          "docs/notes/memo-0120.md",
+          3,
+          2
+        ],
+        [
+          "maildir/.Projects/cur/7a99d3f6.M94de75.2b.host:2,S",
+          3,
+          3
+        ],
+        [
+          "maildir/.Projects/cur/88f812fb.Ma88aa7.4e4.host:2,S",
+          3,
+          4
+        ],
+        [
+          "maildir/.Projects/cur/983a3952.M7f18eb.24b.host:2,S",
+          3,
+          5
+        ],
+        [
+          "maildir/.Sent/cur/41a4329f.Md2638f.418.host:2,S",
+          3,
+          9
+        ],
+        [
+          "maildir/cur/1faf646e.Mfa0509.3bf.host:2,S",
+          3,
+          19
+        ]
+      ]
+    },
+    {
+      "query": "Project Falcon status update",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.2863459897524692,
+      "matched": [
+        [
+          "docs/code/script_075.py",
+          3,
+          0
+        ],
+        [
+          "docs/notes/memo-0074.md",
+          3,
+          8
+        ]
+      ]
+    },
+    {
+      "query": "budget review for Project Aurora",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Kestrel migration progress report",
+      "tags": [
+        "exact-term",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.1111111111111111,
+      "ndcg_at_10": 0.06625422345438903,
+      "matched": [
+        [
+          "docs/code/module_051.rs",
+          3,
+          8
+        ],
+        [
+          "docs/code/script_145.py",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "Projekt-Update zur Borealis-Migration",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.14285714285714285,
+      "ndcg_at_10": 0.07336392209936006,
+      "matched": [
+        [
+          "docs/notes/memo-0074.md",
+          3,
+          6
+        ]
+      ]
+    },
+    {
+      "query": "how is the falcon project doing",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.16354138662029633,
+      "matched": [
+        [
+          "docs/code/script_075.py",
+          3,
+          4
+        ],
+        [
+          "docs/code/module_078.rs",
+          3,
+          5
+        ]
+      ]
+    },
+    {
+      "query": "stand der migration beim aurora-projekt",
+      "tags": [
+        "semantic",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "kestrel migration cutover decision retro",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.14285714285714285,
+      "ndcg_at_10": 0.13698471029831177,
+      "matched": [
+        [
+          "docs/code/script_145.py",
+          3,
+          6
+        ],
+        [
+          "docs/code/module_028.rs",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "borealis scope story points workshop",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/code/script_145.py",
+          3,
+          16
+        ]
+      ]
+    },
+    {
+      "query": "falcon external audit findings",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/code/script_075.py",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "Projekt Falcon Budget-Review Ist-Zahlen",
+      "tags": [
+        "exact-term",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.1111111111111111,
+      "ndcg_at_10": 0.06625422345438903,
+      "matched": [
+        [
+          "maildir/.Archive/cur/1785d1e2.M7f6ff1.3ba.host:2,S",
+          3,
+          8
+        ]
+      ]
+    },
+    {
+      "query": "helios rollout smoke test status",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "cobalt config change rollback canary",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "granite retrospective action items",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/txt/document-0020.txt",
+          3,
+          15
+        ]
+      ]
+    },
+    {
+      "query": "delta initiative vendor call scheduling",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.1111111111111111,
+      "ndcg_at_10": 0.06625422345438903,
+      "matched": [
+        [
+          "docs/notes/note-0002.md",
+          3,
+          8
+        ],
+        [
+          "docs/notes/note-0130.md",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "echo platform tokenizer issue root cause",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "forge rewrite migration script edge cases",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.29345568839744024,
+      "matched": [
+        [
+          "docs/code/module_118.rs",
+          3,
+          0
+        ],
+        [
+          "docs/txt/document-0067.txt",
+          3,
+          6
+        ]
+      ]
+    },
+    {
+      "query": "iris budget review actuals next sprint",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/notes/memo-0141.md",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "juniper design review mockups reminder",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/notes/memo-0109.md",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "kite server maintenance window schedule",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "email from bob.johnson@example.com about server maintenance",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 4,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Nachrichten von felix.becker@example.de",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "maildir/.Projects/cur/f9c9465b.M7a55fa.4e5.host:2,S",
+          3,
+          16
+        ]
+      ]
+    },
+    {
+      "query": "what did Ivy Thomas send about invoices",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 3,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "meeting notes from mia.martin@example.com",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 7,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Nachricht von Pete Smith zum Projekt-Update",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 3,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "mail from tina.miller@example.com quote request",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 5,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Angebot-Threads von clara.weber@example.de",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 6,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "project update emails sent by Grace Wilson",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 2,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "server maintenance schedule",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "maildir/.Archive/cur/a16e2c3e.M9825fe.3d7.host:2,",
+          3,
+          13
+        ]
+      ]
+    },
+    {
+      "query": "Projekt-Update Project Falcon",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "invoice question emails",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.25,
+      "ndcg_at_10": 0.24618570546556082,
+      "matched": [
+        [
+          "maildir/.Archive/cur/426ee154.M74ca2c.333.host:2,S",
+          3,
+          3
+        ],
+        [
+          "maildir/.Archive/cur/6eb0f7ba.Me995c0.285.host:2,",
+          3,
+          4
+        ],
+        [
+          "maildir/.Archive/cur/73f88d06.M271bcf.331.host:2,S",
+          3,
+          8
+        ],
+        [
+          "maildir/.Archive/cur/7df75350.Me0de60.32b.host:2,S",
+          3,
+          16
+        ]
+      ]
+    },
+    {
+      "query": "Rechnung-Anfragen",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "maildir/.Archive/cur/4715f542.M0ee18c.3e5.host:2,S",
+          3,
+          17
+        ]
+      ]
+    },
+    {
+      "query": "meeting notes threads",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.28371255449703187,
+      "matched": [
+        [
+          "maildir/.Archive/cur/2146e604.Mb221f7.fd.host:2,",
+          3,
+          0
+        ],
+        [
+          "maildir/.Archive/cur/4b34c3fb.M9bebb7.2fa.host:2,",
+          3,
+          9
+        ],
+        [
+          "maildir/.Archive/cur/52dc6454.M088a14.5d6.host:2,S",
+          3,
+          11
+        ],
+        [
+          "maildir/.Archive/cur/25da5f6e.M3413cc.2fc.host:2,S",
+          3,
+          16
+        ]
+      ]
+    },
+    {
+      "query": "quote request from vendors",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.3333333333333333,
+      "ndcg_at_10": 0.19518900079066107,
+      "matched": [
+        [
+          "maildir/.Archive/cur/503426ec.Ma5912e.522.host:2,S",
+          3,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/9ed2f944.M289a73.46f.host:2,",
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "query": "Angebots-Anfragen",
+      "tags": [
+        "email-metadata",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "project update \u2014 kestrel",
+      "tags": [
+        "email-metadata",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.13886244387355454,
+      "matched": [
+        [
+          "maildir/.Archive/cur/b74af3aa.M2b1ae4.5ab.host:2,S",
+          3,
+          1
+        ]
+      ]
+    },
+    {
+      "query": "Apollo rollout in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.125,
+      "ndcg_at_10": 0.06943122193677727,
+      "matched": [
+        [
+          "docs/txt/document-0053.txt",
+          3,
+          7
+        ]
+      ]
+    },
+    {
+      "query": "Kestrel migration in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Iris in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Delta initiative in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.25,
+      "ndcg_at_10": 0.09478836436955078,
+      "matched": [
+        [
+          "docs/txt/document-0053.txt",
+          3,
+          3
+        ]
+      ]
+    },
+    {
+      "query": "Echo platform in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Helios in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Kite in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Operation Lighthouse in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.125,
+      "ndcg_at_10": 0.06943122193677727,
+      "matched": [
+        [
+          "maildir/.Archive/cur/1c1c2688.M3620e2.41.host:2,S",
+          3,
+          7
+        ]
+      ]
+    },
+    {
+      "query": "Borealis in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "Juniper in quoted thread history",
+      "tags": [
+        "quoted-thread",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "how is the falcon initiative tracking against milestones",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "falcon retrospective action items owners",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.1,
+      "ndcg_at_10": 0.0636207881989517,
+      "matched": [
+        [
+          "docs/code/script_075.py",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "aurora migration script edge cases status",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "kestrel migration cutover decision retro",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.14285714285714285,
+      "ndcg_at_10": 0.13698471029831177,
+      "matched": [
+        [
+          "docs/code/script_145.py",
+          3,
+          6
+        ],
+        [
+          "docs/code/module_028.rs",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "borealis requirements workshop scope growth",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/txt/document-0006.txt",
+          3,
+          11
+        ],
+        [
+          "docs/code/script_145.py",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "apollo rollout deploy smoke tests status",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.1111111111111111,
+      "ndcg_at_10": 0.06625422345438903,
+      "matched": [
+        [
+          "docs/txt/document-0006.txt",
+          3,
+          8
+        ]
+      ]
+    },
+    {
+      "query": "cobalt config change rollback canary rates",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "delta initiative vendor call scheduling",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.1111111111111111,
+      "ndcg_at_10": 0.06625422345438903,
+      "matched": [
+        [
+          "docs/notes/note-0002.md",
+          3,
+          8
+        ],
+        [
+          "docs/notes/note-0130.md",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "echo platform tokenizer bom root cause",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/code/script_075.py",
+          3,
+          15
+        ]
+      ]
+    },
+    {
+      "query": "forge rewrite migration edge cases",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.31488013066763093,
+      "matched": [
+        [
+          "docs/code/module_118.rs",
+          3,
+          0
+        ],
+        [
+          "docs/txt/document-0067.txt",
+          3,
+          3
+        ]
+      ]
+    },
+    {
+      "query": "granite budget review actuals bring",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.3333333333333333,
+      "ndcg_at_10": 0.11004588314904008,
+      "matched": [
+        [
+          "docs/notes/memo-0141.md",
+          3,
+          2
+        ]
+      ]
+    },
+    {
+      "query": "helios milestone documentation remaining work",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/code/module_094.rs",
+          3,
+          17
+        ]
+      ]
+    },
+    {
+      "query": "iris external audit findings minor",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "juniper design review mockups thirty minutes",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.25,
+      "ndcg_at_10": 0.09478836436955078,
+      "matched": [
+        [
+          "docs/notes/memo-0109.md",
+          3,
+          3
+        ]
+      ]
+    },
+    {
+      "query": "kite certificate renewal scheduled expiry",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/notes/memo-0042.md",
+          3,
+          15
+        ]
+      ]
+    },
+    {
+      "query": "who approved the invoice forwarded for signature",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.3222722491219547,
+      "matched": [
+        [
+          "docs/notes/note-0082.md",
+          3,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/94fc9181.M5c73de.60.host:2,S",
+          3,
+          2
+        ],
+        [
+          "docs/code/script_102.py",
+          3,
+          6
+        ]
+      ]
+    },
+    {
+      "query": "corrected invoice supersedes earlier quantity mistake",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.13333333333333333,
+      "recall_at_10": 0.13333333333333333,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.5541432109622958,
+      "matched": [
+        [
+          "maildir/.Archive/cur/747cf17c.M0dfe1b.32c.host:2,",
+          3,
+          0
+        ],
+        [
+          "maildir/.Archive/new/f33fef82.M0ae997.58d.host",
+          3,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/4d26eca9.M547f00.58e.host:2,S",
+          3,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/becc3bb5.Ma8c270.32d.host:2,S",
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "query": "outstanding march invoice payment reminder",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.13333333333333333,
+      "recall_at_10": 0.2,
+      "recall_at_20": 0.23333333333333334,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.6547216238913564,
+      "matched": [
+        [
+          "maildir/.Archive/cur/f87e8e3.M8c39a1.330.host:2,S",
+          3,
+          0
+        ],
+        [
+          "maildir/.Archive/cur/73f88d06.M271bcf.331.host:2,S",
+          3,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/e7928253.Mb631e7.332.host:2,S",
+          3,
+          3
+        ],
+        [
+          "docs/code/script_007.py",
+          3,
+          4
+        ],
+        [
+          "maildir/.Archive/cur/426ee154.M74ca2c.333.host:2,S",
+          3,
+          5
+        ],
+        [
+          "maildir/.Projects/cur/20d656fc.Mebbac8.be.host:2,S",
+          3,
+          8
+        ],
+        [
+          "maildir/.Projects/cur/162d08ff.M1a413c.33a.host:2,",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "postgres connection pool exhaustion caused burst",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.085143117641621,
+      "matched": [
+        [
+          "docs/notes/memo-0022.md",
+          3,
+          4
+        ],
+        [
+          "docs/notes/memo-0131.md",
+          3,
+          11
+        ]
+      ]
+    },
+    {
+      "query": "disk usage wal segments cleaned postgres host",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.2,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.22009176629808017,
+      "matched": [
+        [
+          "maildir/.Projects/cur/9dcc54d6.Mc937e9.a5.host:2,",
+          3,
+          0
+        ],
+        [
+          "maildir/.Projects/new/ff755cc1.M1e7609.4bb.host",
+          3,
+          11
+        ],
+        [
+          "maildir/.Projects/cur/244a361a.Ma43cc6.a4.host:2,S",
+          3,
+          12
+        ],
+        [
+          "docs/code/script_058.py",
+          3,
+          15
+        ],
+        [
+          "maildir/.Projects/cur/9bd9a69c.Ma39b3d.a6.host:2,",
+          3,
+          17
+        ],
+        [
+          "maildir/.Archive/cur/4b34c3fb.M9bebb7.2fa.host:2,",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "qdrant optimizer merge pass segment count",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.3333333333333333,
+      "ndcg_at_10": 0.25880978898961277,
+      "matched": [
+        [
+          "docs/notes/memo-0000.md",
+          3,
+          2
+        ],
+        [
+          "docs/notes/memo-0042.md",
+          3,
+          4
+        ],
+        [
+          "maildir/.Archive/cur/4907b19e.M65ee92.559.host:2,S",
+          3,
+          9
+        ],
+        [
+          "maildir/.Archive/cur/53ee9e60.Mecb85e.55b.host:2,S",
+          3,
+          10
+        ]
+      ]
+    },
+    {
+      "query": "certificate renewal mail example com expiry date",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "retention policy deleted archived chunks nothing visible",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.1,
+      "recall_at_20": 0.2,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.22082856303278728,
+      "matched": [
+        [
+          "maildir/.Archive/cur/499b815a.M92f75e.4a3.host:2,S",
+          3,
+          4
+        ],
+        [
+          "maildir/.Archive/cur/7df75350.Me0de60.32b.host:2,S",
+          3,
+          7
+        ],
+        [
+          "docs/code/script_058.py",
+          3,
+          8
+        ],
+        [
+          "docs/txt/document-0053.txt",
+          3,
+          12
+        ],
+        [
+          "maildir/.Archive/cur/2f0178ab.M69f8eb.4a4.host:2,S",
+          3,
+          13
+        ],
+        [
+          "docs/code/module_078.rs",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "nightly backup job failed logs var log",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.14285714285714285,
+      "ndcg_at_10": 0.07336392209936006,
+      "matched": [
+        [
+          "maildir/.Projects/cur/cd67ff07.Mdf4fde.1f.host:2,S",
+          3,
+          6
+        ],
+        [
+          "maildir/.Projects/cur/636dd156.M761100.20.host:2,S",
+          3,
+          10
+        ],
+        [
+          "maildir/.Archive/cur/a5fde3b5.M51ceb9.424.host:2,S",
+          3,
+          11
+        ],
+        [
+          "maildir/.Sent/cur/2839e1f1.Me1cd54.156.host:2,S",
+          3,
+          15
+        ]
+      ]
+    },
+    {
+      "query": "ingestion worker restarted alert cleared weekday",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.06666666666666667,
+      "recall_at_10": 0.13333333333333333,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.3706355185414171,
+      "matched": [
+        [
+          "docs/notes/memo-0064.md",
+          3,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/ba22133d.M42ba58.2df.host:2,S",
+          3,
+          3
+        ],
+        [
+          "maildir/.Sent/cur/419f74f7.Maf44ea.568.host:2,S",
+          3,
+          6
+        ],
+        [
+          "maildir/.Sent/cur/6a047a33.M101e97.5a3.host:2,",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "load average spiked reindex settled ten minutes",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 0.1,
+      "ndcg_at_10": 0.0636207881989517,
+      "matched": [
+        [
+          "maildir/.Archive/cur/6013e94c.M51e253.18f.host:2,",
+          3,
+          9
+        ],
+        [
+          "maildir/.Archive/cur/28fc4a86.M9e17d8.18e.host:2,S",
+          3,
+          10
+        ],
+        [
+          "maildir/.Archive/cur/73f88d06.M271bcf.331.host:2,S",
+          3,
+          14
+        ]
+      ]
+    },
+    {
+      "query": "planned maintenance sync interruption early morning",
+      "tags": [
+        "semantic",
+        "en"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.13333333333333333,
+      "recall_at_10": 0.13333333333333333,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.5,
+      "ndcg_at_10": 0.4288398090337664,
+      "matched": [
+        [
+          "docs/notes/memo-0031.md",
+          3,
+          1
+        ],
+        [
+          "maildir/.Archive/cur/18a8df0e.Mb74d20.5a0.host:2,",
+          3,
+          2
+        ],
+        [
+          "maildir/.Archive/cur/2207a9f5.M711e39.68.host:2,S",
+          3,
+          3
+        ],
+        [
+          "maildir/.Archive/cur/d464ad37.M705213.fb.host:2,S",
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "query": "Rechnung Gutschrift Zahlungsbest\u00e4tigung",
+      "tags": [
+        "semantic",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.1,
+      "ndcg_at_10": 0.0636207881989517,
+      "matched": [
+        [
+          "docs/txt/document-0040.txt",
+          3,
+          9
+        ]
+      ]
+    },
+    {
+      "query": "Server-Wartung Nachts Backup fehlgeschlagen",
+      "tags": [
+        "semantic",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.03333333333333333,
+      "recall_at_20": 0.03333333333333333,
+      "mrr_at_10": 0.125,
+      "ndcg_at_10": 0.06943122193677727,
+      "matched": [
+        [
+          "docs/txt/document-0103.txt",
+          3,
+          7
+        ]
+      ]
+    },
+    {
+      "query": "Projekt-Fortschritt Meilenstein Dokumentation",
+      "tags": [
+        "semantic",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.06666666666666667,
+      "mrr_at_10": 1.0,
+      "ndcg_at_10": 0.2863459897524692,
+      "matched": [
+        [
+          "docs/code/script_016.py",
+          3,
+          0
+        ],
+        [
+          "maildir/.Archive/cur/5a6e057a.M3e0830.46a.host:2,S",
+          3,
+          8
+        ]
+      ]
+    },
+    {
+      "query": "Passwort-Reset tempor\u00e4rer Code Anmeldung",
+      "tags": [
+        "semantic",
+        "de"
+      ],
+      "relevant_count": 30,
+      "recall_at_5": 0.03333333333333333,
+      "recall_at_10": 0.06666666666666667,
+      "recall_at_20": 0.13333333333333333,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.16354138662029633,
+      "matched": [
+        [
+          "docs/notes/memo-0023.md",
+          3,
+          4
+        ],
+        [
+          "docs/txt/document-0135.txt",
+          3,
+          5
+        ],
+        [
+          "docs/notes/memo-0077.md",
+          3,
+          10
+        ],
+        [
+          "docs/notes/note-0055.md",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "invoice INV-2025-0001 payment",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "Rechnung RG-2024-9999 Status",
+      "tags": [
+        "negative-control",
+        "de"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "ERR-QUANTUM-LEAP alert",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "Project Zebra milestone update",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "meeting about the lunar lander contract",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "server maintenance for mail.example.org",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "police report incident filing",
+      "tags": [
+        "negative-control",
+        "en"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "sommerfest im garten planejamento",
+      "tags": [
+        "negative-control",
+        "de"
+      ],
+      "relevant_count": 0,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": 0.0,
+      "matched": []
+    },
+    {
+      "query": "Anna-Schmidt notes document",
+      "tags": [
+        "fs-doc",
+        "en"
+      ],
+      "relevant_count": 20,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.05,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": [
+        [
+          "docs/code/script_015.py",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "INV-2024-0020 Vermerk Notiz",
+      "tags": [
+        "fs-doc",
+        "de"
+      ],
+      "relevant_count": 1,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "ERR-LOCK-6630 notes document",
+      "tags": [
+        "fs-doc",
+        "en"
+      ],
+      "relevant_count": 8,
+      "recall_at_5": 0.125,
+      "recall_at_10": 0.25,
+      "recall_at_20": 0.25,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.18216582889104616,
+      "matched": [
+        [
+          "docs/code/module_043.rs",
+          3,
+          4
+        ],
+        [
+          "docs/code/module_061.rs",
+          3,
+          6
+        ]
+      ]
+    },
+    {
+      "query": "Alice-Smith Vermerk Notiz",
+      "tags": [
+        "fs-doc",
+        "de"
+      ],
+      "relevant_count": 20,
+      "recall_at_5": 0.05,
+      "recall_at_10": 0.05,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 0.2,
+      "ndcg_at_10": 0.085143117641621,
+      "matched": [
+        [
+          "docs/notes/memo-0014.md",
+          3,
+          4
+        ],
+        [
+          "docs/notes/memo-0064.md",
+          3,
+          12
+        ]
+      ]
+    },
+    {
+      "query": "Bob-Johnson notes document",
+      "tags": [
+        "fs-doc",
+        "en"
+      ],
+      "relevant_count": 20,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.05,
+      "recall_at_20": 0.1,
+      "mrr_at_10": 0.125,
+      "ndcg_at_10": 0.06943122193677727,
+      "matched": [
+        [
+          "docs/code/script_015.py",
+          3,
+          7
+        ],
+        [
+          "docs/code/script_075.py",
+          3,
+          18
+        ]
+      ]
+    },
+    {
+      "query": "INV-2024-0004 Vermerk Notiz",
+      "tags": [
+        "fs-doc",
+        "de"
+      ],
+      "relevant_count": 4,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "RE-2024-0024 notes document",
+      "tags": [
+        "fs-doc",
+        "en"
+      ],
+      "relevant_count": 4,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    },
+    {
+      "query": "ERR-AUTH-1180 Vermerk Notiz",
+      "tags": [
+        "fs-doc",
+        "de"
+      ],
+      "relevant_count": 6,
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "recall_at_20": 0.0,
+      "mrr_at_10": 0.0,
+      "ndcg_at_10": -0.0,
+      "matched": []
+    }
+  ],
+  "provenance": {
+    "commit": "da044fb (main at measurement time; this PR adds only eval/baselines + workflow + provenance plumbing \u2014 no retrieval-code delta)",
+    "embedder": "hashing (dense 1024d; sparse/colbert channels stubbed until R1/R2)",
+    "storage": {
+      "schema": 1,
+      "generated_at": "2026-12-26T02:12:14.375710601+00:00",
+      "postgres": {
+        "database_bytes": 12768947,
+        "tables": [
+          {
+            "table": "_schema_migrations",
+            "total_bytes": 24576,
+            "heap_bytes": 8192,
+            "index_bytes": 16384
+          },
+          {
+            "table": "api_keys",
+            "total_bytes": 32768,
+            "heap_bytes": 0,
+            "index_bytes": 24576
+          },
+          {
+            "table": "audit_log",
+            "total_bytes": 98304,
+            "heap_bytes": 32768,
+            "index_bytes": 32768
+          },
+          {
+            "table": "blobs",
+            "total_bytes": 16384,
+            "heap_bytes": 0,
+            "index_bytes": 8192
+          },
+          {
+            "table": "chat_messages",
+            "total_bytes": 32768,
+            "heap_bytes": 0,
+            "index_bytes": 24576
+          },
+          {
+            "table": "chat_settings",
+            "total_bytes": 16384,
+            "heap_bytes": 0,
+            "index_bytes": 8192
+          },
+          {
+            "table": "chat_threads",
+            "total_bytes": 16384,
+            "heap_bytes": 0,
+            "index_bytes": 8192
+          },
+          {
+            "table": "chat_tool_calls",
+            "total_bytes": 24576,
+            "heap_bytes": 0,
+            "index_bytes": 16384
+          },
+          {
+            "table": "chunks",
+            "total_bytes": 2465792,
+            "heap_bytes": 1794048,
+            "index_bytes": 335872
+          },
+          {
+            "table": "documents",
+            "total_bytes": 1662976,
+            "heap_bytes": 1073152,
+            "index_bytes": 557056
+          },
+          {
+            "table": "filters",
+            "total_bytes": 24576,
+            "heap_bytes": 0,
+            "index_bytes": 16384
+          },
+          {
+            "table": "grants",
+            "total_bytes": 24576,
+            "heap_bytes": 0,
+            "index_bytes": 16384
+          },
+          {
+            "table": "imap_state",
+            "total_bytes": 16384,
+            "heap_bytes": 0,
+            "index_bytes": 8192
+          },
+          {
+            "table": "runtime_settings",
+            "total_bytes": 32768,
+            "heap_bytes": 8192,
+            "index_bytes": 16384
+          },
+          {
+            "table": "saved_searches",
+            "total_bytes": 24576,
+            "heap_bytes": 0,
+            "index_bytes": 16384
+          },
+          {
+            "table": "sessions",
+            "total_bytes": 65536,
+            "heap_bytes": 8192,
+            "index_bytes": 49152
+          },
+          {
+            "table": "sources",
+            "total_bytes": 32768,
+            "heap_bytes": 8192,
+            "index_bytes": 16384
+          },
+          {
+            "table": "users",
+            "total_bytes": 49152,
+            "heap_bytes": 8192,
+            "index_bytes": 32768
+          }
+        ]
+      },
+      "vector": {
+        "collection": "eval-v2",
+        "present": true,
+        "points_count": 1762,
+        "segments_count": 8,
+        "indexed_vectors_count": 0,
+        "vector_dim": 1024,
+        "quantized": true,
+        "estimated_bytes": 11039987,
+        "methodology": "estimate: points * (dim*4B fp32 [+dim*1B int8 if quantized] + 256B HNSW + 320B payload/tracker) * 1.1 merge slack; WAL/temp_segments excluded \u2014 calibrated vs du on qdrant v1.21.0"
+      },
+      "corpus": {
+        "documents": 1742,
+        "chunks": 1762,
+        "avg_chunk_tokens": 162.61634506242905,
+        "source_bytes": 3109093,
+        "text_bytes": 1817096
+      },
+      "derived": {
+        "total_bytes": 23808934,
+        "postgres_share_pct": 53.630905944802066,
+        "vector_share_pct": 46.369094055197934,
+        "postgres_bytes_per_chunk": 7246.848467650398,
+        "vector_bytes_per_chunk": 6265.599886492622,
+        "amplification_vs_text": 13.10273865552508,
+        "amplification_vs_source": 7.657839118997083
+      }
+    },
+    "notes": "Measured via `ragnarok-eval --target inprocess` (throwaway postgres 17 + qdrant 1.21.0, hashing embedder) \u2014 the same path the CI gate uses. Corpus: corpusgen ci profile seed 1386232846. Cross-checked via --target http against a live daemon on the same corpus: recall@10 0.0394 / nDCG@10 0.1010 (vs 0.0394 / 0.1017 in-process \u2014 sub-0.1pp path noise, headline metrics identical). Storage from `ragnarok storage-report --json` against postgres db eval_v2 + qdrant collection eval-v2 after ingesting the same corpus."
+  }
+}

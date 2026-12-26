@@ -81,6 +81,25 @@ pub struct RunArtifact {
     pub metrics: Metrics,
     pub per_tag: BTreeMap<String, Metrics>,
     pub queries: Vec<QueryResult>,
+    /// Frozen-baseline provenance (R0.4): which commit/embedder/storage
+    /// backend produced this artifact. Absent on ad-hoc runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+}
+
+/// Identity of the system that produced a [`RunArtifact`] — required
+/// content of committed baselines under `eval/baselines/` (R0.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provenance {
+    /// Exact git commit of the measured binary (`git rev-parse HEAD`).
+    pub commit: Option<String>,
+    /// Embedder identity, e.g. `"hashing"` or `"onnx:bge-m3"`.
+    pub embedder: Option<String>,
+    /// `ragnarok storage-report --json` output for the measured
+    /// backends (schema-versioned on its own).
+    pub storage: Option<serde_json::Value>,
+    /// Free-text reproduction notes (binary flags, data-dir layout…).
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,23 +129,41 @@ impl RunArtifact {
             metrics,
             per_tag,
             queries,
+            provenance: None,
         }
     }
 
     /// Regression check against a previous artifact. Returns the list of
     /// violated thresholds (empty = pass). `max_drop` values are absolute
     /// fractions (0.005 = 0.5pp).
-    pub fn regressions(&self, baseline: &RunArtifact, max_recall10_drop: f64, max_ndcg10_drop: f64) -> Vec<String> {
+    pub fn regressions(
+        &self,
+        baseline: &RunArtifact,
+        max_recall10_drop: f64,
+        max_ndcg10_drop: f64,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let pairs = [
-            ("recall@10", self.metrics.recall_at_10, baseline.metrics.recall_at_10, max_recall10_drop),
-            ("ndcg@10", self.metrics.ndcg_at_10, baseline.metrics.ndcg_at_10, max_ndcg10_drop),
+            (
+                "recall@10",
+                self.metrics.recall_at_10,
+                baseline.metrics.recall_at_10,
+                max_recall10_drop,
+            ),
+            (
+                "ndcg@10",
+                self.metrics.ndcg_at_10,
+                baseline.metrics.ndcg_at_10,
+                max_ndcg10_drop,
+            ),
         ];
         for (name, cur, base, max_drop) in pairs {
             if base - cur > max_drop {
                 out.push(format!(
                     "{name} regressed {:.4} → {:.4} (drop {:.4} > {max_drop})",
-                    base, cur, base - cur
+                    base,
+                    cur,
+                    base - cur
                 ));
             }
         }

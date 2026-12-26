@@ -20,7 +20,6 @@ async-trait.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-dashmap.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 sha2.workspace = true

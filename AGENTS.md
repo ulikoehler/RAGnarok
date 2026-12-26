@@ -89,7 +89,11 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   over HTTP), scores recall@5/10/20 + MRR@10 + nDCG@10 overall and
   per-tag against `golden/golden-ci.jsonl` (120 reviewed queries),
   emits a schema-versioned artifact, and `--baseline` gates CI on
-  >0.5pp regressions. See `docs/redesign/eval-harness.md`
+  >0.5pp regressions. `--commit/--embedder/--storage-report/--notes`
+  attach the provenance block required of committed baselines in
+  `eval/baselines/` (R0.4); `.github/workflows/eval-gate.yml` runs the
+  ci-profile eval on retrieval-affecting PRs against `CURRENT_BASELINE`.
+  See `docs/redesign/eval-harness.md`
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
   **Multi-user auth** (`auth.rs`): Argon2 password hashes, opaque session
   tokens (`Authorization: Bearer` or `?token=` for WS/iframes),

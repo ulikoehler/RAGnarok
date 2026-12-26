@@ -254,10 +254,7 @@ impl Provisioner {
             .metadata()
             .map(|m| m.len() < 50 * 1024 * 1024)
             .unwrap_or(false);
-        if small_graph && !dir.join("model.onnx_data").is_file() {
-            return false;
-        }
-        true
+        !(small_graph && !dir.join("model.onnx_data").is_file())
     }
 
     /// Files still missing from the manifest (skips files already on disk

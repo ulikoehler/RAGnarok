@@ -273,9 +273,7 @@ async fn restore_backup(file: PathBuf, yes: bool, cfg: &RagnarokConfig) -> Resul
 /// literal word `restore`. Returns Err on anything else (incl. EOF).
 fn confirm_restore(what: &str) -> Result<bool> {
     use std::io::Write;
-    eprint!(
-        "About to {what} — this cannot be undone.\nType 'restore' to continue: "
-    );
+    eprint!("About to {what} — this cannot be undone.\nType 'restore' to continue: ");
     std::io::stderr().flush()?;
     let mut s = String::new();
     std::io::stdin().read_line(&mut s)?;
@@ -1613,16 +1611,31 @@ fn print_human(r: &ragnarok_core::storage_report::StorageReport) {
     let d = &r.derived;
     println!("storage report — {}", r.generated_at);
     println!();
-    println!("corpus: {} documents, {} chunks (avg {:.0} tokens/chunk)",
-        r.corpus.documents, r.corpus.chunks, r.corpus.avg_chunk_tokens);
+    println!(
+        "corpus: {} documents, {} chunks (avg {:.0} tokens/chunk)",
+        r.corpus.documents, r.corpus.chunks, r.corpus.avg_chunk_tokens
+    );
     println!("  source bytes : {}", human_bytes(r.corpus.source_bytes));
     println!("  chunk text   : {}", human_bytes(r.corpus.text_bytes));
     println!();
     println!("mechanisms ({} total)", human_bytes(d.total_bytes));
-    println!("  {:<24} {:>12}  {:>6}", "postgres metadata", human_bytes(r.postgres.database_bytes), format!("{:.1}%", d.postgres_share_pct));
-    println!("  {:<24} {:>12}  {:>6}  (estimate)", format!("vector index ({})", r.vector.collection), human_bytes(r.vector.estimated_bytes), format!("{:.1}%", d.vector_share_pct));
+    println!(
+        "  {:<24} {:>12}  {:>6}",
+        "postgres metadata",
+        human_bytes(r.postgres.database_bytes),
+        format!("{:.1}%", d.postgres_share_pct)
+    );
+    println!(
+        "  {:<24} {:>12}  {:>6}  (estimate)",
+        format!("vector index ({})", r.vector.collection),
+        human_bytes(r.vector.estimated_bytes),
+        format!("{:.1}%", d.vector_share_pct)
+    );
     println!();
-    println!("per chunk: postgres {:.0} B, vector {:.0} B", d.postgres_bytes_per_chunk, d.vector_bytes_per_chunk);
+    println!(
+        "per chunk: postgres {:.0} B, vector {:.0} B",
+        d.postgres_bytes_per_chunk, d.vector_bytes_per_chunk
+    );
     if let Some(a) = d.amplification_vs_text {
         println!("amplification vs chunk text  : {a:.1}×");
     }
@@ -1632,20 +1645,33 @@ fn print_human(r: &ragnarok_core::storage_report::StorageReport) {
     println!();
     println!("postgres tables:");
     for t in &r.postgres.tables {
-        println!("  {:<28} {:>12}  (heap {} idx {})",
-            t.table, human_bytes(t.total_bytes), human_bytes(t.heap_bytes), human_bytes(t.index_bytes));
+        println!(
+            "  {:<28} {:>12}  (heap {} idx {})",
+            t.table,
+            human_bytes(t.total_bytes),
+            human_bytes(t.heap_bytes),
+            human_bytes(t.index_bytes)
+        );
     }
     if !r.vector.present {
-        println!("\nvector collection '{}' does not exist yet", r.vector.collection);
+        println!(
+            "\nvector collection '{}' does not exist yet",
+            r.vector.collection
+        );
     } else {
         let dim = r
             .vector
             .vector_dim
             .map(|d| d.to_string())
             .unwrap_or_else(|| "unknown".into());
-        println!("\nvector: {} points in {} segments, {} indexed, dim {}, quantized={}",
-            r.vector.points_count, r.vector.segments_count,
-            r.vector.indexed_vectors_count, dim, r.vector.quantized);
+        println!(
+            "\nvector: {} points in {} segments, {} indexed, dim {}, quantized={}",
+            r.vector.points_count,
+            r.vector.segments_count,
+            r.vector.indexed_vectors_count,
+            dim,
+            r.vector.quantized
+        );
         println!("estimate methodology: {}", r.vector.methodology);
     }
 }

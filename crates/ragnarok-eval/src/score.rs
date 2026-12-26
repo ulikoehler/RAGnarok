@@ -28,10 +28,7 @@ pub fn score_query(relevant: &[(String, u8)], matched: &[(String, u8, usize)]) -
     if relevant.is_empty() {
         return QueryScore::default();
     }
-    let mut positions: Vec<(usize, u8)> = matched
-        .iter()
-        .map(|(_, g, r)| (*r, *g))
-        .collect();
+    let mut positions: Vec<(usize, u8)> = matched.iter().map(|(_, g, r)| (*r, *g)).collect();
     positions.sort_by_key(|(i, _)| *i);
     positions.dedup_by_key(|(i, _)| *i);
 
@@ -67,7 +64,7 @@ pub fn score_query(relevant: &[(String, u8)], matched: &[(String, u8, usize)]) -
 }
 
 /// Mean of per-query scores. Empty input → zeroed metrics.
-pub fn aggregate<'a>(scores: impl Iterator<Item = QueryScore>) -> Metrics {
+pub fn aggregate(scores: impl Iterator<Item = QueryScore>) -> Metrics {
     let mut m = Metrics::default();
     for s in scores {
         m.queries += 1;
@@ -99,10 +96,7 @@ pub fn aggregate_by_tag(queries: &[QueryResult]) -> std::collections::BTreeMap<S
             continue;
         }
         for tag in &q.tags {
-            per_tag
-                .entry(tag.clone())
-                .or_default()
-                .push(q.metrics());
+            per_tag.entry(tag.clone()).or_default().push(q.metrics());
         }
     }
     per_tag
@@ -126,10 +120,7 @@ mod tests {
     use super::*;
 
     fn rel(pairs: &[(&str, u8)]) -> Vec<(String, u8)> {
-        pairs
-            .iter()
-            .map(|(k, g)| (k.to_string(), *g))
-            .collect()
+        pairs.iter().map(|(k, g)| (k.to_string(), *g)).collect()
     }
 
     fn m(key: &str, grade: u8, rank: usize) -> (String, u8, usize) {

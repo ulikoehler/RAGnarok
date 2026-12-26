@@ -119,10 +119,13 @@ impl Daemon {
     async fn reset_sources(&self) -> Result<()> {
         for s in self.sources().await? {
             if s.name == MAIL_SOURCE || s.name == DOCS_SOURCE {
-                self.req(reqwest::Method::DELETE, &format!("/api/v1/sources/{}", s.id))
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                self.req(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/sources/{}", s.id),
+                )
+                .send()
+                .await?
+                .error_for_status()?;
                 tracing::info!(source = %s.name, id = %s.id, "eval: removed previous source");
             }
         }
@@ -164,7 +167,11 @@ impl Daemon {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                bail!("ingestion did not finish in {:?}: {}", INGEST_TIMEOUT, pending.join(", "));
+                bail!(
+                    "ingestion did not finish in {:?}: {}",
+                    INGEST_TIMEOUT,
+                    pending.join(", ")
+                );
             }
             tracing::info!(pending = %pending.join(", "), "eval: waiting for ingestion");
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -194,7 +201,10 @@ fn corpus_info(corpus_dir: &std::path::Path) -> CorpusInfo {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
     CorpusInfo {
-        profile: v.get("profile").and_then(|p| p.as_str()).map(str::to_string),
+        profile: v
+            .get("profile")
+            .and_then(|p| p.as_str())
+            .map(str::to_string),
         seed: v.get("seed").and_then(|p| p.as_u64()),
     }
 }
@@ -245,7 +255,10 @@ pub async fn run(opts: DaemonRun) -> Result<RunArtifact> {
 
 /// Daemon hits arrive as document paths only — dedupe by path (one
 /// vpath/fs-path per document).
-fn score_daemon_hits(q: &GoldenQuery, hit_paths: &[String]) -> (score::QueryScore, Vec<(String, u8, usize)>) {
+fn score_daemon_hits(
+    q: &GoldenQuery,
+    hit_paths: &[String],
+) -> (score::QueryScore, Vec<(String, u8, usize)>) {
     let mut seen = std::collections::HashSet::new();
     let paths: Vec<String> = hit_paths
         .iter()

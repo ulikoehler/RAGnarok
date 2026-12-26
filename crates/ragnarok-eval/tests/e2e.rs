@@ -56,15 +56,31 @@ async fn inprocess_eval_on_ci_corpus() {
         "recall@10 suspiciously low: {:.4} — check golden/corpus mismatch",
         m.recall_at_10
     );
-    assert!(m.ndcg_at_10 > 0.01, "nDCG@10 suspiciously low: {:.4}", m.ndcg_at_10);
     assert!(
-        artifact.queries.iter().filter(|q| !q.matched.is_empty()).count() > 40,
+        m.ndcg_at_10 > 0.01,
+        "nDCG@10 suspiciously low: {:.4}",
+        m.ndcg_at_10
+    );
+    assert!(
+        artifact
+            .queries
+            .iter()
+            .filter(|q| !q.matched.is_empty())
+            .count()
+            > 40,
         "too few queries produced golden matches — doc-path resolution likely broken"
     );
 
     // ---- per-tag coverage ----------------------------------------------------
     // golden tags use "de"/"en" for the german/english slices
-    for tag in ["exact-term", "semantic", "de", "en", "email-metadata", "quoted-thread"] {
+    for tag in [
+        "exact-term",
+        "semantic",
+        "de",
+        "en",
+        "email-metadata",
+        "quoted-thread",
+    ] {
         assert!(
             artifact.per_tag.contains_key(tag),
             "missing per-tag metrics for {tag}"
@@ -103,7 +119,10 @@ fn baseline_gate_catches_degradation() {
         RunArtifact::assemble(
             "x".into(),
             "inprocess".into(),
-            ragnarok_eval::CorpusInfo { profile: None, seed: None },
+            ragnarok_eval::CorpusInfo {
+                profile: None,
+                seed: None,
+            },
             serde_json::json!({}),
             vec![q],
         )

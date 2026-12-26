@@ -80,15 +80,82 @@ ragnarok-eval --baseline evals/baseline-ci.json --out evals/current-ci.json
 
 ## Determinism
 
-The hashing embedder, corpus seed, and scoring are all deterministic —
-two runs of the same config produce identical metrics; the artifact has
-no timestamps so the JSON is byte-identical modulo `label`/`target`.
-Verified by double-run (see PR #NN). If a future backend introduces
-nondeterminism (ONNX threading), pin threads in eval config and note it
-here.
+Corpus seed, hashing embedder, and scoring are deterministic — two
+`--target inprocess` runs of the same config produce identical metrics;
+the artifact has no timestamps so the JSON is byte-identical modulo
+`label`/`target`. Observed exception: `--target http` against the v1
+daemon showed ≤0.0006 aggregate drift between runs (qdrant-edge ANN
+tie-breaks) — far below the 0.005 gate. If a future backend introduces
+larger nondeterminism (ONNX threading), pin threads in eval config and
+note it here; flaky diffs beyond that are a determinism bug, not noise.
 
 ## Runtime budget
 
 ci profile: corpus gen ~1 s, ingest ~25 s, 120 queries ~5 s → **well
 under the 10-minute CI budget**. `full` profile (~5k messages) is for
 local deep-dives.
+
+## Frozen baselines (R0.4)
+
+`eval/baselines/` holds the machine-readable artifacts every epic is
+measured against. Each is a `RunArtifact` JSON with a `provenance`
+block (`commit`, `embedder`, `storage`, `notes`).
+
+| file | system | metrics target |
+|---|---|---|
+| `v1-pre-redesign.json` | commit `f2f75dffa82fb69ff977db8c5f05bd39168878fe` — sqlite + embedded qdrant-edge, hashing embedder (dense 1024d + sparse + ColBERT 128d MaxSim rescore) | `--target http` (v1 cannot run in-process) |
+| `v2-postgres-dense-only.json` | epic-S end state on `main` — postgres + qdrant server, dense-only (no lexical channel, no multivec rescore — deliberate quality regression, returns in R1/R2) | `--target inprocess` (same path CI uses) |
+
+### Reproducing a baseline
+
+```bash
+# 1. corpus (deterministic — same seed everywhere)
+cargo run -p ragnarok-corpusgen -- --profile ci --out /tmp/corpus
+
+# 2a. v1 (retroactive — the binary is frozen at an exact commit)
+git worktree add /tmp/ragnarok-v1 f2f75dffa82fb69ff977db8c5f05bd39168878fe
+cd /tmp/ragnarok-v1 && cargo build --bin ragnarok --no-default-features
+RAGNAROK_ADMIN_PASSWORD=… ./target/debug/ragnarok \
+    --data-dir /tmp/v1-data --bind 127.0.0.1:17878 serve &
+
+# 2b. v2 (current main; any postgres+qdrant works — compose dev override
+#     or the testsupport-spawned pair used by --target inprocess)
+./target/debug/ragnarok --config /tmp/v2.toml --data-dir /tmp/v2-data serve &
+
+# 3. measure — http mode drives source registration + ingestion itself
+cargo run -p ragnarok-eval --bin ragnarok-eval -- \
+    --target http --url http://127.0.0.1:17878 \
+    --user admin --password … \
+    --corpus /tmp/corpus --label v1-pre-redesign \
+    --commit f2f75dffa82fb69ff977db8c5f05bd39168878fe \
+    --embedder "hashing (dense 1024d + colbert 128d)" \
+    --storage-report v1-storage.json --notes "…" \
+    --out eval/baselines/v1-pre-redesign.json
+
+# v2 baseline uses --target inprocess (no daemon needed) plus a
+# `ragnarok storage-report --json` run against the same backends.
+```
+
+v1 predates `storage-report`, so its `provenance.storage` is a hand-built
+JSON (`du -sb` of the data dir + sqlite row counts) — the schema and
+method are recorded inside the file itself.
+
+### Noise
+
+Corpus seed, hashing embedder, and scoring are deterministic — repeat
+runs are byte-identical modulo `label`/`target`, so a flaky diff means a
+determinism bug in the harness (fix in R0.2 scope), not "noise" to
+widen thresholds for.
+
+### Regression gate & baseline updates
+
+`.github/workflows/eval-gate.yml` runs the ci-profile eval
+(`--target inprocess`) on every PR touching retrieval crates and fails
+on >0.5pp recall@10 / nDCG@10 drops vs `CURRENT_BASELINE`.
+
+**Anti-gaming rule (non-optional):** updating a baseline or
+`CURRENT_BASELINE` requires a "Baseline update justification" section in
+the PR body explaining *why* the metric move is intended (e.g. "R1 BM25
+restores lexical recall on exact-term queries"). A baseline bump without
+justification is a review blocker — the gate exists to make quality
+regressions falsifiable, and self-approved baseline edits defeat it.

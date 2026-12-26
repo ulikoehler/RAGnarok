@@ -45,53 +45,127 @@ pub struct Slots<'a> {
 }
 
 const FIRST_DE: &[&str] = &[
-    "Anna", "Ben", "Clara", "David", "Elena", "Felix", "Greta", "Hannes", "Ida", "Jonas",
-    "Klara", "Lukas", "Miriam", "Noah", "Olivia", "Paul", "Rosa", "Simon", "Tara", "Viktor",
+    "Anna", "Ben", "Clara", "David", "Elena", "Felix", "Greta", "Hannes", "Ida", "Jonas", "Klara",
+    "Lukas", "Miriam", "Noah", "Olivia", "Paul", "Rosa", "Simon", "Tara", "Viktor",
 ];
 const LAST_DE: &[&str] = &[
-    "Schmidt", "Müller", "Weber", "Fischer", "Wagner", "Becker", "Hoffmann", "Schulz", "Koch",
-    "Richter", "Klein", "Wolf", "Schröder", "Neumann", "Schwarz",
+    "Schmidt",
+    "Müller",
+    "Weber",
+    "Fischer",
+    "Wagner",
+    "Becker",
+    "Hoffmann",
+    "Schulz",
+    "Koch",
+    "Richter",
+    "Klein",
+    "Wolf",
+    "Schröder",
+    "Neumann",
+    "Schwarz",
 ];
 const FIRST_EN: &[&str] = &[
-    "Alice", "Bob", "Carol", "Dan", "Emma", "Frank", "Grace", "Henry", "Ivy", "Jack",
-    "Kate", "Liam", "Mia", "Nick", "Olivia", "Pete", "Quinn", "Rachel", "Sam", "Tina",
+    "Alice", "Bob", "Carol", "Dan", "Emma", "Frank", "Grace", "Henry", "Ivy", "Jack", "Kate",
+    "Liam", "Mia", "Nick", "Olivia", "Pete", "Quinn", "Rachel", "Sam", "Tina",
 ];
 const LAST_EN: &[&str] = &[
     "Smith", "Johnson", "Brown", "Taylor", "Miller", "Davis", "Wilson", "Anderson", "Thomas",
     "Jackson", "White", "Harris", "Martin", "Lee", "Walker",
 ];
 const PROJECT_NAMES: &[&str] = &[
-    "Project Falcon", "Project Aurora", "Kestrel migration", "Operation Lighthouse",
-    "Apollo rollout", "Borealis", "Cobalt", "Delta initiative", "Echo platform",
-    "Forge rewrite", "Granite", "Helios", "Iris", "Juniper", "Kite",
+    "Project Falcon",
+    "Project Aurora",
+    "Kestrel migration",
+    "Operation Lighthouse",
+    "Apollo rollout",
+    "Borealis",
+    "Cobalt",
+    "Delta initiative",
+    "Echo platform",
+    "Forge rewrite",
+    "Granite",
+    "Helios",
+    "Iris",
+    "Juniper",
+    "Kite",
 ];
 const INVOICE_PREFIXES: &[&str] = &["RE", "INV", "RG"];
 const ERROR_CODES: &[&str] = &[
-    "ERR-DB-1042", "ERR-DB-2077", "ERR-NET-3301", "ERR-AUTH-1180", "ERR-QUEUE-5520",
-    "HTTP 502 Bad Gateway", "HTTP 504 Gateway Timeout", "TLS handshake failure",
-    "ERR-IO-0917", "ERR-MEM-4410", "ERR-LOCK-6630", "ERR-PARSE-2205",
-    "Fehlercode DB-7731", "Fehlercode NET-4412", "Fehlercode AUTH-0098",
+    "ERR-DB-1042",
+    "ERR-DB-2077",
+    "ERR-NET-3301",
+    "ERR-AUTH-1180",
+    "ERR-QUEUE-5520",
+    "HTTP 502 Bad Gateway",
+    "HTTP 504 Gateway Timeout",
+    "TLS handshake failure",
+    "ERR-IO-0917",
+    "ERR-MEM-4410",
+    "ERR-LOCK-6630",
+    "ERR-PARSE-2205",
+    "Fehlercode DB-7731",
+    "Fehlercode NET-4412",
+    "Fehlercode AUTH-0098",
 ];
 const CITIES_DE: &[&str] = &[
-    "München", "Berlin", "Hamburg", "Köln", "Frankfurt", "Stuttgart", "Düsseldorf", "Leipzig",
-    "Dresden", "Hannover", "Nürnberg", "Essen", "Bremen", "Dortmund", "Wiesbaden", "Bonn",
+    "München",
+    "Berlin",
+    "Hamburg",
+    "Köln",
+    "Frankfurt",
+    "Stuttgart",
+    "Düsseldorf",
+    "Leipzig",
+    "Dresden",
+    "Hannover",
+    "Nürnberg",
+    "Essen",
+    "Bremen",
+    "Dortmund",
+    "Wiesbaden",
+    "Bonn",
 ];
 const CITIES_EN: &[&str] = &[
-    "Berlin", "Munich", "Hamburg", "Cologne", "Amsterdam", "Zurich", "Vienna", "Brussels",
-    "Paris", "London", "Madrid", "Rome", "Lisbon", "Dublin", "Prague", "Warsaw",
+    "Berlin",
+    "Munich",
+    "Hamburg",
+    "Cologne",
+    "Amsterdam",
+    "Zurich",
+    "Vienna",
+    "Brussels",
+    "Paris",
+    "London",
+    "Madrid",
+    "Rome",
+    "Lisbon",
+    "Dublin",
+    "Prague",
+    "Warsaw",
 ];
 
 const GREETINGS_DE: &[&str] = &[
-    "Hallo {P},", "Guten Tag {P},", "Servus {P},", "Moin {P},", "Hallo zusammen,",
+    "Hallo {P},",
+    "Guten Tag {P},",
+    "Servus {P},",
+    "Moin {P},",
+    "Hallo zusammen,",
 ];
-const GREETINGS_EN: &[&str] = &[
-    "Hi {P},", "Hello {P},", "Hey {P},", "Dear {P},", "Hi all,",
-];
+const GREETINGS_EN: &[&str] = &["Hi {P},", "Hello {P},", "Hey {P},", "Dear {P},", "Hi all,"];
 const SIGNOFFS_DE: &[&str] = &[
-    "Viele Grüße", "Beste Grüße", "Danke", "LG", "Mit freundlichen Grüßen",
+    "Viele Grüße",
+    "Beste Grüße",
+    "Danke",
+    "LG",
+    "Mit freundlichen Grüßen",
 ];
 const SIGNOFFS_EN: &[&str] = &[
-    "Best regards,", "Thanks,", "Cheers,", "Best,", "Kind regards,",
+    "Best regards,",
+    "Thanks,",
+    "Cheers,",
+    "Best,",
+    "Kind regards,",
 ];
 
 /// Optional middle sentences — entity-free or `{P}` person-mentioning —
@@ -133,7 +207,10 @@ pub fn build_entities(rng: &mut impl Rng) -> Entities {
             email: format!(
                 "{}.{}@example.de",
                 first.to_lowercase(),
-                last.to_lowercase().replace('ö', "oe").replace('ü', "ue").replace('ä', "ae")
+                last.to_lowercase()
+                    .replace('ö', "oe")
+                    .replace('ü', "ue")
+                    .replace('ä', "ae")
             ),
             lang: "de",
         });
@@ -388,11 +465,16 @@ pub fn decorate(
     let mut out = String::new();
     let mut prefix_lines: Vec<String> = Vec::new();
     if rng.gen_bool(0.85) {
-        let bank = if lang == "de" { GREETINGS_DE } else { GREETINGS_EN };
+        let bank = if lang == "de" {
+            GREETINGS_DE
+        } else {
+            GREETINGS_EN
+        };
         let tpl = bank[rng.gen_range(0..bank.len())];
         let p = entities.person(rng.gen_range(0..entities.persons.len()));
         if tpl.contains("{P}") {
-            prefix_lines.push(tpl.replace("{P}", p.name.split(' ').next().unwrap_or(p.name.as_str())));
+            prefix_lines
+                .push(tpl.replace("{P}", p.name.split(' ').next().unwrap_or(p.name.as_str())));
             mentioned.push(p.id.clone());
         } else {
             prefix_lines.push(tpl.to_string());
@@ -403,7 +485,8 @@ pub fn decorate(
         let tpl = bank[rng.gen_range(0..bank.len())];
         if tpl.contains("{P}") {
             let p = entities.person(rng.gen_range(0..entities.persons.len()));
-            prefix_lines.push(tpl.replace("{P}", p.name.split(' ').next().unwrap_or(p.name.as_str())));
+            prefix_lines
+                .push(tpl.replace("{P}", p.name.split(' ').next().unwrap_or(p.name.as_str())));
             mentioned.push(p.id.clone());
         } else {
             prefix_lines.push(tpl.to_string());
@@ -415,7 +498,11 @@ pub fn decorate(
     }
     out.push_str(&text);
     if rng.gen_bool(0.75) {
-        let bank = if lang == "de" { SIGNOFFS_DE } else { SIGNOFFS_EN };
+        let bank = if lang == "de" {
+            SIGNOFFS_DE
+        } else {
+            SIGNOFFS_EN
+        };
         let sign = bank[rng.gen_range(0..bank.len())];
         let p = entities.person(rng.gen_range(0..entities.persons.len()));
         out.push_str("\n\n");
@@ -430,11 +517,7 @@ pub fn decorate(
 }
 
 /// Pick `n` distinct templates for one language+topic mix.
-pub fn pick_templates<'a>(
-    rng: &mut impl Rng,
-    lang: &str,
-    n: usize,
-) -> Vec<&'a str> {
+pub fn pick_templates<'a>(rng: &mut impl Rng, lang: &str, n: usize) -> Vec<&'a str> {
     let mut pool: Vec<&'a str> = TEMPLATES
         .iter()
         .filter(|(l, _, _)| *l == lang)

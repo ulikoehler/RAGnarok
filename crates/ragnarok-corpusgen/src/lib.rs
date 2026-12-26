@@ -15,11 +15,13 @@
 pub mod content;
 pub mod mail;
 
+use chrono::Datelike;
 use content::{build_entities, Entities};
-use mail::{own_paragraphs, quote_all, quote_some, render_eml, subject_for, BodyPara, Message, QuoteStyle};
+use mail::{
+    own_paragraphs, quote_all, quote_some, render_eml, subject_for, BodyPara, Message, QuoteStyle,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use chrono::Datelike;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,14 +159,24 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
             std::fs::remove_file(&p)?;
         }
     }
-    for d in ["maildir/new", "maildir/cur", "maildir/tmp", "maildir/.Sent/new", "maildir/.Sent/cur",
-              "maildir/.Projects/new", "maildir/.Projects/cur", "maildir/.Archive/new", "maildir/.Archive/cur", "docs"] {
+    for d in [
+        "maildir/new",
+        "maildir/cur",
+        "maildir/tmp",
+        "maildir/.Sent/new",
+        "maildir/.Sent/cur",
+        "maildir/.Projects/new",
+        "maildir/.Projects/cur",
+        "maildir/.Archive/new",
+        "maildir/.Archive/cur",
+        "docs",
+    ] {
         std::fs::create_dir_all(out.join(d))?;
     }
 
     let n_msgs = cfg.profile.messages();
-    let base = chrono::DateTime::parse_from_rfc3339("2024-01-02T08:00:00Z")?
-        .with_timezone(&chrono::Utc);
+    let base =
+        chrono::DateTime::parse_from_rfc3339("2024-01-02T08:00:00Z")?.with_timezone(&chrono::Utc);
     let mut messages: Vec<Message> = Vec::with_capacity(n_msgs);
     let mut docs: Vec<TruthDoc> = Vec::new();
     let mut bytes = 0u64;
@@ -189,7 +201,11 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
             subject: subject.clone(),
             from,
             to: pick_recipients(&mut rng, &entities, from, n_to),
-            cc: if rng.gen_bool(0.2) { pick_recipients(&mut rng, &entities, from, 1) } else { vec![] },
+            cc: if rng.gen_bool(0.2) {
+                pick_recipients(&mut rng, &entities, from, 1)
+            } else {
+                vec![]
+            },
             date: mail::random_date(&mut rng, base),
             folder: FOLDERS[rng.gen_range(0..FOLDERS.len())].to_string(),
             seen: rng.gen_bool(0.7),
@@ -229,7 +245,14 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
                     let quotes = quote_some(&mut rng, parent_idx, &parent.body);
                     let mut qi = quotes.into_iter().peekable();
                     for _ in 0..n_own {
-                        body.extend(own_paragraphs(&mut rng, &entities, lang, 1, &mut next_text_id, base));
+                        body.extend(own_paragraphs(
+                            &mut rng,
+                            &entities,
+                            lang,
+                            1,
+                            &mut next_text_id,
+                            base,
+                        ));
                         if let Some((_, q)) = qi.next() {
                             body.push(q);
                         }
@@ -237,7 +260,14 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
                     body.extend(qi.map(|(_, q)| q));
                 }
                 _ => {
-                    body.extend(own_paragraphs(&mut rng, &entities, lang, n_own, &mut next_text_id, base));
+                    body.extend(own_paragraphs(
+                        &mut rng,
+                        &entities,
+                        lang,
+                        n_own,
+                        &mut next_text_id,
+                        base,
+                    ));
                     body.extend(quote_all(parent_idx, &parent.body, style));
                 }
             }
@@ -251,13 +281,21 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
             to.dedup();
             let subject = subject_for(style, &parent.subject, lang);
             let msg = Message {
-                message_id: format!("{}.m{:06x}@corpus", messages.len(), rng.gen::<u32>() & 0xffffff),
+                message_id: format!(
+                    "{}.m{:06x}@corpus",
+                    messages.len(),
+                    rng.gen::<u32>() & 0xffffff
+                ),
                 parent: Some(parent_idx),
                 style,
                 subject,
                 from,
                 to,
-                cc: if rng.gen_bool(0.15) { pick_recipients(&mut rng, &entities, from, 1) } else { vec![] },
+                cc: if rng.gen_bool(0.15) {
+                    pick_recipients(&mut rng, &entities, from, 1)
+                } else {
+                    vec![]
+                },
                 date: mail::random_date(&mut rng, parent.date + chrono::Duration::hours(1)),
                 folder: parent.folder.clone(),
                 seen: rng.gen_bool(0.7),
@@ -396,19 +434,41 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
 
 fn pick_subject(rng: &mut impl Rng, entities: &Entities, lang: &str) -> String {
     let topics: &[&str] = if lang == "de" {
-        &["Projekt-Update", "Rechnung", "Server-Wartung", "Meeting", "Angebot"]
+        &[
+            "Projekt-Update",
+            "Rechnung",
+            "Server-Wartung",
+            "Meeting",
+            "Angebot",
+        ]
     } else {
-        &["Project update", "Invoice question", "Server maintenance", "Meeting notes", "Quote request"]
+        &[
+            "Project update",
+            "Invoice question",
+            "Server maintenance",
+            "Meeting notes",
+            "Quote request",
+        ]
     };
     let t = topics[rng.gen_range(0..topics.len())];
     if rng.gen_bool(0.4) {
-        format!("{t} — {}", entities.project(rng.gen_range(0..entities.projects.len())).name)
+        format!(
+            "{t} — {}",
+            entities
+                .project(rng.gen_range(0..entities.projects.len()))
+                .name
+        )
     } else {
         t.to_string()
     }
 }
 
-fn pick_recipients(rng: &mut impl Rng, entities: &Entities, exclude: usize, n: usize) -> Vec<usize> {
+fn pick_recipients(
+    rng: &mut impl Rng,
+    entities: &Entities,
+    exclude: usize,
+    n: usize,
+) -> Vec<usize> {
     let mut out = Vec::new();
     for _ in 0..n * 3 {
         if out.len() >= n {
@@ -466,7 +526,11 @@ fn truth_doc_for(messages: &[Message], msg: &Message) -> TruthDoc {
         "Archive" => "maildir/.Archive",
         _ => "maildir",
     };
-    let sub = if msg.parent.is_some() || msg.seen { "cur" } else { "new" };
+    let sub = if msg.parent.is_some() || msg.seen {
+        "cur"
+    } else {
+        "new"
+    };
     let flags = if sub == "cur" && msg.seen {
         ":2,S"
     } else if sub == "cur" {
@@ -547,7 +611,10 @@ fn fs_doc(
         1 => (
             format!("docs/code/module_{n:03}.rs"),
             "code",
-            format!("// {} — notes for {}\nfn generated_{n}() {{}}\n\n// {body}\n", project.name, person.name),
+            format!(
+                "// {} — notes for {}\nfn generated_{n}() {{}}\n\n// {body}\n",
+                project.name, person.name
+            ),
             ents,
         ),
         2 => (
@@ -565,9 +632,11 @@ fn fs_doc(
         _ => (
             format!("docs/notes/memo-{n:04}.md"),
             "markdown",
-            format!("## Minutes — {}\n\n- {}\n\n{body}\n", project.name, person.name),
+            format!(
+                "## Minutes — {}\n\n- {}\n\n{body}\n",
+                project.name, person.name
+            ),
             ents,
         ),
     }
 }
-

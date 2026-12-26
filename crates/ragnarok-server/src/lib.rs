@@ -338,7 +338,13 @@ mod tests {
         assert_eq!(v2["ocr_enabled"], false);
         assert_eq!(v2["base_permits"], 2);
         // persisted blob survives — read through the live store
-        let blob = st.engine.meta.get_setting("runtime").await.unwrap().unwrap();
+        let blob = st
+            .engine
+            .meta
+            .get_setting("runtime")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(blob.contains("\"chunk_max_tokens\":300"));
 
         // poll override: register a feed source, set its interval
@@ -434,7 +440,9 @@ mod tests {
             .database("backup_restore")
             .await
             .unwrap();
-        let snap = ragnarok_store::MetadataDb::connect(pg.url(), 2).await.unwrap();
+        let snap = ragnarok_store::MetadataDb::connect(pg.url(), 2)
+            .await
+            .unwrap();
         snap.restore_from(&dir.path().join("backups").join(&name))
             .await
             .unwrap();

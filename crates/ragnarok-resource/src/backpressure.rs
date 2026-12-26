@@ -5,9 +5,10 @@ use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 /// Compute the daemon memory budget per spec:
-/// `Daemon_Cap = min(total_ram * cap_fraction, available_ram - headroom)
-///  - external_reserve` — the last term keeps headroom for co-located
-/// services (postgres/qdrant) that share the host but aren't ours.
+/// `Daemon_Cap = min(total_ram * cap_fraction,
+/// available_ram - headroom - external_reserve)` — the last term keeps
+/// headroom for co-located services (postgres/qdrant) that share the
+/// host but aren't ours.
 pub fn compute_budget(config: &ResourceConfig, t: &HardwareTelemetry) -> u64 {
     let by_fraction = (t.total_ram as f64 * config.cap_fraction as f64) as u64;
     let by_headroom = t.available_ram.saturating_sub(config.headroom_bytes);
@@ -269,7 +270,7 @@ mod tests {
     fn budget_math() {
         let mut c = cfg();
         c.external_reserve_bytes = GB; // the shipped default
-        // total*0.7 = 11.2G; available-2G = 8G; -1G external reserve -> 7G
+                                       // total*0.7 = 11.2G; available-2G = 8G; -1G external reserve -> 7G
         assert_eq!(compute_budget(&c, &telem(16 * GB, 10 * GB, 0)), 7 * GB);
         // fraction bound 11.2G minus the 1 GiB external reserve
         assert_eq!(
@@ -290,10 +291,7 @@ mod tests {
         assert_eq!(compute_budget(&c, &telem(64 * GB, 10 * GB, 0)), 4 * GB);
         // zero reserve reproduces the pre-S8 formula exactly
         c.external_reserve_bytes = 0;
-        assert_eq!(
-            compute_budget(&c, &telem(16 * GB, 10 * GB, 0)),
-            8 * GB
-        );
+        assert_eq!(compute_budget(&c, &telem(16 * GB, 10 * GB, 0)), 8 * GB);
     }
 
     #[test]
