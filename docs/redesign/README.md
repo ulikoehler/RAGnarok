@@ -1,9 +1,13 @@
 # RAGnarök Retrieval Redesign — Ticket Series
 
-**Status:** ACTIVE — S (storage transition), R0 (measurement harness),
-R1 (BM25 hybrid) and R2 (configurable multitoken representation) are
-implemented on `main` with epic closeouts in `closeouts/`; R3 (email
-quote dedup) is in progress. Implementation-facing
+**Status:** NEARLY COMPLETE — S (storage transition), R0 (measurement
+harness), R1 (BM25 hybrid) and R2 (configurable multitoken
+representation) are implemented on `main` with epic closeouts in
+`closeouts/`; R3 (email quote dedup) is implemented through R3.5 with
+verification measurements (R3.6) and epic closeout (R3.7) still open;
+R4 (rollout) is complete through R4.5 — the series closeout report is
+[`closeouts/SERIES.md`](closeouts/SERIES.md), pending maintainer
+sign-off on #40. Implementation-facing
 tickets live in **GitHub issues** (see below).
 **Author:** analysis of `main` @ `f2f75df` (v2.0), revised by the
 postgres pivot (`PG0-storage-architecture-decision.md` — decisions
@@ -59,7 +63,9 @@ R4.2 master inventory of retired/changed user-visible surfaces — the
 backbone of the R4.5 migration guide. [drill.md](drill.md) (R4.3) is
 the executed fresh-install rehearsal; [rollback.md](rollback.md) (R4.4)
 is the failure-mode catalog with operator recovery commands, backed by
-`scripts/disaster-drill.py`.
+`scripts/disaster-drill.py`. [closeouts/SERIES.md](closeouts/SERIES.md)
+(R4.6) is the final grading report — start there for the as-built
+verdict.
 
 ---
 

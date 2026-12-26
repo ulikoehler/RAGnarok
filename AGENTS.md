@@ -476,13 +476,20 @@ with tickets #1–#48. **Done:** epic S (postgres+qdrant storage),
 R0 (measurement harness), R1 (BM25 hybrid — sparse+fulltext flavors,
 weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
 R1-bm25-hybrid.md`), R2 (configurable multitoken
-representation — closeout `docs/redesign/closeouts/R2-multivec.md`).
-**In progress:** R3 email quote dedup (parallel work stream), R4
-rollout — R4.1 unified staleness framework landed (`staleness.rs` in
+representation — closeout `docs/redesign/closeouts/R2-multivec.md`),
+R4 rollout (unified staleness framework, deprecation inventory,
+fresh-install + disaster drills, deployment guide —
+`docs/redesign/{drill,rollback,breaking-changes}.md`,
+`docs/deployment.md`). **Shipped, verification pending:** R3 email
+quote dedup (parallel work stream — #28–#32 landed; #33 measurements
+and #34 closeout still open). **Series closeout:**
+`docs/redesign/closeouts/SERIES.md` — final grading report pending
+maintainer sign-off on #40.
+R4 detail: `staleness.rs` in
 store: per-doc `mv_fp`/`embedder`/`dedup.scheme` stamps vs live probe;
 `GET /api/v1/admin/staleness`, `only_stale` reindex consumes the same
 classification, reindex bypasses content-hash dedupe, operator matrix
-in `docs/deployment.md`).
+in `docs/deployment.md`.
 R2 detail: embedder contract v2 `EmbeddingOutput{dense,
 tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
 `colbert` multivec storage at turbo4/max_sim (R2.4) and query-side
