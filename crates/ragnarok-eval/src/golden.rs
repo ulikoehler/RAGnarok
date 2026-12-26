@@ -67,12 +67,7 @@ pub fn load(path: &Path) -> anyhow::Result<Vec<GoldenQuery>> {
 /// the delivery-info separator, so `host:2,S` → `host`.
 pub fn maildir_uniq(truth_path: &str) -> Option<String> {
     let file = truth_path.rsplit('/').next()?;
-    Some(
-        file.split(":2,")
-            .next()
-            .unwrap_or(file)
-            .to_string(),
-    )
+    Some(file.split(":2,").next().unwrap_or(file).to_string())
 }
 
 /// Does indexed document `hit_path` correspond to golden doc `key`?
@@ -138,7 +133,11 @@ mod tests {
     fn rejects_bad_grade() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("g.jsonl");
-        std::fs::write(&p, "{\"query\":\"q\",\"relevant\":[{\"doc\":\"d\",\"grade\":9}]}\n").unwrap();
+        std::fs::write(
+            &p,
+            "{\"query\":\"q\",\"relevant\":[{\"doc\":\"d\",\"grade\":9}]}\n",
+        )
+        .unwrap();
         assert!(load(&p).is_err());
     }
 
@@ -182,12 +181,18 @@ mod tests {
         let q = GoldenQuery {
             query: "q".into(),
             relevant: vec![
-                RelevantDoc { doc: "docs/a.md".into(), grade: 3 },
-                RelevantDoc { doc: "docs/b.md".into(), grade: 2 },
+                RelevantDoc {
+                    doc: "docs/a.md".into(),
+                    grade: 3,
+                },
+                RelevantDoc {
+                    doc: "docs/b.md".into(),
+                    grade: 2,
+                },
             ],
             tags: vec![],
         };
-        let hits = vec![
+        let hits = [
             "/x/docs/b.md".to_string(),
             "/x/other.md".to_string(),
             "/x/docs/a.md".to_string(),

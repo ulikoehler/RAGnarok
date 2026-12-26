@@ -7,10 +7,10 @@ use crate::golden::{self, GoldenQuery};
 use crate::score;
 use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
 use anyhow::{Context, Result};
+use ragnarok_core::ResourceConfig;
 use ragnarok_core::{CrawlerConfig, QdrantConfig, SearchHit, Source, SourceConfig};
 use ragnarok_crawler::IngestPipeline;
 use ragnarok_inference::{HashingEmbedder, InferencePool};
-use ragnarok_core::ResourceConfig;
 use ragnarok_resource::ResourceMonitor;
 use ragnarok_store::{MetadataDb, SearchEngine};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,10 @@ fn corpus_info(corpus_dir: &Path) -> CorpusInfo {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
     CorpusInfo {
-        profile: v.get("profile").and_then(|x| x.as_str()).map(str::to_string),
+        profile: v
+            .get("profile")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
         seed: v.get("seed").and_then(|x| x.as_u64()),
     }
 }
@@ -51,7 +54,10 @@ fn request_for(q: &GoldenQuery, tuning: &SearchTuning) -> ragnarok_core::SearchR
 /// Score hits against the golden relevant set. Dedupe by document_id —
 /// a doc's best (first) chunk rank counts; the doc path is unique per
 /// document so path-dedup downstream stays consistent.
-fn score_hits(q: &GoldenQuery, hits: &[SearchHit]) -> (score::QueryScore, Vec<(String, u8, usize)>) {
+fn score_hits(
+    q: &GoldenQuery,
+    hits: &[SearchHit],
+) -> (score::QueryScore, Vec<(String, u8, usize)>) {
     let mut seen_docs = std::collections::HashSet::new();
     let mut paths: Vec<String> = Vec::new();
     for h in hits {
@@ -62,7 +68,11 @@ fn score_hits(q: &GoldenQuery, hits: &[SearchHit]) -> (score::QueryScore, Vec<(S
     crate::score_hit_paths(q, &paths)
 }
 
-pub(crate) fn to_query_result(q: &GoldenQuery, s: score::QueryScore, matched: Vec<(String, u8, usize)>) -> QueryResult {
+pub(crate) fn to_query_result(
+    q: &GoldenQuery,
+    s: score::QueryScore,
+    matched: Vec<(String, u8, usize)>,
+) -> QueryResult {
     QueryResult {
         query: q.query.clone(),
         tags: q.tags.clone(),
@@ -90,29 +100,28 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     let col = qdrant.reserve("evalchunks");
 
     let meta = Arc::new(MetadataDb::connect(db.url(), 8).await?);
-    let embedder: Arc<dyn ragnarok_inference::Embedder> =
-        Arc::new(HashingEmbedder::default());
+    let embedder: Arc<dyn ragnarok_inference::Embedder> = Arc::new(HashingEmbedder::default());
     let dense_dim = embedder.dense_dim();
     let data_dir = tempfile::tempdir()?;
     let qcfg = QdrantConfig {
         url: Some(col.grpc_url().to_string()),
         collection: Some(col.name().to_string()),
     };
-    let engine = SearchEngine::open(data_dir.path(), meta.clone(), embedder.clone(), dense_dim, &qcfg)
-        .await?;
+    let engine = SearchEngine::open(
+        data_dir.path(),
+        meta.clone(),
+        embedder.clone(),
+        dense_dim,
+        &qcfg,
+    )
+    .await?;
 
     // --- ingestion through the real pipeline ---------------------------------
     let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());
     let bp = monitor.controller();
     let pool = InferencePool::new(embedder, 2, 8, bp.clone());
     let (tx, _rx) = broadcast::channel(256);
-    let pipeline = IngestPipeline::new(
-        engine.clone(),
-        pool,
-        bp,
-        &CrawlerConfig::default(),
-        tx,
-    );
+    let pipeline = IngestPipeline::new(engine.clone(), pool, bp, &CrawlerConfig::default(), tx);
     let cancel = CancellationToken::new();
 
     let mail_src = Source::new(

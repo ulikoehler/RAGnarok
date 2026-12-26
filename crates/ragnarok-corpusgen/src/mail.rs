@@ -172,9 +172,7 @@ pub fn render_body(body: &[BodyPara], style: QuoteStyle, attribution: Option<&st
 /// <blockquote>. Not a faithful HTML mail — just enough for the
 /// multipart/alternative path to be exercised.
 pub fn render_html_twin(body: &[BodyPara], style: QuoteStyle) -> String {
-    let mut out = String::from(
-        "<!DOCTYPE html>\r\n<html><body>\r\n",
-    );
+    let mut out = String::from("<!DOCTYPE html>\r\n<html><body>\r\n");
     for p in body {
         let esc = html_escape(&p.text);
         if p.is_quote() && style == QuoteStyle::Gt {
@@ -218,29 +216,45 @@ pub fn render_eml(
     attribution: Option<&str>,
 ) -> String {
     let from = &persons[msg.from];
-    let to = msg.to.iter().map(|&i| persons[i].email.as_str()).collect::<Vec<_>>().join(", ");
+    let to = msg
+        .to
+        .iter()
+        .map(|&i| persons[i].email.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let cc = if msg.cc.is_empty() {
         String::new()
     } else {
         format!(
             "Cc: {}\r\n",
-            msg.cc.iter().map(|&i| persons[i].email.as_str()).collect::<Vec<_>>().join(", ")
+            msg.cc
+                .iter()
+                .map(|&i| persons[i].email.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     };
     let body_text = render_body(&msg.body, msg.style, attribution);
-    let in_reply = msg.parent.map(|_| {
-        // parent message id is references.last()
-        references
-            .last()
-            .map(|r| format!("In-Reply-To: <{r}>\r\n"))
-            .unwrap_or_default()
-    }).unwrap_or_default();
+    let in_reply = msg
+        .parent
+        .map(|_| {
+            // parent message id is references.last()
+            references
+                .last()
+                .map(|r| format!("In-Reply-To: <{r}>\r\n"))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     let refs = if references.is_empty() {
         String::new()
     } else {
         format!(
             "References: {}\r\n",
-            references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" ")
+            references
+                .iter()
+                .map(|r| format!("<{r}>"))
+                .collect::<Vec<_>>()
+                .join(" ")
         )
     };
 
@@ -311,12 +325,19 @@ fn b64(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::new();
     for chunk in b.chunks(3) {
-        let n = chunk.iter().fold(0u32, |a, &c| (a << 8) | c as u32)
-            << (8 * (3 - chunk.len()));
+        let n = chunk.iter().fold(0u32, |a, &c| (a << 8) | c as u32) << (8 * (3 - chunk.len()));
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -332,10 +353,7 @@ pub fn own_paragraphs(
 ) -> Vec<BodyPara> {
     use crate::content::TEMPLATES;
     let mut out = Vec::new();
-    let pool: Vec<&(&str, &str, &str)> = TEMPLATES
-        .iter()
-        .filter(|(l, _, _)| *l == lang)
-        .collect();
+    let pool: Vec<&(&str, &str, &str)> = TEMPLATES.iter().filter(|(l, _, _)| *l == lang).collect();
     for _ in 0..n_paras {
         let (_, _, tpl) = pool[rng.gen_range(0..pool.len())];
         let day = base_date.day();

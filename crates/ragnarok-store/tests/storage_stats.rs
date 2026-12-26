@@ -101,11 +101,15 @@ async fn collection_stats_reports_shape_and_counts() {
     let col = q.reserve("storage_stats");
 
     // absent collection → None (inspect never creates it)
-    let engine = VectorEngine::inspect(q.grpc_url(), col.name()).await.unwrap();
+    let engine = VectorEngine::inspect(q.grpc_url(), col.name())
+        .await
+        .unwrap();
     assert!(engine.collection_stats().await.unwrap().is_none());
 
     // create + one point → counts and vector shape visible
-    let engine = VectorEngine::open(q.grpc_url(), col.name(), 8).await.unwrap();
+    let engine = VectorEngine::open(q.grpc_url(), col.name(), 8)
+        .await
+        .unwrap();
     let triple = ragnarok_core::EmbeddingTriple {
         dense: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         sparse: Default::default(),

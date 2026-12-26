@@ -152,7 +152,7 @@ fn share(part: i64, total: i64) -> f64 {
 }
 
 fn ratio(total: i64, base: i64) -> Option<f64> {
-    (base > 0).then(|| total as f64 / base as f64)
+    (base > 0).then_some(total as f64 / base as f64)
 }
 
 #[cfg(test)]

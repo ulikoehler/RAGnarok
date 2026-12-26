@@ -38,7 +38,8 @@ fn backups_dir(st: &AppState) -> PathBuf {
 /// no path traversal.
 fn safe_name(name: &str) -> Result<String, ApiError> {
     let known_ext = EXTS.iter().any(|e| name.ends_with(e));
-    if name.starts_with(PREFIX) && known_ext && !name.contains(['/', '\\']) && !name.contains("..") {
+    if name.starts_with(PREFIX) && known_ext && !name.contains(['/', '\\']) && !name.contains("..")
+    {
         Ok(name.to_owned())
     } else {
         Err(ragnarok_core::Error::InvalidInput(format!("invalid backup name {name:?}")).into())

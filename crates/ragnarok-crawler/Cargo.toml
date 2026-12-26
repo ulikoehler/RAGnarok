@@ -31,7 +31,6 @@ mail-parser = "0.11"
 lopdf = "0.36"
 zip = "2"
 roxmltree = "0.21"
-quick-xml = "0.42"
 async-imap = "0.12"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", features = ["ring"] }

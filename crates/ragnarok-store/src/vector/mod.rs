@@ -21,7 +21,7 @@
 //! remaining FTS5 path formally).
 
 use qdrant_client::qdrant::{
-    quantization_config, r#match::MatchValue, vectors_config, vector_output, vectors_output,
+    quantization_config, r#match::MatchValue, vector_output, vectors_config, vectors_output,
     Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, Distance, FieldType,
     Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct, QueryPointsBuilder,
     ScalarQuantizationBuilder, UpsertPointsBuilder, VectorParamsBuilder, Vectors,
@@ -386,10 +386,7 @@ impl VectorEngine {
     /// Batched [`upsert`](Self::upsert) — one `upsert_points` call per
     /// invocation (chunked server-side for large docs).
     // TODO(R2): store the multivector representation once epic R2 lands.
-    pub async fn upsert_batch(
-        &self,
-        items: &[(ChunkId, &str, &EmbeddingTriple)],
-    ) -> Result<()> {
+    pub async fn upsert_batch(&self, items: &[(ChunkId, &str, &EmbeddingTriple)]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -455,10 +452,9 @@ impl VectorEngine {
             .result
             .iter()
             .filter_map(|p| {
-                p.id.as_ref().and_then(chunk_id).map(|id| ScoredPoint {
-                    id,
-                    score: p.score,
-                })
+                p.id.as_ref()
+                    .and_then(chunk_id)
+                    .map(|id| ScoredPoint { id, score: p.score })
             })
             .collect())
     }
@@ -647,7 +643,9 @@ mod tests {
         e.upsert(a, "doc-a", &triple(0.0, &["alpha", "beta"]))
             .await
             .unwrap();
-        e.upsert(b, "doc-b", &triple(9.0, &["gamma"])).await.unwrap();
+        e.upsert(b, "doc-b", &triple(9.0, &["gamma"]))
+            .await
+            .unwrap();
         assert_eq!(e.len().await, 2);
 
         let q = triple(0.0, &["alpha"]);
@@ -694,8 +692,12 @@ mod tests {
         let (_col, e) = engine("vec_scope").await;
         let a = ChunkId::new();
         let b = ChunkId::new();
-        e.upsert(a, "doc-a", &triple(0.0, &["alpha"])).await.unwrap();
-        e.upsert(b, "doc-b", &triple(0.05, &["alpha"])).await.unwrap();
+        e.upsert(a, "doc-a", &triple(0.0, &["alpha"]))
+            .await
+            .unwrap();
+        e.upsert(b, "doc-b", &triple(0.05, &["alpha"]))
+            .await
+            .unwrap();
 
         let q = triple(0.0, &["alpha"]);
         // whitelist: only doc-b visible

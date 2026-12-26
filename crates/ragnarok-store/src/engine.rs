@@ -1,5 +1,5 @@
-use crate::MetadataStore;
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
+use crate::MetadataStore;
 use ragnarok_core::config::QdrantConfig;
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
@@ -304,8 +304,7 @@ impl SearchEngine {
         // RRF order passes through scaled by (1 - colbert_weight).
         // TODO(R2): restore `colbert_scores` retrieval here.
         let _ = &q.colbert;
-        let colbert_map: std::collections::HashMap<ChunkId, f32> =
-            std::collections::HashMap::new();
+        let colbert_map: std::collections::HashMap<ChunkId, f32> = std::collections::HashMap::new();
         let mut rescored: Vec<(ScoredPoint, f32)> = fused
             .iter()
             .take(rescore_n)
@@ -492,8 +491,7 @@ mod tests {
     /// qdrant-server collection (test harnesses). Both guards are
     /// returned so the database/collection live exactly as long as the
     /// test needs them.
-    pub(super) async fn engine(
-    ) -> (
+    pub(super) async fn engine() -> (
         tempfile::TempDir,
         ragnarok_testsupport::PgTestDb,
         ragnarok_testsupport::QdrantTestCollection,
@@ -521,9 +519,7 @@ mod tests {
     }
 
     /// QdrantConfig pointing at the shared test server + `col`'s name.
-    pub(super) fn qdrant_config(
-        col: &ragnarok_testsupport::QdrantTestCollection,
-    ) -> QdrantConfig {
+    pub(super) fn qdrant_config(col: &ragnarok_testsupport::QdrantTestCollection) -> QdrantConfig {
         QdrantConfig {
             url: Some(col.grpc_url().to_string()),
             collection: Some(col.name().to_string()),

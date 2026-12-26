@@ -3171,15 +3171,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick-xml"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3332,7 +3323,6 @@ dependencies = [
  "mime_guess",
  "notify",
  "parking_lot 0.13.0",
- "quick-xml",
  "ragnarok-core",
  "ragnarok-inference",
  "ragnarok-resource",
@@ -3389,7 +3379,6 @@ version = "2.0.0"
 dependencies = [
  "ash",
  "async-trait",
- "dashmap",
  "hex",
  "ort",
  "parking_lot 0.13.0",
@@ -3412,7 +3401,6 @@ dependencies = [
 name = "ragnarok-resource"
 version = "2.0.0"
 dependencies = [
- "async-trait",
  "parking_lot 0.13.0",
  "ragnarok-core",
  "sysinfo",
@@ -3452,7 +3440,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tower",
- "tower-http 0.7.1",
  "tracing",
  "uuid",
 ]
@@ -3733,7 +3720,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -3776,7 +3763,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -4910,23 +4897,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "http",
- "http-body",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
- "tracing",
 ]
 
 [[package]]

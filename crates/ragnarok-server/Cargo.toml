@@ -20,7 +20,6 @@ futures.workspace = true
 thiserror.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["cors", "trace"] }
 mime_guess = "2"
 bytes.workspace = true
 parking_lot.workspace = true

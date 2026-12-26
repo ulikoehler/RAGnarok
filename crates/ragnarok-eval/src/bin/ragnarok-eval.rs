@@ -25,7 +25,10 @@ enum Target {
 }
 
 #[derive(Parser)]
-#[command(name = "ragnarok-eval", about = "Golden-set retrieval evaluation harness (R0.2)")]
+#[command(
+    name = "ragnarok-eval",
+    about = "Golden-set retrieval evaluation harness (R0.2)"
+)]
 struct Cli {
     /// Eval target: in-process throwaway backends or a live daemon.
     #[arg(long, value_enum, default_value_t = Target::Inprocess)]
@@ -56,6 +59,20 @@ struct Cli {
     #[arg(long, default_value_t = 0.005)]
     max_ndcg10_drop: f64,
 
+    // ---- baseline provenance (R0.4) ----
+    /// Git commit of the measured binary, recorded in the artifact.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Embedder identity, e.g. `hashing` or `onnx:bge-m3`.
+    #[arg(long)]
+    embedder: Option<String>,
+    /// `ragnarok storage-report --json` file embedded in the artifact.
+    #[arg(long)]
+    storage_report: Option<PathBuf>,
+    /// Free-text reproduction notes recorded in the artifact.
+    #[arg(long)]
+    notes: Option<String>,
+
     // ---- http target ----
     /// Daemon base URL (required for --target http).
     #[arg(long)]
@@ -76,7 +93,10 @@ fn load_tuning(path: &Option<PathBuf>) -> anyhow::Result<SearchTuning> {
         Some(p) => {
             let text = std::fs::read_to_string(p)?;
             let v: toml::Value = toml::from_str(&text)?;
-            let search = v.get("search").cloned().unwrap_or(toml::Value::Table(Default::default()));
+            let search = v
+                .get("search")
+                .cloned()
+                .unwrap_or(toml::Value::Table(Default::default()));
             Ok(toml::Value::try_into(search)?)
         }
         None => Ok(SearchTuning::default()),
@@ -97,7 +117,13 @@ fn print_human(a: &RunArtifact) {
     for (tag, tm) in &a.per_tag {
         println!(
             "  {:<18} n={:<4} r@5 {:.3} r@10 {:.3} r@20 {:.3} mrr {:.3} ndcg {:.3}",
-            tag, tm.queries, tm.recall_at_5, tm.recall_at_10, tm.recall_at_20, tm.mrr_at_10, tm.ndcg_at_10
+            tag,
+            tm.queries,
+            tm.recall_at_5,
+            tm.recall_at_10,
+            tm.recall_at_20,
+            tm.mrr_at_10,
+            tm.ndcg_at_10
         );
     }
 }
@@ -115,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let tuning = load_tuning(&cli.config)?;
 
-    let artifact = match cli.target {
+    let mut artifact = match cli.target {
         Target::Inprocess => {
             inprocess::run(InprocessRun {
                 corpus_dir: cli.corpus.clone(),
@@ -152,6 +178,28 @@ async fn main() -> anyhow::Result<()> {
             .await?
         }
     };
+
+    // Baseline provenance (R0.4): only attached when at least one flag is
+    // given, so ad-hoc runs stay clean.
+    if cli.commit.is_some()
+        || cli.embedder.is_some()
+        || cli.storage_report.is_some()
+        || cli.notes.is_some()
+    {
+        let storage = match &cli.storage_report {
+            Some(p) => Some(
+                serde_json::from_str(&std::fs::read_to_string(p)?)
+                    .map_err(|e| anyhow::anyhow!("--storage-report {}: {e}", p.display()))?,
+            ),
+            None => None,
+        };
+        artifact.provenance = Some(ragnarok_eval::Provenance {
+            commit: cli.commit.clone(),
+            embedder: cli.embedder.clone(),
+            storage,
+            notes: cli.notes.clone(),
+        });
+    }
 
     // ---- baseline regression gate -------------------------------------------
     let mut failed = false;

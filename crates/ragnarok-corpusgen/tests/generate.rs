@@ -81,16 +81,20 @@ fn every_eml_parses_with_production_parser() {
         assert!(!doc.blocks.is_empty(), "{} produced no body", p.display());
         n += 1;
     }
-    assert!(n > 100, "expected the small profile to emit >100 messages, got {n}");
+    assert!(
+        n > 100,
+        "expected the small profile to emit >100 messages, got {n}"
+    );
 }
 
 #[test]
 fn ground_truth_quote_edges_are_consistent() {
     let dir = tempfile::tempdir().unwrap();
     let g = gen(Profile::Small, 11, dir.path());
-    let truth: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("corpus-truth.json")).unwrap())
-            .unwrap();
+    let truth: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("corpus-truth.json")).unwrap(),
+    )
+    .unwrap();
 
     // message ids unique; every doc path exists on disk
     let mut ids = HashSet::new();
@@ -101,7 +105,10 @@ fn ground_truth_quote_edges_are_consistent() {
         }
         let p = d["path"].as_str().unwrap();
         assert!(paths.insert(p.to_string()));
-        assert!(dir.path().join(p).exists(), "truth path missing on disk: {p}");
+        assert!(
+            dir.path().join(p).exists(),
+            "truth path missing on disk: {p}"
+        );
     }
 
     // quote edges: source_msg resolves to a real message, source_para
@@ -118,7 +125,9 @@ fn ground_truth_quote_edges_are_consistent() {
         for p in &paras {
             if let Some(sm) = p["source_msg"].as_str() {
                 edges += 1;
-                let src = docs.get(sm).unwrap_or_else(|| panic!("bad source_msg {sm}"));
+                let src = docs
+                    .get(sm)
+                    .unwrap_or_else(|| panic!("bad source_msg {sm}"));
                 let sp = p["source_para"].as_u64().unwrap() as usize;
                 assert!(
                     sp < src["paragraphs"].as_array().unwrap().len(),
@@ -129,12 +138,18 @@ fn ground_truth_quote_edges_are_consistent() {
                 let op = p["origin_para"].as_u64().unwrap() as usize;
                 let oparas = docs[om]["paragraphs"].as_array().unwrap();
                 assert!(op < oparas.len());
-                assert!(oparas[op]["text_id"].is_u64(), "origin is not an own paragraph");
+                assert!(
+                    oparas[op]["text_id"].is_u64(),
+                    "origin is not an own paragraph"
+                );
             }
         }
     }
     assert!(edges > 100, "expected quote edges, got {edges}");
-    assert_eq!(edges as u64, truth["stats"]["quote_edges"].as_u64().unwrap());
+    assert_eq!(
+        edges as u64,
+        truth["stats"]["quote_edges"].as_u64().unwrap()
+    );
     let _ = g;
 }
 

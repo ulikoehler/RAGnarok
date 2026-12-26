@@ -12,6 +12,33 @@ jobs:
   rust:
     name: fmt / clippy / test
     runs-on: ubuntu-latest
+    # Service containers for the test harness — the spawned-binary path
+    # downloads postgres/qdrant from GitHub releases, which 403s on
+    # unauthenticated CI runners once the binary cache expires.
+    # RAGNAROK_TEST_EXTERNAL keeps per-test isolation (fresh database +
+    # collection per test).
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ragnarok
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ragnarok -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      qdrant:
+        image: qdrant/qdrant:v1.21.0
+        ports:
+          - 6333:6333
+          - 6334:6334
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && head -n1 <&3 | grep -q \" 200 \"'"
+          --health-interval 10s --health-timeout 5s --health-retries 12
+    env:
+      RAGNAROK_TEST_EXTERNAL: postgres://ragnarok:ci@127.0.0.1:5432/postgres,http://127.0.0.1:6333,http://127.0.0.1:6334
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,12 +47,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps (OCR parser)
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
-      - name: Cache test service binaries (postgres + qdrant)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ragnarok-testsupport
-          key: testbins-${{ hashFiles('Cargo.lock') }}
-          restore-keys: testbins-
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -51,6 +72,31 @@ jobs:
   e2e:
     name: browser smoke (playwright)
     runs-on: ubuntu-latest
+    # The daemon requires postgres + qdrant since the S9 cutover — same
+    # service-container setup as the rust job.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ragnarok
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ragnarok_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ragnarok -d ragnarok_e2e"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      qdrant:
+        image: qdrant/qdrant:v1.21.0
+        ports:
+          - 6333:6333
+          - 6334:6334
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && head -n1 <&3 | grep -q \" 200 \"'"
+          --health-interval 10s --health-timeout 5s --health-retries 12
+    env:
+      RAGNAROK_PG_URL: postgres://ragnarok:ci@127.0.0.1:5432/ragnarok_e2e
+      RAGNAROK_QDRANT_URL: http://127.0.0.1:6334
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

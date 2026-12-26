@@ -149,7 +149,10 @@ fn topo_order(tables: &[String], edges: &[(String, String)]) -> Vec<String> {
         if !set.contains(child.as_str()) || !set.contains(parent.as_str()) {
             continue;
         }
-        children.entry(parent.as_str()).or_default().push(child.as_str());
+        children
+            .entry(parent.as_str())
+            .or_default()
+            .push(child.as_str());
         *indegree.entry(child.as_str()).or_insert(0) += 1;
     }
     // seed with zero-indegree tables in alphabetical order for determinism
@@ -188,10 +191,7 @@ fn topo_order(tables: &[String], edges: &[(String, String)]) -> Vec<String> {
 /// absent/empty).
 async fn schema_version(client: &Object) -> Result<i32> {
     let exists: bool = client
-        .query_one(
-            "SELECT to_regclass('_schema_migrations') IS NOT NULL",
-            &[],
-        )
+        .query_one("SELECT to_regclass('_schema_migrations') IS NOT NULL", &[])
         .await
         .map_err(pg_err)?
         .get(0);
@@ -314,7 +314,10 @@ async fn dump_tx(client: &mut Object, tmp: &Path) -> Result<()> {
     }
     w.flush().map_err(io_err("flush backup"))?;
     // finish the gzip stream, then unwrap the encoders
-    let enc = w.into_inner().map_err(|e| e.into_error()).map_err(io_err("gzip finish"))?;
+    let enc = w
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .map_err(io_err("gzip finish"))?;
     let mut enc = enc.finish().map_err(io_err("gzip finish"))?;
     enc.flush().map_err(io_err("flush backup"))?;
     Ok(())
@@ -353,9 +356,9 @@ fn read_manifest(path: &Path) -> Result<(Manifest, impl BufRead)> {
     }
     let v: serde_json::Value = serde_json::from_str(first.trim())
         .map_err(|e| Error::InvalidInput(format!("bad backup header: {e}")))?;
-    let meta = v
-        .get("_meta")
-        .ok_or_else(|| Error::InvalidInput("not a ragnarok postgres backup (no _meta line)".into()))?;
+    let meta = v.get("_meta").ok_or_else(|| {
+        Error::InvalidInput("not a ragnarok postgres backup (no _meta line)".into())
+    })?;
     if meta.get("format").and_then(|f| f.as_u64()) != Some(FORMAT_VERSION as u64) {
         return Err(Error::InvalidInput(format!(
             "unsupported backup format version {:?}",
@@ -426,15 +429,16 @@ async fn restore_tx(
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let mut inserted: HashMap<String, u64> = HashMap::new();
     let mut seen_tables: HashSet<String> = HashSet::new();
-    let identity: HashSet<(String, String)> = identity_columns(client)
-        .await?
-        .into_iter()
-        .collect();
+    let identity: HashSet<(String, String)> = identity_columns(client).await?.into_iter().collect();
 
     // wipe first — inside the same transaction, so a failed restore
     // leaves the old data untouched
     if !live_tables.is_empty() {
-        let truncate_list = live_tables.iter().map(|t| qi(t)).collect::<Vec<_>>().join(", ");
+        let truncate_list = live_tables
+            .iter()
+            .map(|t| qi(t))
+            .collect::<Vec<_>>()
+            .join(", ");
         client
             .batch_execute(&format!("TRUNCATE {truncate_list} RESTART IDENTITY"))
             .await
@@ -444,7 +448,9 @@ async fn restore_tx(
     let mut line = String::new();
     loop {
         line.clear();
-        let n = lines.read_line(&mut line).map_err(io_err("read backup row"))?;
+        let n = lines
+            .read_line(&mut line)
+            .map_err(io_err("read backup row"))?;
         if n == 0 {
             break;
         }

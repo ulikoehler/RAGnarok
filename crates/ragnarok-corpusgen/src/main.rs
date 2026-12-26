@@ -5,7 +5,10 @@ use ragnarok_corpusgen::{generate, CorpusConfig, Profile};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "ragnarok-corpusgen", about = "Deterministic synthetic corpus generator (R0.3)")]
+#[command(
+    name = "ragnarok-corpusgen",
+    about = "Deterministic synthetic corpus generator (R0.3)"
+)]
 struct Cli {
     /// Size profile: small (~200 msgs), ci (~1.5k), full (~5k)
     #[arg(long, value_enum, default_value_t = Profile::Ci)]
