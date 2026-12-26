@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ragnarok_core::{EmbeddingOutput, Result};
+use ragnarok_core::{DocType, EmbeddingOutput, Result};
 
 /// Produces the embedding representation for a text.
 ///
@@ -39,6 +39,21 @@ pub trait Embedder: Send + Sync {
             out.push(self.embed(t).await?);
         }
         Ok(out)
+    }
+
+    /// Embed a batch where each item carries its document type (R2.6):
+    /// multivec row budgets are per-doc-type (`row_budget_for`) and a
+    /// disabled type produces no token rows at all. `None` means
+    /// untyped — treated as [`DocType::Unknown`], which resolves
+    /// through the `default` policy key. Backends without per-type
+    /// policy can ignore the tags; the default forwards to
+    /// [`Embedder::embed_batch`]. Order is preserved.
+    async fn embed_batch_typed(
+        &self,
+        items: &[(String, Option<DocType>)],
+    ) -> Result<Vec<EmbeddingOutput>> {
+        let texts: Vec<String> = items.iter().map(|(t, _)| t.clone()).collect();
+        self.embed_batch(&texts).await
     }
 
     /// When a GPU execution provider was abandoned mid-run, the reason —

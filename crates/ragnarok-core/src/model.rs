@@ -81,6 +81,40 @@ impl DocType {
             _ => DocType::Unknown,
         }
     }
+
+    /// Stable snake_case key — matches the serde name and the
+    /// `[multivec.doc_types]` config table keys (R2.6).
+    pub fn config_key(&self) -> &'static str {
+        match self {
+            DocType::Pdf => "pdf",
+            DocType::Email => "email",
+            DocType::Word => "word",
+            DocType::Spreadsheet => "spreadsheet",
+            DocType::Presentation => "presentation",
+            DocType::Text => "text",
+            DocType::Markdown => "markdown",
+            DocType::Html => "html",
+            DocType::Code => "code",
+            DocType::Image => "image",
+            DocType::Unknown => "unknown",
+        }
+    }
+
+    /// Every valid `[multivec.doc_types]` key (R2.6) — `default` is a
+    /// policy key, not a doc type, and is added by the config layer.
+    pub const KEYS: [&'static str; 11] = [
+        "pdf",
+        "email",
+        "word",
+        "spreadsheet",
+        "presentation",
+        "text",
+        "markdown",
+        "html",
+        "code",
+        "image",
+        "unknown",
+    ];
 }
 
 /// A contiguous block of extracted text with optional positional metadata.

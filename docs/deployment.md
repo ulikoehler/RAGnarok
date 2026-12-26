@@ -163,12 +163,23 @@ philosophy as the rerank stage).
 enabled = false          # default: off — storage (R2.4) + query-side
                          # MaxSim rescore (R2.5) both gated by this
 selection = "uniform"    # first | uniform | attention (R2.3)
-row_budget = 64          # rows kept per document after selection (>= 8,
-                         # must be <= inference.max_colbert_tokens)
+row_budget = 64          # adaptive-budget CAP (>= 8, <=
+                         # inference.max_colbert_tokens)
+budget_ratio_percent = 25 # rows ≈ chunk_tokens * ratio / 100,
+                         # clamped to [min_rows, row_budget] (R2.6)
+min_rows = 8             # adaptive-budget floor
 weight = 0.5             # MaxSim share of the final blended score;
                          # 0 disables the rescore stage entirely
 rescore_factor = 4       # fused candidates rescored per final hit
 rescore_min = 32         # minimum rescore window (floor)
+
+[multivec.doc_types]     # per-type enablement (R2.6); keys are doc
+email = true             # types (pdf, email, word, spreadsheet,
+default = true           # presentation, text, markdown, html, code,
+                         # image, unknown) + "default". Absent key →
+                         # "default" → true. Disabled types produce
+                         # NO token rows (storage + extraction saved).
+                         # Shipped default: empty table = all types on.
 ```
 
 When enabled, embedders produce per-token embedding rows
@@ -179,7 +190,7 @@ the hashing embedder produces deterministic pseudo-rows for tests.
 With `enabled = false` the row extraction is skipped entirely —
 that is the cost saving the switch exists for.
 
-`selection` picks which candidate rows survive `row_budget` on
+`selection` picks which candidate rows survive the budget on
 documents: `first` (prefix), `uniform` (evenly spaced), or
 `attention` (top rows by pre-normalization hidden-state L2 norm —
 the salience proxy measured in the R2.1/R2.3 sweeps). Query rows
@@ -187,6 +198,42 @@ are never selected: all candidates are kept (queries are short,
 MaxSim is query-row-sensitive, and query rows are never stored).
 `inference.max_colbert_tokens` is the candidate pool ceiling
 selection draws from (default 512).
+
+**Adaptive budgets (R2.6).** `row_budget` is a *cap*, not a fixed
+count: each chunk keeps `clamp(tokens * budget_ratio_percent / 100,
+min_rows, row_budget)` rows, where `tokens` is the embedder's
+candidate count. A 500-token chunk caps at 64 rows, a 100-token
+chunk keeps 25, a 20-token chunk keeps the 8-row floor — short
+chunks stop paying for rows they cannot use. `budget_ratio_percent
+= 100` with `min_rows = row_budget` reproduces the old fixed
+budget exactly. Defaults (25/8/64) come from the R2.3 measurement
+matrix (`spikes/r21/budget_results.json`: MaxSim quality peaks at
+32–64 rows and degrades at 128+; the per-doc-type spike showed the
+win concentrated in short conversational text) — see issue #26.
+
+**Per-doc-type enablement (R2.6).** `[multivec.doc_types]` disables
+row production per document type — the embedder skips extraction
+entirely, so disabled types cost nothing in storage *or* compute.
+Chunks of disabled types simply carry no `colbert` vector and score
+`maxsim = 0` in the rescore (graceful — the fused RRF term still
+ranks them). The shipped default enables **every** type: the R2.6
+golden-set A/B (`ragnarok-eval --multivec` arms, artifacts in the
+issue) showed disabling `code` cost far more than it saved — code
+chunks are major relevant targets and adaptive-budget MaxSim rows
+pay off there (fs-doc nDCG 0.107 with code rows vs 0.029 without).
+Disable a type only with corpus-specific evidence; an absent key
+falls back to `default`, which itself defaults to `true`.
+
+**Index-policy drift.** Budget/enablement are embed-time decisions:
+changing them affects only newly indexed chunks until reindex. The
+engine persists a fingerprint of the index-time policy
+(`enabled`, `selection`, `row_budget`, `budget_ratio_percent`,
+`min_rows`, `doc_types` — query-time knobs like `weight` are
+excluded) in `runtime_settings` on first index; every boot compares
+and logs a warning on mismatch. It warns, never refuses — stale
+rows degrade gracefully. `ragnarok storage-report` prints the
+rows-per-chunk distribution (avg/p95, per doc type) from
+`chunks.colbert_rows` so operators can see what the policy costs.
 
 `enabled = true` + `inference.backend = "remote"` is **refused at
 boot**: remote embedding APIs return dense vectors only, so token

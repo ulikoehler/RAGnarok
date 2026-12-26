@@ -511,6 +511,29 @@ impl MetadataDb {
     /// deleted chunk removes one count per unique term it held) and the
     /// new chunks contribute theirs — an unchanged re-index is net-zero.
     pub async fn replace_chunks(&self, document_id: DocumentId, chunks: &[Chunk]) -> Result<()> {
+        self.replace_chunks_inner(document_id, chunks, &[]).await
+    }
+
+    /// [`replace_chunks`] plus per-chunk multivec row counts (R2.6):
+    /// `colbert_rows[i]` is `Some(n)` when chunk `i` carries `n` stored
+    /// ColBERT token rows, `None`/missing when it has none — persisted
+    /// to `chunks.colbert_rows` for the storage-report distribution.
+    pub async fn replace_chunks_colbert(
+        &self,
+        document_id: DocumentId,
+        chunks: &[Chunk],
+        colbert_rows: &[Option<u32>],
+    ) -> Result<()> {
+        self.replace_chunks_inner(document_id, chunks, colbert_rows)
+            .await
+    }
+
+    async fn replace_chunks_inner(
+        &self,
+        document_id: DocumentId,
+        chunks: &[Chunk],
+        colbert_rows: &[Option<u32>],
+    ) -> Result<()> {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
         let doc_s = document_id.to_string();
@@ -536,7 +559,7 @@ impl MetadataDb {
         tx.execute("DELETE FROM chunks WHERE document_id=$1", &[&doc_s])
             .await
             .map_err(pg_err)?;
-        for c in chunks {
+        for (i, c) in chunks.iter().enumerate() {
             let (x0, y0, x1, y1) = c
                 .bbox
                 .map(|b| {
@@ -548,10 +571,11 @@ impl MetadataDb {
                     )
                 })
                 .unwrap_or((None, None, None, None));
+            let rows = colbert_rows.get(i).copied().flatten().map(|n| n as i32);
             tx.execute(
                 "INSERT INTO chunks(id, document_id, chunk_index, page, x0,y0,x1,y1,
-                    line_start, line_end, text, token_count)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                    line_start, line_end, text, token_count, colbert_rows)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
                 &[
                     &c.id.to_string(),
                     &doc_s,
@@ -565,6 +589,7 @@ impl MetadataDb {
                     &c.line_range.map(|r| r.1 as i32),
                     &c.text,
                     &(c.token_count as i32),
+                    &rows,
                 ],
             )
             .await
@@ -2380,6 +2405,72 @@ impl MetadataDb {
             avg_chunk_tokens: row.get(4),
         })
     }
+
+    /// Multivec row-count distribution over `chunks.colbert_rows`
+    /// (R2.6): how many chunks carry ColBERT rows, the row total, and
+    /// avg/p95 — the "what does the adaptive policy cost" numbers for
+    /// `storage-report`. NULL (no rows) is excluded from the
+    /// distribution but reported via `chunks_without_rows`.
+    pub async fn multivec_row_stats(&self) -> Result<PgMultivecStats> {
+        let client = self.conn().await?;
+        let row = client
+            .query_one(
+                "SELECT count(*) FILTER (WHERE colbert_rows IS NOT NULL),
+                        count(*) FILTER (WHERE colbert_rows IS NULL),
+                        COALESCE(sum(colbert_rows), 0)::bigint,
+                        COALESCE(avg(colbert_rows), 0)::float8,
+                        percentile_cont(0.95) WITHIN GROUP (ORDER BY colbert_rows)::float8
+                 FROM chunks",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let type_rows = client
+            .query(
+                "SELECT d.doc_type, count(*)::bigint, avg(c.colbert_rows)::float8
+                 FROM chunks c JOIN documents d ON d.id = c.document_id
+                 WHERE c.colbert_rows IS NOT NULL
+                 GROUP BY d.doc_type ORDER BY d.doc_type",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(PgMultivecStats {
+            chunks_with_rows: row.get(0),
+            chunks_without_rows: row.get(1),
+            total_rows: row.get(2),
+            avg_rows: row.get(3),
+            p95_rows: row.get(4),
+            by_doc_type: type_rows
+                .iter()
+                .map(|r| PgMultivecDocType {
+                    doc_type: r.get(0),
+                    chunks_with_rows: r.get(1),
+                    avg_rows: r.get(2),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Multivec row-count distribution from `chunks.colbert_rows` (R2.6).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PgMultivecStats {
+    pub chunks_with_rows: i64,
+    pub chunks_without_rows: i64,
+    pub total_rows: i64,
+    /// Mean rows over row-bearing chunks only.
+    pub avg_rows: f64,
+    /// p95 rows over row-bearing chunks (`None` when there are none).
+    pub p95_rows: Option<f64>,
+    pub by_doc_type: Vec<PgMultivecDocType>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PgMultivecDocType {
+    pub doc_type: String,
+    pub chunks_with_rows: i64,
+    pub avg_rows: f64,
 }
 
 /// Per-table on-disk accounting from `pg_total_relation_size` —

@@ -17,14 +17,14 @@
 
 use crate::embedder::Embedder;
 use crate::models::{ModelSpec, Pooling};
-use crate::tokenselect::{select_indices, SelectionAux};
+use crate::tokenselect::{row_budget_for, select_indices, SelectionAux};
 use crate::COLBERT_DIM;
 use async_trait::async_trait;
 use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
 use ragnarok_core::config::MultivecConfig;
-use ragnarok_core::{EmbeddingOutput, Error, Result, TokenEmbeddings};
+use ragnarok_core::{DocType, EmbeddingOutput, Error, Result, TokenEmbeddings};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::{Tokenizer, TruncationParams};
@@ -190,10 +190,12 @@ impl OnnxEmbedder {
 
     /// One batched forward over `items` (id/mask pairs), each truncated
     /// to `cap` tokens, padded to the batch max. All declared inputs are
-    /// fed; unknown names get a zero [B,S] i64 tensor.
+    /// fed; unknown names get a zero [B,S] i64 tensor. `doc_types` is
+    /// parallel to `items` — per-type multivec policy (R2.6).
     fn run_batch(
         &self,
         items: &[(Vec<i64>, Vec<i64>, Vec<i64>)],
+        doc_types: &[Option<DocType>],
         cap: usize,
         query: bool,
     ) -> Result<Vec<EmbeddingOutput>> {
@@ -238,7 +240,16 @@ impl OnnxEmbedder {
                 // token rows only over REAL tokens: attention_mask=1 and
                 // not a special token — the tokenizer's Fixed:128 padding
                 // and [CLS]/[SEP] must not leak into MaxSim rows (R2.2).
-                let tokens = if self.multivec.enabled {
+                // R2.6 gate: queries follow the master switch only;
+                // documents obey the per-doc-type table (a disabled
+                // type skips row extraction entirely).
+                let rows_on = if query {
+                    self.multivec.enabled
+                } else {
+                    self.multivec
+                        .enabled_for(doc_types[i].unwrap_or(DocType::Unknown))
+                };
+                let tokens = if rows_on {
                     let (attn, special) = (&items[i].1, &items[i].2);
                     let cands = extract_colbert(
                         &outputs,
@@ -262,9 +273,15 @@ impl OnnxEmbedder {
                         cands.into_iter().map(|(r, _)| r).collect()
                     } else {
                         let norms: Vec<f32> = cands.iter().map(|(_, n)| *n).collect();
+                        // R2.6: adaptive per-chunk budget, per-doc-type
+                        let budget = row_budget_for(
+                            cands.len(),
+                            doc_types[i].unwrap_or(DocType::Unknown),
+                            &self.multivec,
+                        );
                         let keep = select_indices(
                             cands.len(),
-                            self.multivec.row_budget,
+                            budget,
                             self.multivec.selection,
                             &SelectionAux {
                                 norms: Some(&norms),
@@ -291,15 +308,22 @@ impl OnnxEmbedder {
     }
 
     /// Blocking batched forward — called inside `spawn_blocking`.
-    /// `query` selects the spec's query vs document prefix.
-    fn forward_batch(&self, texts: &[String], query: bool) -> Result<Vec<EmbeddingOutput>> {
+    /// `query` selects the spec's query vs document prefix; `doc_types`
+    /// is parallel to `texts` (R2.6 per-type multivec policy).
+    fn forward_batch(
+        &self,
+        texts: &[(String, Option<DocType>)],
+        query: bool,
+    ) -> Result<Vec<EmbeddingOutput>> {
         let prefix = if query {
             self.spec.query_prefix
         } else {
             self.spec.doc_prefix
         };
         let mut items = Vec::with_capacity(texts.len());
-        for t in texts {
+        let mut doc_types = Vec::with_capacity(texts.len());
+        for (t, dt) in texts {
+            doc_types.push(*dt);
             let enc = self
                 .tokenizer
                 .encode(format!("{prefix}{t}"), true)
@@ -319,7 +343,7 @@ impl OnnxEmbedder {
 
         let mut cap = *self.seq_cap.lock();
         loop {
-            match self.run_batch(&items, cap, query) {
+            match self.run_batch(&items, &doc_types, cap, query) {
                 Ok(t) => return Ok(t),
                 Err(e) if is_device_loss(&e) => {
                     let on_cpu = *self.gpu_state.lock() == GpuState::Dead
@@ -607,10 +631,10 @@ impl Embedder for OnnxEmbedder {
     }
 
     async fn embed_query(&self, text: &str) -> Result<EmbeddingOutput> {
-        let text = text.to_owned();
+        let items = vec![(text.to_owned(), None)];
         let this = unsafe { &*(self as *const Self) };
         tokio::task::spawn_blocking(move || {
-            this.forward_batch(std::slice::from_ref(&text), true)
+            this.forward_batch(&items, true)
                 .map(|mut v| v.swap_remove(0))
         })
         .await
@@ -618,9 +642,18 @@ impl Embedder for OnnxEmbedder {
     }
 
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
-        let texts = texts.to_vec();
+        let items: Vec<(String, Option<DocType>)> =
+            texts.iter().map(|t| (t.clone(), None)).collect();
+        self.embed_batch_typed(&items).await
+    }
+
+    async fn embed_batch_typed(
+        &self,
+        items: &[(String, Option<DocType>)],
+    ) -> Result<Vec<EmbeddingOutput>> {
+        let items = items.to_vec();
         let this = unsafe { &*(self as *const Self) };
-        tokio::task::spawn_blocking(move || this.forward_batch(&texts, false))
+        tokio::task::spawn_blocking(move || this.forward_batch(&items, false))
             .await
             .map_err(|e| Error::Inference(format!("blocking join: {e}")))?
     }
@@ -644,18 +677,11 @@ mod tests {
             return;
         }
         let spec = crate::models::model_spec("bge-m3-int8").expect("spec");
-        let emb = OnnxEmbedder::load(
-            &dir,
-            spec,
-            64,
-            "cpu",
-            1,
-            MultivecConfig {
-                enabled: true,
-                ..MultivecConfig::default()
-            },
-        )
-        .expect("load");
+        let mvcfg = MultivecConfig {
+            enabled: true,
+            ..MultivecConfig::default()
+        };
+        let emb = OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, mvcfg.clone()).expect("load");
 
         let text = "The quick brown fox jumps over the lazy dog.";
         let out = emb.embed(text).await.expect("embed");
@@ -677,16 +703,18 @@ mod tests {
         let enc = tok
             .encode(format!("{}{}", spec.doc_prefix, text), true)
             .unwrap();
-        let expected = enc
+        let cands = enc
             .get_special_tokens_mask()
             .iter()
             .filter(|&&x| x == 0)
             .count()
             .min(64);
+        // R2.6: rows = adaptive budget over the candidate pool
+        let expected = row_budget_for(cands, DocType::Unknown, &mvcfg).min(cands);
         assert_eq!(
             rows.len(),
             expected,
-            "row count must equal non-special token count"
+            "row count must equal the adaptive budget over non-special tokens"
         );
     }
 

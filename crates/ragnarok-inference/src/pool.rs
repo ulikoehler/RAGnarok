@@ -1,5 +1,5 @@
 use crate::embedder::Embedder;
-use ragnarok_core::{EmbeddingOutput, Error, Result};
+use ragnarok_core::{DocType, EmbeddingOutput, Error, Result};
 use ragnarok_resource::BackpressureController;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -9,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 struct Job {
     text: String,
+    /// Document type for per-type multivec policy (R2.6); `None` for
+    /// untyped callers (queries, tests) — resolved as `DocType::Unknown`.
+    doc_type: Option<DocType>,
     respond: oneshot::Sender<Result<EmbeddingOutput>>,
 }
 
@@ -80,12 +83,31 @@ impl InferencePool {
 
     /// Queue one text for embedding.
     pub async fn embed(&self, text: impl Into<String>) -> Result<EmbeddingOutput> {
+        self.embed_typed(text, None).await
+    }
+
+    /// Queue one document text with its type — drives the per-doc-type
+    /// multivec row policy (R2.6).
+    pub async fn embed_doc(
+        &self,
+        text: impl Into<String>,
+        doc_type: DocType,
+    ) -> Result<EmbeddingOutput> {
+        self.embed_typed(text, Some(doc_type)).await
+    }
+
+    async fn embed_typed(
+        &self,
+        text: impl Into<String>,
+        doc_type: Option<DocType>,
+    ) -> Result<EmbeddingOutput> {
         let (rtx, rrx) = oneshot::channel();
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
         if self
             .tx
             .send(Job {
                 text: text.into(),
+                doc_type,
                 respond: rtx,
             })
             .await
@@ -102,15 +124,37 @@ impl InferencePool {
 
     /// Convenience batch API preserving order.
     pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
-        let mut futs = Vec::with_capacity(texts.len());
-        for t in texts {
-            futs.push(self.embed(t.clone()));
+        self.embed_batch_typed(&texts.iter().map(|t| (t.clone(), None)).collect::<Vec<_>>())
+            .await
+    }
+
+    /// Typed batch API (R2.6): every text carries its doc type so the
+    /// embedder can apply per-type multivec budgets/enablement.
+    pub async fn embed_batch_typed(
+        &self,
+        items: &[(String, Option<DocType>)],
+    ) -> Result<Vec<EmbeddingOutput>> {
+        let mut futs = Vec::with_capacity(items.len());
+        for (t, dt) in items {
+            futs.push(self.embed_typed(t.clone(), *dt));
         }
-        let mut out = Vec::with_capacity(texts.len());
+        let mut out = Vec::with_capacity(items.len());
         for f in futs {
             out.push(f.await?);
         }
         Ok(out)
+    }
+
+    /// Convenience for the ingest path: one document's chunks, all
+    /// sharing `doc_type`.
+    pub async fn embed_docs(
+        &self,
+        texts: &[String],
+        doc_type: DocType,
+    ) -> Result<Vec<EmbeddingOutput>> {
+        let items: Vec<(String, Option<DocType>)> =
+            texts.iter().map(|t| (t.clone(), Some(doc_type))).collect();
+        self.embed_batch_typed(&items).await
     }
 
     /// Stop workers after the queue drains.
@@ -175,8 +219,9 @@ async fn worker_loop(
             return;
         };
 
-        let texts: Vec<String> = batch.iter().map(|j| j.text.clone()).collect();
-        match embedder.embed_batch(&texts).await {
+        let items: Vec<(String, Option<DocType>)> =
+            batch.iter().map(|j| (j.text.clone(), j.doc_type)).collect();
+        match embedder.embed_batch_typed(&items).await {
             Ok(triples) => {
                 for (job, triple) in batch.into_iter().zip(triples) {
                     let _ = job.respond.send(Ok(triple));

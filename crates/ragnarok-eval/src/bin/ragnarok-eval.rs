@@ -69,6 +69,25 @@ struct Cli {
     /// Enable the colbert multivector channel (in-process only; R2.4).
     #[arg(long)]
     multivec: bool,
+    /// Adaptive row-budget ratio percent (R2.6; default 25).
+    #[arg(long)]
+    multivec_ratio: Option<u32>,
+    /// Adaptive row-budget floor (R2.6; default 8).
+    #[arg(long)]
+    multivec_min_rows: Option<usize>,
+    /// Row-budget cap (R2.6; default 64). With --multivec-ratio 100 and
+    /// --multivec-min-rows equal to this, reproduces fixed-budget mode.
+    #[arg(long)]
+    multivec_budget: Option<usize>,
+    /// Per-doc-type disable list, comma-separated config keys
+    /// (e.g. "code,markdown"; R2.6).
+    #[arg(long, value_delimiter = ',')]
+    multivec_disable_types: Vec<String>,
+    /// Per-doc-type enable list, comma-separated config keys —
+    /// overrides the shipped default (e.g. "code" re-enables the
+    /// default-off type; R2.6).
+    #[arg(long, value_delimiter = ',')]
+    multivec_enable_types: Vec<String>,
     /// Extra latency-only query passes (in-process only; R1.6 spike).
     #[arg(long, default_value_t = 1)]
     repeat: usize,
@@ -184,9 +203,27 @@ async fn main() -> anyhow::Result<()> {
                     },
                     ..Default::default()
                 },
-                multivec: MultivecConfig {
-                    enabled: cli.multivec,
-                    ..Default::default()
+                multivec: {
+                    let mut mv = MultivecConfig {
+                        enabled: cli.multivec,
+                        ..Default::default()
+                    };
+                    if let Some(r) = cli.multivec_ratio {
+                        mv.budget_ratio_percent = r;
+                    }
+                    if let Some(m) = cli.multivec_min_rows {
+                        mv.min_rows = m;
+                    }
+                    if let Some(b) = cli.multivec_budget {
+                        mv.row_budget = b;
+                    }
+                    for t in &cli.multivec_disable_types {
+                        mv.doc_types.insert(t.clone(), false);
+                    }
+                    for t in &cli.multivec_enable_types {
+                        mv.doc_types.insert(t.clone(), true);
+                    }
+                    mv
                 },
                 repeat: cli.repeat,
                 concurrency: cli.concurrency,

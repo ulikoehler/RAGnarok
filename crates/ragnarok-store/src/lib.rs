@@ -33,7 +33,7 @@ pub use pgbackup::RestoreReport;
 /// Historical handle name — postgres is the only metadata backend
 /// since S9 (the sqlite `MetadataStore` enum is gone).
 pub use pgmeta::MetadataDb as MetadataStore;
-pub use pgmeta::{MetadataDb, PgStorageStats, TableSize};
+pub use pgmeta::{MetadataDb, PgMultivecDocType, PgMultivecStats, PgStorageStats, TableSize};
 pub use scope::{resolve_permitted, user_permitted};
 pub use spike::{SpikeFlavor, SpikeLexical};
 pub use vector::{

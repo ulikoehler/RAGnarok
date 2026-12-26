@@ -566,6 +566,74 @@ fn boot_without_postgres_fails_with_targeted_error() {
     );
 }
 
+/// R2.6: boot warns when the multivec index-policy fingerprint stored
+/// by the ingest path differs from the current `[multivec]` config —
+/// and stays silent when they match.
+#[test]
+fn multivec_policy_drift_warns_at_boot() {
+    let data = tempfile::tempdir().unwrap();
+    let docs = tempfile::tempdir().unwrap();
+    fixture_docs(docs.path());
+    let (_pg, pg_url) = pg_db("cli_mvfp");
+
+    let write_cfg = |extra: &str| {
+        let p = data.path().join(format!("cfg-{}.toml", extra.len()));
+        std::fs::write(
+            &p,
+            format!(
+                "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n\
+                 [storage.qdrant]\ncollection = \"{}\"\n\
+                 [storage.postgres]\nurl = \"{pg_url}\"\n\
+                 [multivec]\nenabled = true\n{extra}",
+                data.path().display(),
+                collection_name(&data),
+            ),
+        )
+        .unwrap();
+        p.to_str().unwrap().to_string()
+    };
+
+    // index under the default adaptive policy → fingerprint persisted
+    let cfg_a = write_cfg("");
+    let out = bin_engine()
+        .args(["--config", &cfg_a, "index"])
+        .arg(docs.path())
+        .arg("--name")
+        .arg("mvfp-docs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // consistent config → no drift warning on the next boot
+    let out = bin_engine()
+        .args(["--config", &cfg_a, "search", "semantic"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("multivec index policy changed"),
+        "unexpected drift warning: {stderr}"
+    );
+
+    // changed index policy (different row cap) → warning fires
+    let cfg_b = write_cfg("row_budget = 32\n");
+    let out = bin_engine()
+        .args(["--config", &cfg_b, "search", "semantic"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multivec index policy changed"),
+        "drift warning missing: {stderr}"
+    );
+}
+
 #[test]
 fn unknown_subcommand_and_help_parse() {
     let out = bin().args(["definitely-not-a-command"]).output().unwrap();

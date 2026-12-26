@@ -99,6 +99,12 @@ pub struct RunArtifact {
     /// throughput numerator for epic closeouts (R1.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_ms: Option<u64>,
+    /// R2.6: multivec row-count distribution observed during ingest
+    /// (`pgmeta::multivec_row_stats` — chunks with/without rows, total,
+    /// avg/p95, per doc type). The storage-cost side of adaptive-budget
+    /// A/B runs. Absent when multivec is off or the target can't report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multivec_rows: Option<serde_json::Value>,
 }
 
 /// Identity of the system that produced a [`RunArtifact`] — required
@@ -146,6 +152,7 @@ impl RunArtifact {
             provenance: None,
             latency_samples: None,
             ingest_ms: None,
+            multivec_rows: None,
         }
     }
 

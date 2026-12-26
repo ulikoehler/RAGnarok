@@ -22,7 +22,8 @@
 //! Determinism: ties break by lowest position; output indices are
 //! ascending so the selected row order is always document order.
 
-use ragnarok_core::config::TokenSelection;
+use ragnarok_core::config::{MultivecConfig, TokenSelection};
+use ragnarok_core::DocType;
 
 /// Auxiliary signals a strategy may consult. `norms` is the
 /// pre-normalization L2 norm of each candidate's NATIVE hidden-state
@@ -31,6 +32,34 @@ use ragnarok_core::config::TokenSelection;
 /// embedders must capture it before L2-normalizing rows.
 pub struct SelectionAux<'a> {
     pub norms: Option<&'a [f32]>,
+}
+
+/// Adaptive row budget for one document chunk (R2.6) — pure policy:
+///
+/// ```text
+/// budget = clamp(token_count * budget_ratio_percent / 100, min_rows, row_budget)
+/// ```
+///
+/// `token_count` is the embedder's candidate count (real, non-special
+/// tokens, already capped by `max_colbert_tokens`) — the length signal
+/// available at selection time. Returns `0` when the doc type has
+/// multivec disabled (`MultivecConfig::enabled_for`), which callers
+/// treat as "emit no token rows". The result may exceed
+/// `token_count`; [`select_indices`] clamps to the pool anyway, so a
+/// short chunk simply keeps all its rows.
+///
+/// `row_budget` is the CAP, not a fixed budget: `budget_ratio_percent
+/// = 100` with `min_rows = row_budget` reproduces the pre-R2.6 fixed
+/// behavior exactly.
+pub fn row_budget_for(token_count: usize, doc_type: DocType, cfg: &MultivecConfig) -> usize {
+    if !cfg.enabled_for(doc_type) {
+        return 0;
+    }
+    let adaptive = token_count.saturating_mul(cfg.budget_ratio_percent as usize) / 100;
+    // max-then-min (not clamp) so a misconfigured min_rows > row_budget
+    // degrades to the cap instead of panicking — validate() rejects it,
+    // but embedders must never crash on config.
+    adaptive.max(cfg.min_rows).min(cfg.row_budget)
 }
 
 /// Select up to `budget` row indices from `n_candidates` candidates.
@@ -207,6 +236,91 @@ mod tests {
         assert!(
             select_indices(0, 4, TokenSelection::First, &SelectionAux { norms: None }).is_empty()
         );
+    }
+
+    // ---- R2.6: row_budget_for policy ----
+
+    fn policy_cfg() -> MultivecConfig {
+        MultivecConfig {
+            enabled: true,
+            ..MultivecConfig::default()
+        }
+    }
+
+    #[test]
+    fn budget_ratio_scales_with_length() {
+        let cfg = policy_cfg(); // ratio 25, min 8, cap 64
+        assert_eq!(row_budget_for(400, DocType::Email, &cfg), 64, "cap binds");
+        assert_eq!(row_budget_for(256, DocType::Email, &cfg), 64, "256*25%=64");
+        assert_eq!(row_budget_for(200, DocType::Email, &cfg), 50);
+        assert_eq!(row_budget_for(100, DocType::Email, &cfg), 25);
+        assert_eq!(row_budget_for(32, DocType::Email, &cfg), 8, "floor binds");
+        assert_eq!(
+            row_budget_for(4, DocType::Email, &cfg),
+            8,
+            "floor > tokens is fine"
+        );
+    }
+
+    #[test]
+    fn budget_fixed_mode_reproduces_old_behavior() {
+        // ratio 100 + min_rows = cap → always exactly row_budget
+        let cfg = MultivecConfig {
+            enabled: true,
+            row_budget: 64,
+            budget_ratio_percent: 100,
+            min_rows: 64,
+            ..MultivecConfig::default()
+        };
+        for tokens in [1usize, 10, 63, 64, 100, 500] {
+            assert_eq!(row_budget_for(tokens, DocType::Pdf, &cfg), 64);
+        }
+    }
+
+    #[test]
+    fn budget_disabled_doc_type_is_zero() {
+        let mut cfg = policy_cfg();
+        cfg.doc_types.insert("code".into(), false);
+        assert_eq!(row_budget_for(500, DocType::Code, &cfg), 0);
+        assert_eq!(
+            row_budget_for(500, DocType::Email, &cfg),
+            64,
+            "others unaffected"
+        );
+        // master switch off disables everything
+        cfg.enabled = false;
+        assert_eq!(row_budget_for(500, DocType::Email, &cfg), 0);
+    }
+
+    #[test]
+    fn budget_doc_type_default_key() {
+        let mut cfg = policy_cfg();
+        cfg.doc_types.insert("default".into(), false);
+        cfg.doc_types.insert("email".into(), true);
+        assert_eq!(
+            row_budget_for(200, DocType::Email, &cfg),
+            50,
+            "own key wins"
+        );
+        assert_eq!(
+            row_budget_for(200, DocType::Pdf, &cfg),
+            0,
+            "falls back to default"
+        );
+    }
+
+    #[test]
+    fn budget_never_panics_on_inverted_bounds() {
+        // validate() rejects min_rows > row_budget, but the policy must
+        // degrade to the cap rather than panic if it ever sees one
+        let cfg = MultivecConfig {
+            enabled: true,
+            row_budget: 16,
+            budget_ratio_percent: 50,
+            min_rows: 64,
+            ..MultivecConfig::default()
+        };
+        assert_eq!(row_budget_for(500, DocType::Text, &cfg), 16);
     }
 
     #[test]

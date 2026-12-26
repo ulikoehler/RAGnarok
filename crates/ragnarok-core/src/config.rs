@@ -48,9 +48,34 @@ pub struct MultivecConfig {
     pub enabled: bool,
     /// Row-selection strategy for document token rows (R2.3).
     pub selection: TokenSelection,
-    /// Rows kept per document after selection. Minimum 8 — below that
-    /// late interaction degenerates toward a single-vector model.
+    /// Rows kept per document after selection — the CAP of the
+    /// adaptive budget (R2.6): the effective per-chunk budget is
+    /// `clamp(chunk_tokens * budget_ratio_percent / 100, min_rows,
+    /// row_budget)` via `tokenselect::row_budget_for`. Minimum 8 —
+    /// below that late interaction degenerates toward a single-vector
+    /// model.
     pub row_budget: usize,
+    /// Adaptive budget ratio (R2.6): rows ≈ token_count *
+    /// `budget_ratio_percent` / 100, clamped to `[min_rows, row_budget]`.
+    /// `100` + `min_rows = row_budget` reproduces the old fixed budget.
+    pub budget_ratio_percent: u32,
+    /// Floor of the adaptive budget — a chunk never gets fewer rows
+    /// than this (when the doc type has multivec enabled at all).
+    pub min_rows: usize,
+    /// Per-document-type enablement (`[multivec.doc_types]`, R2.6):
+    /// keys are `DocType` snake_case names (`pdf`, `email`, `code`, …)
+    /// plus `default`; a type without its own key falls back to
+    /// `default` (absent → `true`). Disabled types produce NO token
+    /// rows — the embedder skips row extraction entirely, so they
+    /// save both storage and the selection work. Unknown keys are a
+    /// config error (validated in `RagnarokConfig::validate`).
+    ///
+    /// The shipped default enables EVERY type (empty table): the R2.6
+    /// golden-set A/B showed disabling `code` cost far more quality
+    /// than it saved — fs-doc nDCG 0.107 with code rows vs 0.029
+    /// without. Disable a type only with corpus-specific evidence.
+    #[serde(default)]
+    pub doc_types: std::collections::BTreeMap<String, bool>,
     /// Default blend weight of the MaxSim rescore in the final score
     /// (R2.5): `final = (1 - w) * rrf_norm + w * maxsim_norm`, both
     /// signals top-anchored normalized to [0,1] over the rescore window.
@@ -70,10 +95,59 @@ impl Default for MultivecConfig {
             enabled: false,
             selection: TokenSelection::default(),
             row_budget: 64,
+            budget_ratio_percent: 25,
+            min_rows: 8,
+            doc_types: std::collections::BTreeMap::new(),
             weight: 0.5,
             rescore_factor: 4,
             rescore_min: 32,
         }
+    }
+}
+
+/// runtime_settings key holding the multivec index-policy fingerprint
+/// (R2.6) — written by the ingest path, compared at boot.
+pub const MULTIVEC_FP_KEY: &str = "multivec_index_fp";
+
+impl MultivecConfig {
+    /// Whether token rows are produced for `doc_type` (R2.6): the
+    /// master `enabled` switch AND the per-type table (own key, else
+    /// `default`, else true).
+    pub fn enabled_for(&self, doc_type: crate::DocType) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.doc_types
+            .get(doc_type.config_key())
+            .or_else(|| self.doc_types.get("default"))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Stable fingerprint of the INDEX-TIME policy (R2.6): everything
+    /// that changes which/how-many rows get stored. Query-time knobs
+    /// (`weight`, `rescore_*`) are deliberately excluded — changing
+    /// them needs no reindex. Compared against the value persisted in
+    /// `runtime_settings` at boot to warn about corpus drift.
+    pub fn index_fingerprint(&self) -> String {
+        #[derive(serde::Serialize)]
+        struct IndexPolicy<'a> {
+            enabled: bool,
+            selection: TokenSelection,
+            row_budget: usize,
+            budget_ratio_percent: u32,
+            min_rows: usize,
+            doc_types: &'a std::collections::BTreeMap<String, bool>,
+        }
+        serde_json::to_string(&IndexPolicy {
+            enabled: self.enabled,
+            selection: self.selection,
+            row_budget: self.row_budget,
+            budget_ratio_percent: self.budget_ratio_percent,
+            min_rows: self.min_rows,
+            doc_types: &self.doc_types,
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -792,6 +866,26 @@ impl RagnarokConfig {
                     "multivec.rescore_min must be in 1..=100000".into(),
                 ));
             }
+            if self.multivec.budget_ratio_percent > 100 {
+                return Err(Error::Config(
+                    "multivec.budget_ratio_percent must be in 0..=100".into(),
+                ));
+            }
+            if self.multivec.min_rows == 0 || self.multivec.min_rows > self.multivec.row_budget {
+                return Err(Error::Config(format!(
+                    "multivec.min_rows {} outside 1..={} (must not exceed row_budget cap)",
+                    self.multivec.min_rows, self.multivec.row_budget
+                )));
+            }
+            for key in self.multivec.doc_types.keys() {
+                if key != "default" && !crate::DocType::KEYS.contains(&key.as_str()) {
+                    return Err(Error::Config(format!(
+                        "multivec.doc_types key '{key}' is not a doc type \
+                         ({} or 'default')",
+                        crate::DocType::KEYS.join(", ")
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -969,6 +1063,86 @@ mod tests {
         let mut cfg = RagnarokConfig::default();
         cfg.multivec.enabled = true;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn multivec_adaptive_budget_bounds() {
+        // enabled: ratio above 100 fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.budget_ratio_percent = 101;
+        assert!(cfg.validate().is_err());
+
+        // enabled: min_rows above the cap fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.min_rows = 65; // row_budget default is 64
+        assert!(cfg.validate().is_err());
+
+        // enabled: min_rows = 0 fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.min_rows = 0;
+        assert!(cfg.validate().is_err());
+
+        // enabled: boundary values pass (ratio 0 = floor-only mode)
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.budget_ratio_percent = 0;
+        cfg.multivec.min_rows = 8;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn multivec_doc_types_table() {
+        // parses: per-type keys + default
+        let cfg: RagnarokConfig = toml::from_str(
+            r#"
+            [multivec]
+            enabled = true
+            [multivec.doc_types]
+            code = false
+            default = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.multivec.doc_types.get("code"), Some(&false));
+        assert_eq!(cfg.multivec.doc_types.get("default"), Some(&true));
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.multivec.enabled_for(crate::DocType::Code));
+        assert!(cfg.multivec.enabled_for(crate::DocType::Email));
+
+        // unknown doc-type key fails validation (typo guard)
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.doc_types.insert("c0de".into(), false);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn multivec_fingerprint_covers_index_policy_only() {
+        let mut a = MultivecConfig {
+            enabled: true,
+            ..MultivecConfig::default()
+        };
+        let fp_a = a.index_fingerprint();
+        // query-time knobs must NOT move the fingerprint
+        a.weight = 0.9;
+        a.rescore_factor = 9;
+        a.rescore_min = 99;
+        assert_eq!(a.index_fingerprint(), fp_a);
+        // index-time knobs must
+        a.row_budget = 32;
+        assert_ne!(a.index_fingerprint(), fp_a);
+        a.row_budget = 64;
+        a.budget_ratio_percent = 50;
+        assert_ne!(a.index_fingerprint(), fp_a);
+        a.budget_ratio_percent = 25;
+        a.doc_types.insert("email".into(), false);
+        assert_ne!(a.index_fingerprint(), fp_a);
+        // disabled vs enabled differ (enabling on an old corpus warns)
+        a.enabled = false;
+        assert_ne!(a.index_fingerprint(), fp_a);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use crate::embedder::Embedder;
 use crate::tokenizer::{splitmix64, token_id, token_seed, Tokenizer};
-use crate::tokenselect::{select_indices, SelectionAux};
+use crate::tokenselect::{row_budget_for, select_indices, SelectionAux};
 use crate::{COLBERT_DIM, DENSE_DIM};
 use async_trait::async_trait;
 use ragnarok_core::config::MultivecConfig;
-use ragnarok_core::{EmbeddingOutput, TokenEmbeddings};
+use ragnarok_core::{DocType, EmbeddingOutput, TokenEmbeddings};
 
 const DENSE_DOMAIN: u64 = 0x64_65_6e_73_65; // "dense"
 const COLBERT_DOMAIN: u64 = 0x63_6f_6c_62_65_72_74; // "colbert"
@@ -75,24 +75,53 @@ impl Embedder for HashingEmbedder {
     }
 
     async fn embed(&self, text: &str) -> ragnarok_core::Result<EmbeddingOutput> {
-        self.embed_inner(text, false).await
+        self.embed_inner(text, false, None).await
     }
 
     /// Query rows are never selected (R2.3 policy): all candidate rows
     /// survive, capped only by `max_colbert_tokens`.
     async fn embed_query(&self, text: &str) -> ragnarok_core::Result<EmbeddingOutput> {
-        self.embed_inner(text, true).await
+        self.embed_inner(text, true, None).await
+    }
+
+    /// Typed batch (R2.6): per-item doc types drive the adaptive row
+    /// budget and per-type enablement.
+    async fn embed_batch_typed(
+        &self,
+        items: &[(String, Option<DocType>)],
+    ) -> ragnarok_core::Result<Vec<EmbeddingOutput>> {
+        let mut out = Vec::with_capacity(items.len());
+        for (t, dt) in items {
+            out.push(self.embed_inner(t, false, *dt).await?);
+        }
+        Ok(out)
     }
 }
 
 impl HashingEmbedder {
-    async fn embed_inner(&self, text: &str, query: bool) -> ragnarok_core::Result<EmbeddingOutput> {
+    async fn embed_inner(
+        &self,
+        text: &str,
+        query: bool,
+        doc_type: Option<DocType>,
+    ) -> ragnarok_core::Result<EmbeddingOutput> {
+        // Row production gate (R2.6): queries follow the master switch
+        // only (query rows are never stored — the rescore needs them
+        // whenever multivec is on); documents additionally obey the
+        // per-doc-type table. Untyped docs resolve as Unknown → the
+        // `default` policy key.
+        let rows_on = if query {
+            self.multivec.enabled
+        } else {
+            self.multivec
+                .enabled_for(doc_type.unwrap_or(DocType::Unknown))
+        };
         let tokens = self.tokenizer.token_strings(text);
         if tokens.is_empty() {
             // Keep the contract: return zero-ish but well-formed vectors.
             return Ok(EmbeddingOutput {
                 dense: vec![0.0; DENSE_DIM],
-                tokens: self.multivec.enabled.then(|| TokenEmbeddings {
+                tokens: rows_on.then(|| TokenEmbeddings {
                     rows: vec![vec![0.0; COLBERT_DIM]],
                 }),
             });
@@ -126,7 +155,7 @@ impl HashingEmbedder {
         // meaningless — plumbing tests only; quality paths never run on
         // the hashing embedder. Pseudo-norms exercise the attention
         // selection path deterministically.
-        let rows = if self.multivec.enabled {
+        let rows = if rows_on {
             let cands: Vec<(Vec<f32>, f32)> = tokens
                 .iter()
                 .take(self.max_colbert_tokens)
@@ -144,9 +173,15 @@ impl HashingEmbedder {
                 (0..cands.len()).collect()
             } else {
                 let norms: Vec<f32> = cands.iter().map(|(_, n)| *n).collect();
+                // R2.6: adaptive per-chunk budget, per-doc-type policy
+                let budget = row_budget_for(
+                    cands.len(),
+                    doc_type.unwrap_or(DocType::Unknown),
+                    &self.multivec,
+                );
                 select_indices(
                     cands.len(),
-                    self.multivec.row_budget,
+                    budget,
                     self.multivec.selection,
                     &SelectionAux {
                         norms: Some(&norms),
@@ -160,7 +195,7 @@ impl HashingEmbedder {
 
         Ok(EmbeddingOutput {
             dense,
-            tokens: self.multivec.enabled.then_some(TokenEmbeddings { rows }),
+            tokens: rows_on.then_some(TokenEmbeddings { rows }),
         })
     }
 }
@@ -190,7 +225,8 @@ mod tests {
         assert_eq!(t.dense.len(), DENSE_DIM);
         let norm: f32 = t.dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-        assert_eq!(t.tokens.as_ref().unwrap().rows.len(), 9);
+        // R2.6 adaptive budget: 9 tokens * 25% = 2 → min_rows floor 8
+        assert_eq!(t.tokens.as_ref().unwrap().rows.len(), 8);
         for row in &t.tokens.as_ref().unwrap().rows {
             assert_eq!(row.len(), COLBERT_DIM);
             let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -280,6 +316,7 @@ mod tests {
                 enabled: true,
                 selection: ragnarok_core::config::TokenSelection::First,
                 row_budget: 3,
+                ..MultivecConfig::default()
             },
         );
         let t = e.embed("one two three four five").await.unwrap();
@@ -293,11 +330,55 @@ mod tests {
             enabled: true,
             selection: ragnarok_core::config::TokenSelection::First,
             row_budget: 2,
+            ..MultivecConfig::default()
         };
         let e = HashingEmbedder::new(64, cfg);
         let q = e.embed_query("one two three four five").await.unwrap();
         assert_eq!(q.tokens.as_ref().unwrap().rows.len(), 5);
         let d = e.embed("one two three four five").await.unwrap();
         assert_eq!(d.tokens.as_ref().unwrap().rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn typed_batch_applies_doc_type_policy() {
+        use ragnarok_core::config::TokenSelection;
+        let mut doc_types = std::collections::BTreeMap::new();
+        doc_types.insert("code".to_string(), false);
+        let cfg = MultivecConfig {
+            enabled: true,
+            selection: TokenSelection::Uniform,
+            row_budget: 64,
+            budget_ratio_percent: 100,
+            min_rows: 64,
+            doc_types,
+            ..MultivecConfig::default()
+        };
+        let e = HashingEmbedder::new(64, cfg);
+        let text = "alpha beta gamma delta epsilon zeta eta theta".to_string();
+        let out = e
+            .embed_batch_typed(&[
+                (text.clone(), Some(DocType::Code)),
+                (text.clone(), Some(DocType::Email)),
+                (text.clone(), None),
+            ])
+            .await
+            .unwrap();
+        assert!(
+            out[0].tokens.is_none(),
+            "disabled doc type → no token rows at all"
+        );
+        assert_eq!(
+            out[1].tokens.as_ref().unwrap().rows.len(),
+            8,
+            "email: fixed-64 budget, 8 tokens"
+        );
+        assert_eq!(
+            out[2].tokens.as_ref().unwrap().rows.len(),
+            8,
+            "untyped → Unknown → default policy (enabled)"
+        );
+        // queries are never gated by doc type
+        let q = e.embed_query(&text).await.unwrap();
+        assert_eq!(q.tokens.as_ref().unwrap().rows.len(), 8);
     }
 }

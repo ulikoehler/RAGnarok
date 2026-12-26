@@ -115,7 +115,12 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     let col = qdrant.reserve("evalchunks");
 
     let meta = Arc::new(MetadataDb::connect(db.url(), 8).await?);
-    let embedder: Arc<dyn ragnarok_inference::Embedder> = Arc::new(HashingEmbedder::default());
+    // R2.6: the embedder must carry the SAME multivec policy as the
+    // engine — row budgets/enablement are applied at embed time.
+    // 512 = production `inference.max_colbert_tokens` default so the
+    // candidate pool matches the daemon's hashing path.
+    let embedder: Arc<dyn ragnarok_inference::Embedder> =
+        Arc::new(HashingEmbedder::new(512, opts.multivec.clone()));
     let dense_dim = embedder.dense_dim();
     let data_dir = tempfile::tempdir()?;
     let qcfg = QdrantConfig {
@@ -171,6 +176,16 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     pipeline.run_fs_source(docs_src, cancel.clone()).await;
     let stats = engine.stats().await?;
     let ingest_ms = ingest_start.elapsed().as_millis() as u64;
+    // R2.6: capture the stored-row distribution before teardown — the
+    // storage-cost half of adaptive-budget A/B comparisons.
+    let multivec_rows = if opts.multivec.enabled {
+        meta.multivec_row_stats()
+            .await
+            .ok()
+            .and_then(|s| serde_json::to_value(s).ok())
+    } else {
+        None
+    };
     tracing::info!(
         docs = stats.documents,
         ingest_ms,
@@ -233,6 +248,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         artifact.latency_samples = Some(latency_samples);
     }
     artifact.ingest_ms = Some(ingest_ms);
+    artifact.multivec_rows = multivec_rows;
     Ok(artifact)
 }
 

@@ -485,7 +485,17 @@ remote backend + enabled is refused at boot). Rescore: one filtered
 window = `limit*rescore_factor` floor `rescore_min`), blended as
 `(1-w)·rrf_norm + w·maxsim_norm` — `weight` is the config default,
 `colbert_weight` on the search request overrides it per request
-(`0` = off, skips the extra query).
+(`0` = off, skips the extra query). R2.6 adaptive policy:
+`row_budget` is a CAP — per-chunk rows =
+`clamp(tokens·budget_ratio_percent/100, min_rows, row_budget)`
+(defaults 25/8/64); `[multivec.doc_types]` enables/disables row
+production per doc type (embed-time — disabled types emit no token
+rows at all; shipped default enables every type — the R2.6 golden
+A/B showed disabling `code` loses more quality than it saves); the index-time policy
+fingerprint persists to `runtime_settings.multivec_index_fp` and a
+mismatched boot logs a warning; `chunks.colbert_rows` (schema v3)
+feeds the rows-per-chunk avg/p95 section of `storage-report` and the
+eval artifact's `multivec_rows` field.
 Ratified
 decisions in `docs/redesign/PG0-storage-architecture-decision.md`
 (owner locked: compose-first deployment, qdrant server, user-selectable

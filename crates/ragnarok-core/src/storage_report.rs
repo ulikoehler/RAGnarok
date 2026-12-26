@@ -24,6 +24,35 @@ pub struct StorageReport {
     pub vector: VectorSection,
     pub corpus: CorpusSection,
     pub derived: DerivedSection,
+    /// R2.6: multivec (ColBERT) row distribution — what the adaptive
+    /// budget policy actually stored. All zeros when multivec is off.
+    pub multivec: MultivecSection,
+}
+
+/// Rows-per-chunk distribution of the `colbert` multivector, measured
+/// from `chunks.colbert_rows` (written at index time).
+#[derive(Debug, Clone, Serialize)]
+pub struct MultivecSection {
+    /// Chunks carrying ≥1 stored ColBERT row.
+    pub chunks_with_rows: i64,
+    /// Chunks with no multivec rows (disabled type, multivec off, or
+    /// indexed before R2.6).
+    pub chunks_without_rows: i64,
+    /// Total stored token rows across the corpus.
+    pub total_rows: i64,
+    /// Mean rows over row-bearing chunks.
+    pub avg_rows: f64,
+    /// p95 rows over row-bearing chunks (`None` when there are none).
+    pub p95_rows: Option<f64>,
+    /// Distribution split by document type.
+    pub by_doc_type: Vec<MultivecDocType>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MultivecDocType {
+    pub doc_type: String,
+    pub chunks_with_rows: i64,
+    pub avg_rows: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,6 +258,14 @@ mod tests {
                 text_bytes: 9000,
             },
             derived: compute_derived(8192, 16800, 10, 9000, 5000),
+            multivec: MultivecSection {
+                chunks_with_rows: 0,
+                chunks_without_rows: 10,
+                total_rows: 0,
+                avg_rows: 0.0,
+                p95_rows: None,
+                by_doc_type: vec![],
+            },
         };
         let json = serde_json::to_string_pretty(&report).unwrap();
         // schema marker + stable key order (declaration order)

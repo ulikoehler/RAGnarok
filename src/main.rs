@@ -688,6 +688,24 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
     if let Some(reason) = embedder.gpu_dead() {
         let _ = engine.meta.set_setting("gpu_dead", &reason).await;
     }
+    // R2.6: multivec index-policy drift — the corpus was indexed under a
+    // different row budget/enablement than the current config. Warn,
+    // never refuse: stale rows degrade gracefully until a reindex.
+    if let Ok(Some(stored)) = engine
+        .meta
+        .get_setting(ragnarok_core::config::MULTIVEC_FP_KEY)
+        .await
+    {
+        let current = cfg.multivec.index_fingerprint();
+        if stored != current {
+            tracing::warn!(
+                "multivec index policy changed since the corpus was indexed \
+                 (stored fingerprint differs) — existing chunks keep their old \
+                 token rows until reindexed; new/changed documents use the \
+                 current [multivec] policy"
+            );
+        }
+    }
     // the reranker follows the embedder's *effective* provider — after a
     // GPU death (persisted marker or explicit cpu config) it must not
     // open a session on the same dead device
@@ -1564,6 +1582,7 @@ async fn storage_report(json: bool, out: Option<PathBuf>, cfg: &RagnarokConfig) 
 
     let meta = open_metadata(cfg).await?;
     let pg = meta.storage_stats().await?;
+    let mv = meta.multivec_row_stats().await?;
 
     let qcfg = cfg.storage.qdrant_config();
     let collection = qcfg.resolved_collection();
@@ -1624,6 +1643,22 @@ async fn storage_report(json: bool, out: Option<PathBuf>, cfg: &RagnarokConfig) 
             pg.text_bytes,
             pg.source_bytes,
         ),
+        multivec: sr::MultivecSection {
+            chunks_with_rows: mv.chunks_with_rows,
+            chunks_without_rows: mv.chunks_without_rows,
+            total_rows: mv.total_rows,
+            avg_rows: mv.avg_rows,
+            p95_rows: mv.p95_rows,
+            by_doc_type: mv
+                .by_doc_type
+                .iter()
+                .map(|t| sr::MultivecDocType {
+                    doc_type: t.doc_type.clone(),
+                    chunks_with_rows: t.chunks_with_rows,
+                    avg_rows: t.avg_rows,
+                })
+                .collect(),
+        },
     };
 
     let json_text = serde_json::to_string_pretty(&report)?;
@@ -1690,6 +1725,27 @@ fn print_human(r: &ragnarok_core::storage_report::StorageReport) {
         println!("amplification vs source bytes: {a:.1}×");
     }
     println!();
+    if !r.multivec.by_doc_type.is_empty() || r.multivec.chunks_with_rows > 0 {
+        println!();
+        println!(
+            "multivec rows: {} chunks with rows ({} without), {} total rows, \
+             avg {:.1}/chunk, p95 {}",
+            r.multivec.chunks_with_rows,
+            r.multivec.chunks_without_rows,
+            r.multivec.total_rows,
+            r.multivec.avg_rows,
+            r.multivec
+                .p95_rows
+                .map(|p| format!("{p:.0}"))
+                .unwrap_or_else(|| "-".into())
+        );
+        for t in &r.multivec.by_doc_type {
+            println!(
+                "  {:<14} {:>6} chunks  avg {:.1} rows",
+                t.doc_type, t.chunks_with_rows, t.avg_rows
+            );
+        }
+    }
     println!("postgres tables:");
     for t in &r.postgres.tables {
         println!(

@@ -408,7 +408,9 @@ impl IngestPipeline {
         // embed + index under the depth counter — the decrement MUST run on
         // the error path too or the gauge leaks permanently
         let result = async {
-            let triples = self.pool.embed_batch(&texts).await?;
+            // R2.6: doc type rides along so the embedder applies the
+            // per-type multivec row policy (budget + enablement)
+            let triples = self.pool.embed_docs(&texts, parsed.doc_type).await?;
             let record = DocumentRecord {
                 id: doc_id,
                 source_id: source_id.clone(),

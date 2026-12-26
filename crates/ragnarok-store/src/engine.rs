@@ -5,7 +5,9 @@ use crate::vector::{
 };
 use crate::MetadataStore;
 use qdrant_client::qdrant::Filter;
-use ragnarok_core::config::{Bm25Flavor, MultivecConfig, QdrantConfig, RetrievalConfig};
+use ragnarok_core::config::{
+    Bm25Flavor, MultivecConfig, QdrantConfig, RetrievalConfig, MULTIVEC_FP_KEY,
+};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingOutput, Result, SearchHit, SearchRequest,
@@ -54,6 +56,10 @@ pub struct SearchEngine {
     /// rescore window (`rescore_factor`/`rescore_min`) and default
     /// blend `weight` — a request's `colbert_weight` overrides it.
     multivec: MultivecConfig,
+    /// R2.6: last multivec index-policy fingerprint verified/written
+    /// to `runtime_settings` — `None` until the first indexed document
+    /// checks it, so each boot costs at most one settings read.
+    multivec_fp: std::sync::Mutex<Option<String>>,
 }
 
 /// Minimum fused candidates forwarded to the rescore/rerank window —
@@ -125,6 +131,7 @@ impl SearchEngine {
             spike: None,
             retrieval: RetrievalConfig::default(),
             multivec: MultivecConfig::default(),
+            multivec_fp: std::sync::Mutex::new(None),
         }
     }
 
@@ -495,8 +502,56 @@ impl SearchEngine {
             spike.upsert(&sitems).await?;
         }
         meta.upsert_document(&record).await?;
-        meta.replace_chunks(record.id, &chunks).await?;
+        // R2.6: persist per-chunk multivec row counts alongside the
+        // chunk rows (same transaction) for the storage-report
+        // distribution — `None` where no token rows were produced.
+        let colbert_rows: Vec<Option<u32>> = triples
+            .iter()
+            .map(|t| {
+                t.tokens
+                    .as_ref()
+                    .map(|te| te.rows.len().min(u32::MAX as usize) as u32)
+            })
+            .collect();
+        meta.replace_chunks_colbert(record.id, &chunks, &colbert_rows)
+            .await?;
+        self.note_multivec_fingerprint().await;
         Ok(())
+    }
+
+    /// R2.6 drift detection: persist the multivec index-policy
+    /// fingerprint so boot can warn when the config no longer matches
+    /// what the corpus was indexed with. Runs at most once per distinct
+    /// fingerprint per engine lifetime (cached in `multivec_fp`), so the
+    /// steady-state cost is zero. Never fails the index — a settings
+    /// write problem must not sink ingestion.
+    async fn note_multivec_fingerprint(&self) {
+        let fp = self.multivec.index_fingerprint();
+        if self
+            .multivec_fp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(fp.as_str())
+        {
+            return;
+        }
+        match self.meta.get_setting(MULTIVEC_FP_KEY).await {
+            Ok(stored) if stored.as_deref() == Some(fp.as_str()) => {
+                *self.multivec_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+            }
+            Ok(_) => match self.meta.set_setting(MULTIVEC_FP_KEY, &fp).await {
+                Ok(()) => {
+                    *self.multivec_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+                }
+                Err(e) => {
+                    tracing::warn!("multivec fingerprint write failed: {e}");
+                }
+            },
+            Err(e) => {
+                tracing::warn!("multivec fingerprint read failed: {e}");
+            }
+        }
     }
 
     /// Remove a document and all of its vectors.
@@ -2672,5 +2727,161 @@ mod multivec_storage_tests {
         req.colbert_weight = Some(1.0);
         let hits = e.search(&req).await.unwrap();
         assert_eq!(hits[0].path, "/late.txt", "rescore order: {hits:?}");
+    }
+
+    // ---- R2.6: adaptive budgets + per-doc-type policy ---------------------
+
+    /// `index()` variant that embeds through the TYPED path (as the
+    /// ingest pipeline does) and stamps the record's doc type — the
+    /// per-type multivec policy only sees types on this path.
+    async fn index_typed(
+        e: &SearchEngine,
+        path: &str,
+        text: &str,
+        doc_type: ragnarok_core::DocType,
+    ) -> DocumentId {
+        let src = ragnarok_core::SourceId::from("s1");
+        let doc = ragnarok_core::document_id(&src, path);
+        let rec = DocumentRecord {
+            id: doc,
+            source_id: src.clone(),
+            path: path.into(),
+            hash: "h".into(),
+            doc_type,
+            size: text.len() as u64,
+            modified: None,
+            indexed_at: chrono::Utc::now(),
+            chunk_count: 1,
+            metadata: Default::default(),
+        };
+        let chunks = vec![Chunk {
+            id: ragnarok_core::chunk_id(doc, 0),
+            document_id: doc,
+            chunk_index: 0,
+            page: 0,
+            bbox: None,
+            line_range: None,
+            text: text.into(),
+            token_count: text.split_whitespace().count(),
+        }];
+        let triples = e
+            .embedder
+            .embed_batch_typed(&[(text.to_string(), Some(doc_type))])
+            .await
+            .unwrap();
+        e.index_document(&rec, &chunks, &triples).await.unwrap();
+        doc
+    }
+
+    /// Mixed-type corpus through the typed path: a doc type disabled in
+    /// `[multivec.doc_types]` stores ZERO colbert rows while enabled
+    /// types store the adaptive-budget count — and the pg-side
+    /// `colbert_rows` column + `multivec_row_stats` reflect it exactly.
+    #[tokio::test]
+    async fn per_doc_type_policy_conformance() {
+        use ragnarok_core::DocType;
+        use ragnarok_inference::tokenselect::row_budget_for;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_mv_types")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_mv_types");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+
+        let mut doc_types = std::collections::BTreeMap::new();
+        doc_types.insert("code".to_string(), false);
+        let mvcfg = MultivecConfig {
+            enabled: true,
+            doc_types,
+            ..Default::default()
+        };
+        // hashing embedder mirroring the same policy (the pool would
+        // inject the type; here the typed batch carries it)
+        let embedder = Arc::new(ragnarok_inference::HashingEmbedder::new(512, mvcfg.clone()));
+        let e = SearchEngine::open(
+            dir.path(),
+            meta.clone(),
+            embedder,
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            mvcfg,
+        )
+        .await
+        .unwrap();
+
+        // 20 whitespace tokens → adaptive budget = max(8, 20*25%) = 8
+        let text = (0..20)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let email_doc = index_typed(&e, "/mail.eml", &text, DocType::Email).await;
+        let code_doc = index_typed(&e, "/mod.rs", &text, DocType::Code).await;
+
+        // qdrant side: enabled type has rows, disabled type has none
+        let email_rows = e
+            .vectors
+            .colbert_rows_of(chunk_id(email_doc, 0))
+            .await
+            .expect("email doc missing colbert rows");
+        let expected = row_budget_for(
+            20,
+            DocType::Email,
+            &MultivecConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(email_rows.len(), expected.min(20));
+        assert!(
+            e.vectors
+                .colbert_rows_of(chunk_id(code_doc, 0))
+                .await
+                .is_none(),
+            "disabled doc type must store no colbert rows"
+        );
+
+        // pg side: colbert_rows column + distribution stats agree
+        let stats = meta.multivec_row_stats().await.unwrap();
+        assert_eq!(stats.chunks_with_rows, 1);
+        assert_eq!(stats.chunks_without_rows, 1);
+        assert_eq!(stats.total_rows, expected.min(20) as i64);
+        let by_type = stats
+            .by_doc_type
+            .iter()
+            .find(|t| t.doc_type == "email")
+            .expect("email breakdown missing");
+        assert_eq!(by_type.chunks_with_rows, 1);
+    }
+
+    /// The index-policy fingerprint lands in runtime_settings on the
+    /// first indexed document — the value boot compares against.
+    #[tokio::test]
+    async fn multivec_fingerprint_persisted_on_index() {
+        let (_t, _pg, _col, e) = engine_mv().await;
+        assert!(e.meta.get_setting(MULTIVEC_FP_KEY).await.unwrap().is_none());
+        index(&e, "/fp.txt", "fingerprint me please").await;
+        let stored = e
+            .meta
+            .get_setting(MULTIVEC_FP_KEY)
+            .await
+            .unwrap()
+            .expect("fingerprint not persisted");
+        let expected = MultivecConfig {
+            enabled: true,
+            ..Default::default()
+        }
+        .index_fingerprint();
+        assert_eq!(stored, expected);
+        // idempotent: a second doc does not change it
+        index(&e, "/fp2.txt", "another document entirely").await;
+        assert_eq!(
+            e.meta.get_setting(MULTIVEC_FP_KEY).await.unwrap().unwrap(),
+            expected
+        );
     }
 }
