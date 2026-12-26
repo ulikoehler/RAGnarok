@@ -110,6 +110,7 @@ block (`commit`, `embedder`, `storage`, `notes`).
 |---|---|---|
 | `v1-pre-redesign.json` | commit `f2f75dffa82fb69ff977db8c5f05bd39168878fe` — sqlite + embedded qdrant-edge, hashing embedder (dense 1024d + sparse + ColBERT 128d MaxSim rescore) | `--target http` (v1 cannot run in-process) |
 | `v2-postgres-dense-only.json` | epic-S end state on `main` — postgres + qdrant server, dense-only (no lexical channel, no multivec rescore — deliberate quality regression, returns in R1/R2) | `--target inprocess` (same path CI uses) |
+| `v2-r12-bm25-sparse.json` | R1.2 — app-side sparse-vector BM25 lexical channel fused at stage-1b (ADR-1 default flavor) | `--target inprocess` |
 
 ### Reproducing a baseline
 
