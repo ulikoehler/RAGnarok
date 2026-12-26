@@ -1,7 +1,9 @@
 # RAGnarök Retrieval Redesign — Ticket Series
 
-**Status:** ACTIVE — implementation-facing tickets live in **GitHub
-issues** (see below). No implementation has started.
+**Status:** ACTIVE — S (storage transition), R0 (measurement harness)
+and R1 (BM25 hybrid, tickets #13–#19) are implemented on `main`;
+R1.8 epic closeout is the remaining ticket. Implementation-facing
+tickets live in **GitHub issues** (see below).
 **Author:** analysis of `main` @ `f2f75df` (v2.0), revised by the
 postgres pivot (`PG0-storage-architecture-decision.md` — decisions
 D1–D6 ratified by the owner).

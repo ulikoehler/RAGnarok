@@ -131,6 +131,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     .await?;
 
     // --- ingestion through the real pipeline ---------------------------------
+    let ingest_start = std::time::Instant::now();
     let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());
     let bp = monitor.controller();
     let pool = InferencePool::new(embedder, 2, 8, bp.clone());
@@ -166,7 +167,8 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     tracing::info!(indexed_mail, "eval: maildir ingested");
     pipeline.run_fs_source(docs_src, cancel.clone()).await;
     let stats = engine.stats().await?;
-    tracing::info!(docs = stats.documents, "eval: ingestion complete");
+    let ingest_ms = ingest_start.elapsed().as_millis() as u64;
+    tracing::info!(docs = stats.documents, ingest_ms, "eval: ingestion complete");
 
     // --- queries ---------------------------------------------------------------
     let mut results = Vec::with_capacity(golden_queries.len());
@@ -223,6 +225,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     if !latency_samples.is_empty() {
         artifact.latency_samples = Some(latency_samples);
     }
+    artifact.ingest_ms = Some(ingest_ms);
     Ok(artifact)
 }
 

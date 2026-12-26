@@ -1,6 +1,7 @@
 # ADR-1 — BM25 implementation for the lexical channel (R1.1 spike)
 
-**Status:** proposed — owner sign-off required before R1.2–R1.8
+**Status:** accepted — implemented as ADR-1 flavor `sparse` (R1.2,
+PR #58); `fulltext` flavor added in R1.3 (#15)
 **Date:** 2026-12-26 · **Spike branch:** `r11/bm25-flavor-spike`
 **Harness:** `ragnarok-eval --target inprocess`, corpusgen `ci` profile
 seed `1386232846` (1500 maildir msgs + 150 fs docs → 1742 docs /

@@ -95,6 +95,10 @@ pub struct RunArtifact {
     /// the single scored pass ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_samples: Option<Vec<f64>>,
+    /// Wall-clock milliseconds the corpus ingestion phase took —
+    /// throughput numerator for epic closeouts (R1.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_ms: Option<u64>,
 }
 
 /// Identity of the system that produced a [`RunArtifact`] — required
@@ -141,6 +145,7 @@ impl RunArtifact {
             queries,
             provenance: None,
             latency_samples: None,
+            ingest_ms: None,
         }
     }
 

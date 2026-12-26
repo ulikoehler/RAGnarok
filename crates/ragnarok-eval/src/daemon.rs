@@ -231,9 +231,11 @@ pub async fn run(opts: DaemonRun) -> Result<RunArtifact> {
         "exclude": [],
         "watch": false,
     });
+    let ingest_start = Instant::now();
     daemon.add_source(MAIL_SOURCE, mail_cfg).await?;
     daemon.add_source(DOCS_SOURCE, docs_cfg).await?;
     daemon.wait_idle(&[MAIL_SOURCE, DOCS_SOURCE]).await?;
+    let ingest_ms = ingest_start.elapsed().as_millis() as u64;
 
     let mut results = Vec::with_capacity(golden_queries.len());
     for q in &golden_queries {
@@ -247,13 +249,15 @@ pub async fn run(opts: DaemonRun) -> Result<RunArtifact> {
         results.push(qr);
     }
 
-    Ok(RunArtifact::assemble(
+    let mut artifact = RunArtifact::assemble(
         opts.label,
         opts.base_url.clone(),
         corpus,
         opts.tuning.to_json(),
         results,
-    ))
+    );
+    artifact.ingest_ms = Some(ingest_ms);
+    Ok(artifact)
 }
 
 /// Daemon hits arrive as document paths only — dedupe by path (one
