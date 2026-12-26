@@ -468,11 +468,16 @@ with the parent (path-prefix cascade in `engine.delete_document`).
 
 ## Retrieval redesign (active)
 
-The v3 storage/retrieval redesign is planned as a GitHub issue series:
+The v3 storage/retrieval redesign is a GitHub issue series:
 epics [#41](https://github.com/ulikoehler/RAGnarok/issues/41)–[#46](https://github.com/ulikoehler/RAGnarok/issues/46)
-with tickets #1–#40 (postgres+qdrant storage transition first, then
-measurement harness, BM25 hybrid, configurable multitoken
-representation, email quote dedup, rollout/migration). Ratified
+with tickets #1–#48. **Done:** epic S (postgres+qdrant storage),
+R0 (measurement harness), R1 (BM25 hybrid — sparse+fulltext flavors,
+weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
+R1-bm25-hybrid.md`). **In progress:** R2 configurable multitoken
+representation — embedder contract v2 is `EmbeddingOutput{dense,
+tokens: Option<TokenEmbeddings>}` gated by `[multivec] enabled`
+(default off; remote backend + enabled is refused at boot).
+Ratified
 decisions in `docs/redesign/PG0-storage-architecture-decision.md`
 (owner locked: compose-first deployment, qdrant server, user-selectable
 BM25 flavors defaulting to sparse-vector, fresh-install-only deployment (no migration tool — no productive v1 instances)). `docs/redesign/README.md` indexes the analysis/design documents

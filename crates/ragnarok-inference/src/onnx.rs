@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
-use ragnarok_core::{EmbeddingTriple, Error, Result};
+use ragnarok_core::{EmbeddingOutput, Error, Result, TokenEmbeddings};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::{Tokenizer, TruncationParams};
@@ -46,6 +46,8 @@ pub struct OnnxEmbedder {
     tokenizer: Tokenizer,
     spec: &'static ModelSpec,
     max_colbert_tokens: usize,
+    /// `[multivec] enabled` — when false, token rows are skipped entirely.
+    multivec: bool,
     onnx_path: PathBuf,
     /// Configured provider string (may be `auto`).
     provider: String,
@@ -114,6 +116,7 @@ impl OnnxEmbedder {
         max_colbert_tokens: usize,
         provider: &str,
         workers: usize,
+        multivec: bool,
     ) -> Result<Arc<Self>> {
         let onnx_path = pick_graph_file(model_dir).ok_or_else(|| {
             Error::Inference(format!("no .onnx model found in {}", model_dir.display()))
@@ -152,6 +155,7 @@ impl OnnxEmbedder {
             tokenizer,
             spec,
             max_colbert_tokens: max_colbert_tokens.max(1),
+            multivec,
             onnx_path,
             provider: provider.to_string(),
             workers: workers.max(1),
@@ -186,18 +190,18 @@ impl OnnxEmbedder {
     /// fed; unknown names get a zero [B,S] i64 tensor.
     fn run_batch(
         &self,
-        items: &[(Vec<i64>, Vec<i64>)],
+        items: &[(Vec<i64>, Vec<i64>, Vec<i64>)],
         cap: usize,
-    ) -> Result<Vec<EmbeddingTriple>> {
+    ) -> Result<Vec<EmbeddingOutput>> {
         let b = items.len();
-        let lens: Vec<usize> = items.iter().map(|(ids, _)| ids.len().min(cap)).collect();
+        let lens: Vec<usize> = items.iter().map(|(ids, _, _)| ids.len().min(cap)).collect();
         let s = lens.iter().copied().max().unwrap_or(0);
         if s == 0 {
             return Err(Error::Inference("empty token sequence".into()));
         }
         let mut ids = vec![0i64; b * s];
         let mut mask = vec![0i64; b * s];
-        for (i, ((ti, tm), n)) in items.iter().zip(lens.iter()).enumerate() {
+        for (i, ((ti, tm, _), n)) in items.iter().zip(lens.iter()).enumerate() {
             ids[i * s..i * s + n].copy_from_slice(&ti[..*n]);
             mask[i * s..i * s + n].copy_from_slice(&tm[..*n]);
         }
@@ -227,9 +231,29 @@ impl OnnxEmbedder {
                 let mask_row = &mask[i * s..i * s + s];
                 let dense = extract_dense(&outputs, i, b, s, mask_row, self.spec)
                     .ok_or_else(|| Error::Inference("no dense output tensor".into()))?;
-                let colbert = extract_colbert(&outputs, i, b, s, n, self.max_colbert_tokens)
+                // token rows only over REAL tokens: attention_mask=1 and
+                // not a special token — the tokenizer's Fixed:128 padding
+                // and [CLS]/[SEP] must not leak into MaxSim rows (R2.2).
+                let tokens = if self.multivec {
+                    let (attn, special) = (&items[i].1, &items[i].2);
+                    let rows = extract_colbert(
+                        &outputs,
+                        ColbertAsk {
+                            i,
+                            batch: b,
+                            seq: s,
+                            len: n,
+                            attn,
+                            special,
+                            max_tokens: self.max_colbert_tokens,
+                        },
+                    )
                     .ok_or_else(|| Error::Inference("no token-level output tensor".into()))?;
-                Ok(EmbeddingTriple { dense, colbert })
+                    Some(TokenEmbeddings { rows })
+                } else {
+                    None
+                };
+                Ok(EmbeddingOutput { dense, tokens })
             })
             .collect()
     }
@@ -245,7 +269,7 @@ impl OnnxEmbedder {
 
     /// Blocking batched forward — called inside `spawn_blocking`.
     /// `query` selects the spec's query vs document prefix.
-    fn forward_batch(&self, texts: &[String], query: bool) -> Result<Vec<EmbeddingTriple>> {
+    fn forward_batch(&self, texts: &[String], query: bool) -> Result<Vec<EmbeddingOutput>> {
         let prefix = if query {
             self.spec.query_prefix
         } else {
@@ -259,10 +283,15 @@ impl OnnxEmbedder {
                 .map_err(|e| Error::Inference(format!("tokenize: {e}")))?;
             let ids: Vec<i64> = enc.get_ids().iter().map(|&x| x as i64).collect();
             let mask: Vec<i64> = enc.get_attention_mask().iter().map(|&x| x as i64).collect();
+            let special: Vec<i64> = enc
+                .get_special_tokens_mask()
+                .iter()
+                .map(|&x| x as i64)
+                .collect();
             if ids.is_empty() {
                 return Err(Error::Inference("empty token sequence".into()));
             }
-            items.push((ids, mask));
+            items.push((ids, mask, special));
         }
 
         let mut cap = *self.seq_cap.lock();
@@ -468,16 +497,35 @@ fn extract_dense(
     None
 }
 
-/// ColBERT token vectors for batch row `i`: the first `n` real tokens of
-/// the token-level output, each resampled to 128 dims.
+/// Where in a batched forward pass to read ColBERT rows from.
+struct ColbertAsk<'a> {
+    /// batch row index
+    i: usize,
+    batch: usize,
+    /// padded sequence length
+    seq: usize,
+    /// real (uncapped-by-padding) token count
+    len: usize,
+    attn: &'a [i64],
+    special: &'a [i64],
+    max_tokens: usize,
+}
+
+/// ColBERT token vectors for batch row `ask.i`: the first `ask.len`
+/// real tokens of the token-level output, each resampled to 128 dims.
 fn extract_colbert(
     outputs: &ort::session::SessionOutputs,
-    i: usize,
-    b: usize,
-    s: usize,
-    n: usize,
-    max_tokens: usize,
+    ask: ColbertAsk<'_>,
 ) -> Option<Vec<Vec<f32>>> {
+    let ColbertAsk {
+        i,
+        batch: b,
+        seq: s,
+        len: n,
+        attn,
+        special,
+        max_tokens,
+    } = ask;
     for name in ["colbert_vecs", "last_hidden_state", "token_embeddings"] {
         if let Some((_, data)) = out_f32(outputs, name) {
             let h = data.len() / (b * s);
@@ -485,11 +533,17 @@ fn extract_colbert(
                 continue;
             }
             let base = i * s * h;
-            return Some(
-                (0..n.min(max_tokens))
-                    .map(|t| resample_row(&data[base + t * h..base + (t + 1) * h]))
-                    .collect(),
-            );
+            // real token positions only: in-attention AND not special
+            // ([CLS]/[SEP]/PAD all carry mask or special flags).
+            let rows = (0..n)
+                .filter(|&t| {
+                    attn.get(t).copied().unwrap_or(0) == 1
+                        && special.get(t).copied().unwrap_or(1) == 0
+                })
+                .take(max_tokens)
+                .map(|t| resample_row(&data[base + t * h..base + (t + 1) * h]))
+                .collect();
+            return Some(rows);
         }
     }
     None
@@ -516,13 +570,13 @@ impl Embedder for OnnxEmbedder {
         Some(self.provider_label())
     }
 
-    async fn embed(&self, text: &str) -> Result<EmbeddingTriple> {
+    async fn embed(&self, text: &str) -> Result<EmbeddingOutput> {
         self.embed_batch(&[text.to_owned()])
             .await
             .map(|mut v| v.swap_remove(0))
     }
 
-    async fn embed_query(&self, text: &str) -> Result<EmbeddingTriple> {
+    async fn embed_query(&self, text: &str) -> Result<EmbeddingOutput> {
         let text = text.to_owned();
         let this = unsafe { &*(self as *const Self) };
         tokio::task::spawn_blocking(move || {
@@ -533,7 +587,7 @@ impl Embedder for OnnxEmbedder {
         .map_err(|e| Error::Inference(format!("blocking join: {e}")))?
     }
 
-    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingTriple>> {
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
         let texts = texts.to_vec();
         let this = unsafe { &*(self as *const Self) };
         tokio::task::spawn_blocking(move || this.forward_batch(&texts, false))

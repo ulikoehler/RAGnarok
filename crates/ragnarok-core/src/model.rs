@@ -163,13 +163,23 @@ pub struct Chunk {
     pub token_count: usize,
 }
 
-/// Triple embedding produced for every chunk (BGE-M3 style).
+/// Token-level embedding rows for late-interaction (MaxSim) retrieval.
+/// One row per selected token; row count is variable (R2.3 owns the
+/// selection/budget policy). Rows are L2-normalized, 128d.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TokenEmbeddings {
+    pub rows: Vec<Vec<f32>>,
+}
+
+/// Embedding produced for every chunk/query (BGE-M3 style, contract v2).
 #[derive(Debug, Clone, Default)]
-pub struct EmbeddingTriple {
+pub struct EmbeddingOutput {
     /// Dense semantic vector, model-dependent dim, L2-normalized.
     pub dense: Vec<f32>,
-    /// Token-level vectors (N x 128, each L2-normalized) for MaxSim late interaction.
-    pub colbert: Vec<Vec<f32>>,
+    /// Token-level rows for MaxSim late interaction — `None` when the
+    /// backend cannot produce them (remote APIs) or `[multivec]
+    /// enabled = false`.
+    pub tokens: Option<TokenEmbeddings>,
 }
 
 /// Configuration of a single crawl source. `Deserialize` is manual so

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ragnarok_core::{EmbeddingTriple, Result};
+use ragnarok_core::{EmbeddingOutput, Result};
 
 /// Produces the embedding representation for a text.
 ///
@@ -21,19 +21,19 @@ pub trait Embedder: Send + Sync {
     }
 
     /// Embed a single document/chunk text.
-    async fn embed(&self, text: &str) -> Result<EmbeddingTriple>;
+    async fn embed(&self, text: &str) -> Result<EmbeddingOutput>;
 
     /// Embed a search query. Identical to [`Embedder::embed`] except for
     /// models trained with role prefixes (E5 `query:`/`passage:`, BGE-en
     /// instruction) — those prepend the query prefix here and the
     /// document prefix in `embed`/`embed_batch`.
-    async fn embed_query(&self, text: &str) -> Result<EmbeddingTriple> {
+    async fn embed_query(&self, text: &str) -> Result<EmbeddingOutput> {
         self.embed(text).await
     }
 
     /// Embed a batch. Default implementation is sequential; backends with
     /// real batching (ONNX) should override.
-    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingTriple>> {
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
         let mut out = Vec::with_capacity(texts.len());
         for t in texts {
             out.push(self.embed(t).await?);

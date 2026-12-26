@@ -2,7 +2,7 @@ use crate::embedder::Embedder;
 use crate::tokenizer::{splitmix64, token_id, token_seed, Tokenizer};
 use crate::{COLBERT_DIM, DENSE_DIM};
 use async_trait::async_trait;
-use ragnarok_core::EmbeddingTriple;
+use ragnarok_core::{EmbeddingOutput, TokenEmbeddings};
 
 const DENSE_DOMAIN: u64 = 0x64_65_6e_73_65; // "dense"
 const COLBERT_DOMAIN: u64 = 0x63_6f_6c_62_65_72_74; // "colbert"
@@ -17,15 +17,19 @@ const COLBERT_DOMAIN: u64 = 0x63_6f_6c_62_65_72_74; // "colbert"
 /// without a multi-GB model download.
 pub struct HashingEmbedder {
     tokenizer: Tokenizer,
-    /// Cap on ColBERT token vectors per text.
+    /// Cap on token vectors per text.
     max_colbert_tokens: usize,
+    /// `[multivec] enabled` — when false, `tokens` is `None` and no
+    /// per-token vectors are produced.
+    multivec: bool,
 }
 
 impl HashingEmbedder {
-    pub fn new(max_colbert_tokens: usize) -> Self {
+    pub fn new(max_colbert_tokens: usize, multivec: bool) -> Self {
         HashingEmbedder {
             tokenizer: Tokenizer::new(),
             max_colbert_tokens: max_colbert_tokens.max(1),
+            multivec,
         }
     }
 
@@ -52,7 +56,7 @@ fn l2_normalize(v: &mut [f32]) {
 
 impl Default for HashingEmbedder {
     fn default() -> Self {
-        Self::new(64)
+        Self::new(64, true)
     }
 }
 
@@ -62,13 +66,15 @@ impl Embedder for HashingEmbedder {
         "hashing"
     }
 
-    async fn embed(&self, text: &str) -> ragnarok_core::Result<EmbeddingTriple> {
+    async fn embed(&self, text: &str) -> ragnarok_core::Result<EmbeddingOutput> {
         let tokens = self.tokenizer.token_strings(text);
         if tokens.is_empty() {
             // Keep the contract: return zero-ish but well-formed vectors.
-            return Ok(EmbeddingTriple {
+            return Ok(EmbeddingOutput {
                 dense: vec![0.0; DENSE_DIM],
-                colbert: vec![vec![0.0; COLBERT_DIM]],
+                tokens: self.multivec.then(|| TokenEmbeddings {
+                    rows: vec![vec![0.0; COLBERT_DIM]],
+                }),
             });
         }
 
@@ -95,20 +101,29 @@ impl Embedder for HashingEmbedder {
         dense.iter_mut().for_each(|x| *x /= scale);
         l2_normalize(&mut dense);
 
-        // colbert: one contextualized vector per token (position salted),
-        // capped at max_colbert_tokens.
-        let colbert = tokens
-            .iter()
-            .take(self.max_colbert_tokens)
-            .enumerate()
-            .map(|(pos, t)| {
-                let mut v = Self::basis_vector(t, COLBERT_DIM, COLBERT_DOMAIN, pos as u64);
-                l2_normalize(&mut v);
-                v
-            })
-            .collect();
+        // token rows: one deterministic pseudo-vector per token
+        // (position salted), capped at max_colbert_tokens. These are
+        // structurally correct but semantically meaningless — plumbing
+        // tests only; quality paths never run on the hashing embedder.
+        let rows = if self.multivec {
+            tokens
+                .iter()
+                .take(self.max_colbert_tokens)
+                .enumerate()
+                .map(|(pos, t)| {
+                    let mut v = Self::basis_vector(t, COLBERT_DIM, COLBERT_DOMAIN, pos as u64);
+                    l2_normalize(&mut v);
+                    v
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        Ok(EmbeddingTriple { dense, colbert })
+        Ok(EmbeddingOutput {
+            dense,
+            tokens: self.multivec.then_some(TokenEmbeddings { rows }),
+        })
     }
 }
 
@@ -130,8 +145,8 @@ mod tests {
         assert_eq!(t.dense.len(), DENSE_DIM);
         let norm: f32 = t.dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-        assert_eq!(t.colbert.len(), 9);
-        for row in &t.colbert {
+        assert_eq!(t.tokens.as_ref().unwrap().rows.len(), 9);
+        for row in &t.tokens.as_ref().unwrap().rows {
             assert_eq!(row.len(), COLBERT_DIM);
             let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((n - 1.0).abs() < 1e-5);
@@ -144,7 +159,7 @@ mod tests {
         let a = e.embed("ragnarok test").await.unwrap();
         let b = e.embed("ragnarok test").await.unwrap();
         assert_eq!(a.dense, b.dense);
-        assert_eq!(a.colbert, b.colbert);
+        assert_eq!(a.tokens, b.tokens);
     }
 
     #[tokio::test]
@@ -163,17 +178,17 @@ mod tests {
         let e = HashingEmbedder::default();
         let t = e.embed("   ").await.unwrap();
         assert_eq!(t.dense.len(), DENSE_DIM);
-        assert_eq!(t.colbert[0].len(), COLBERT_DIM);
+        assert_eq!(t.tokens.as_ref().unwrap().rows[0].len(), COLBERT_DIM);
     }
 
     #[tokio::test]
     async fn colbert_cap() {
-        let e = HashingEmbedder::new(4);
+        let e = HashingEmbedder::new(4, true);
         let t = e
             .embed("one two three four five six seven eight")
             .await
             .unwrap();
-        assert_eq!(t.colbert.len(), 4);
+        assert_eq!(t.tokens.as_ref().unwrap().rows.len(), 4);
     }
 
     #[tokio::test]
@@ -183,5 +198,25 @@ mod tests {
         let batch = e.embed_batch(&texts).await.unwrap();
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].dense, e.embed("alpha").await.unwrap().dense);
+        assert_eq!(batch[0].tokens, e.embed("alpha").await.unwrap().tokens);
+    }
+
+    #[tokio::test]
+    async fn multivec_off_skips_token_rows() {
+        let e = HashingEmbedder::new(64, false);
+        let t = e.embed("some text with tokens").await.unwrap();
+        assert!(t.tokens.is_none(), "multivec disabled → no token rows");
+        assert!(!t.dense.is_empty(), "dense still produced");
+    }
+
+    #[tokio::test]
+    async fn multivec_on_row_count_matches_tokens() {
+        let e = HashingEmbedder::new(64, true);
+        let t = e.embed("one two three").await.unwrap();
+        let rows = &t.tokens.as_ref().unwrap().rows;
+        assert_eq!(rows.len(), 3, "one row per token");
+        for row in rows {
+            assert_eq!(row.len(), COLBERT_DIM);
+        }
     }
 }

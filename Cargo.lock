@@ -3249,6 +3249,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "r21-harness"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ort",
+ "ragnarok-core",
+ "ragnarok-corpusgen",
+ "ragnarok-crawler",
+ "ragnarok-inference",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ragnarok"
 version = "2.0.0"
 dependencies = [

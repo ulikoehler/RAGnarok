@@ -15,8 +15,22 @@ pub struct RagnarokConfig {
     pub inference: InferenceConfig,
     pub storage: StorageConfig,
     pub retrieval: RetrievalConfig,
+    pub multivec: MultivecConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
+}
+
+/// Multi-token (late-interaction) representation settings (`[multivec]`,
+/// epic R2). `enabled` is the master switch: when false, embedders skip
+/// token-row computation entirely (real savings — the ONNX forward pass
+/// still runs for dense, but row extraction is skipped) and remote
+/// backends are unaffected. Opt-in until R2.4/R2.5 land the storage and
+/// rescore paths; `enabled = true` + a remote embedder is refused at
+/// boot (remote APIs return dense only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MultivecConfig {
+    pub enabled: bool,
 }
 
 /// External storage backends. `[storage.postgres]` is REQUIRED —
@@ -299,6 +313,7 @@ impl Default for RagnarokConfig {
             inference: InferenceConfig::default(),
             storage: StorageConfig::default(),
             retrieval: RetrievalConfig::default(),
+            multivec: MultivecConfig::default(),
             sources: Vec::new(),
         }
     }

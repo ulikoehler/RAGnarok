@@ -33,7 +33,7 @@ use qdrant_client::qdrant::{
 use qdrant_client::{Qdrant, QdrantError};
 use ragnarok_core::config::{Bm25Config, Bm25Flavor};
 use ragnarok_core::scope::Permitted;
-use ragnarok_core::{ChunkId, EmbeddingTriple, Error, Result};
+use ragnarok_core::{ChunkId, EmbeddingOutput, Error, Result};
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -213,7 +213,7 @@ pub struct CollectionStats {
 pub struct ChunkVector<'a> {
     pub id: ChunkId,
     pub doc_id: &'a str,
-    pub triple: &'a EmbeddingTriple,
+    pub triple: &'a EmbeddingOutput,
     /// `(index, weight)` sparse pairs from [`crate::bm25::doc_vector`].
     pub bm25: &'a [(u32, f32)],
     /// Chunk text duplicated into the payload — only set under the
@@ -532,17 +532,17 @@ impl VectorEngine {
     /// Insert or replace the dense vector of one chunk. `doc_id` goes
     /// into the point payload so scoped searches can push a `match_any`
     /// filter into the traversal. The signature still receives the full
-    /// [`EmbeddingTriple`] during the transition — only `.dense` is
+    /// [`EmbeddingOutput`] during the transition — only `.dense` is
     /// stored.
     // TODO(R2): store the multivector representation once epic R2 lands.
-    pub async fn upsert(&self, id: ChunkId, doc_id: &str, triple: &EmbeddingTriple) -> Result<()> {
+    pub async fn upsert(&self, id: ChunkId, doc_id: &str, triple: &EmbeddingOutput) -> Result<()> {
         self.upsert_batch(&[(id, doc_id, triple)]).await
     }
 
     /// Batched [`upsert`](Self::upsert) — one `upsert_points` call per
     /// invocation (chunked server-side for large docs).
     // TODO(R2): store the multivector representation once epic R2 lands.
-    pub async fn upsert_batch(&self, items: &[(ChunkId, &str, &EmbeddingTriple)]) -> Result<()> {
+    pub async fn upsert_batch(&self, items: &[(ChunkId, &str, &EmbeddingOutput)]) -> Result<()> {
         let owned: Vec<ChunkVector<'_>> = items
             .iter()
             .map(|(id, doc_id, t)| ChunkVector {
@@ -866,7 +866,7 @@ impl VectorEngine {
 mod tests {
     use super::*;
 
-    fn triple(seed: f32) -> EmbeddingTriple {
+    fn triple(seed: f32) -> EmbeddingOutput {
         let mut dense = vec![0.0f32; 1024];
         for (i, d) in dense.iter_mut().enumerate() {
             *d = ((i as f32 * 0.37) + seed).sin();
@@ -879,9 +879,9 @@ mod tests {
         }
         let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
         row.iter_mut().for_each(|x| *x /= n);
-        EmbeddingTriple {
+        EmbeddingOutput {
             dense,
-            colbert: vec![row],
+            tokens: Some(ragnarok_core::TokenEmbeddings { rows: vec![row] }),
         }
     }
 

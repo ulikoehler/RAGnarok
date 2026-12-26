@@ -156,6 +156,27 @@ A channel that errors at query time degrades to the surviving channels
 with a warning in the log — the search still answers (same fallback
 philosophy as the rerank stage).
 
+### Multi-token representation (`[multivec]`)
+
+```toml
+[multivec]
+enabled = false   # default: off — opt-in until R2.4/R2.5 land storage+rescore
+```
+
+When enabled, embedders produce per-token embedding rows
+(`EmbeddingOutput.tokens`, contract v2 — R2.2) alongside the dense
+vector: the ONNX backend extracts real (non-special, non-pad) token
+rows from hidden states, capped at `inference.max_colbert_tokens`;
+the hashing embedder produces deterministic pseudo-rows for tests.
+With `enabled = false` the row extraction is skipped entirely —
+that is the cost saving the switch exists for.
+
+`enabled = true` + `inference.backend = "remote"` is **refused at
+boot**: remote embedding APIs return dense vectors only, so token
+rows cannot be produced. Dense+BM25 hybrid retrieval is unaffected
+either way. Token rows are not yet stored or scored — that lands in
+R2.4/R2.5 (see `docs/redesign/spikes/R2.1-multivec-platform.md`).
+
 ## Boot validation
 
 Before serving, the daemon:

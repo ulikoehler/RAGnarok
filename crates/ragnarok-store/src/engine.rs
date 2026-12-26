@@ -8,7 +8,7 @@ use qdrant_client::qdrant::Filter;
 use ragnarok_core::config::{Bm25Flavor, QdrantConfig, RetrievalConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
-    Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingTriple, Result, SearchHit, SearchRequest,
+    Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingOutput, Result, SearchHit, SearchRequest,
 };
 use ragnarok_inference::Embedder;
 use serde::Serialize;
@@ -400,7 +400,7 @@ impl SearchEngine {
         &self,
         record: &DocumentRecord,
         chunks: &[Chunk],
-        triples: &[EmbeddingTriple],
+        triples: &[EmbeddingOutput],
     ) -> Result<()> {
         if chunks.len() != triples.len() {
             return Err(ragnarok_core::Error::Internal(format!(
@@ -730,7 +730,7 @@ impl SearchEngine {
         // empty score map makes every candidate score 0, i.e. the fused
         // RRF order passes through scaled by (1 - colbert_weight).
         // TODO(R2): restore `colbert_scores` retrieval here.
-        let _ = &q.colbert;
+        let _ = &q.tokens;
         let colbert_map: std::collections::HashMap<ChunkId, f32> = std::collections::HashMap::new();
         let mut rescored: Vec<(ScoredPoint, f32)> = fused
             .iter()
@@ -1943,7 +1943,7 @@ mod bm25_refresh_tests {
         fn dense_dim(&self) -> usize {
             1024
         }
-        async fn embed(&self, text: &str) -> Result<EmbeddingTriple> {
+        async fn embed(&self, text: &str) -> Result<EmbeddingOutput> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.embed(text).await
         }

@@ -44,7 +44,7 @@ async fn main() -> ragnarok_core::Result<()> {
             .await?;
     }
 
-    let emb = OnnxEmbedder::load(&model_dir, spec, max_tok, "cpu", 2)?;
+    let emb = OnnxEmbedder::load(&model_dir, spec, max_tok, "cpu", 2, true)?;
 
     let file = std::fs::File::open(&texts_path)?;
     let mut ids = Vec::new();
@@ -65,7 +65,7 @@ async fn main() -> ragnarok_core::Result<()> {
         let t = emb.embed(text).await?;
         serde_json::to_writer(
             &mut w,
-            &serde_json::json!({"id": ids[i], "dense": t.dense, "colbert": t.colbert}),
+            &serde_json::json!({"id": ids[i], "dense": t.dense, "colbert": t.tokens.map(|t| t.rows).unwrap_or_default()}),
         )
         .expect("serialize embedding");
         w.write_all(b"\n")?;

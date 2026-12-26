@@ -379,6 +379,17 @@ async fn open_metadata(cfg: &RagnarokConfig) -> Result<Arc<ragnarok_store::Metad
     ))
 }
 
+/// `[multivec] enabled` requires token rows — remote APIs return dense
+/// only, so the combination is refused loudly at boot (R2.2).
+fn check_multivec_backend(backend: InferenceBackend, multivec_enabled: bool) -> Result<()> {
+    if multivec_enabled && backend == InferenceBackend::Remote {
+        anyhow::bail!(
+            "multivec.enabled requires a local embedder (onnx/hashing) —              remote APIs return dense vectors only, so token rows cannot              be produced. Disable [multivec] or switch inference.backend."
+        );
+    }
+    Ok(())
+}
+
 /// Build the embedder for the resolved backend — provisioning the ONNX
 /// model first when it is missing and `auto_provision` allows.
 async fn build_embedder(
@@ -390,8 +401,12 @@ async fn build_embedder(
     events: &broadcast::Sender<ragnarok_core::TelemetryEvent>,
     cancel: CancellationToken,
 ) -> Result<Arc<dyn Embedder>> {
+    check_multivec_backend(backend, cfg.multivec.enabled)?;
     match backend {
-        InferenceBackend::Hashing => Ok(Arc::new(HashingEmbedder::default())),
+        InferenceBackend::Hashing => Ok(Arc::new(HashingEmbedder::new(
+            cfg.inference.max_colbert_tokens,
+            cfg.multivec.enabled,
+        ))),
         #[cfg(feature = "onnx")]
         InferenceBackend::Onnx => {
             if !ragnarok_inference::Provisioner::ready_in(provisioner.dir()) {
@@ -443,6 +458,7 @@ async fn build_embedder(
                 cfg.inference.max_colbert_tokens,
                 &provider,
                 cfg.inference.workers,
+                cfg.multivec.enabled,
             )?;
             if let Some(reason) = remembered_death {
                 emb.note_gpu_dead(reason);
@@ -1069,7 +1085,7 @@ async fn benchmark(
 
     // deterministic hashing embedder as a baseline — no model files
     // needed, shows what the ONNX stage actually costs
-    let hashing: Arc<dyn Embedder> = Arc::new(HashingEmbedder::default());
+    let hashing: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(64, false));
     if filter.is_empty() || filter.iter().any(|f| f == "hashing") {
         let (done, secs, err) = bench_one(&*hashing, &chunks, bs, min_secs).await;
         print_report(&Report {
@@ -1208,6 +1224,7 @@ async fn benchmark(
                 cfg.inference.max_colbert_tokens,
                 &eff_provider,
                 1, // single session → all intra-op threads, no pool contention
+                cfg.multivec.enabled,
             ) {
                 Ok(e) => e,
                 Err(e) => {
@@ -1822,5 +1839,31 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ragnarok_core::InferenceBackend;
+
+    #[test]
+    fn multivec_remote_refused() {
+        let err = check_multivec_backend(InferenceBackend::Remote, true)
+            .expect_err("remote + multivec must fail");
+        assert!(err.to_string().contains("multivec.enabled"), "{err}");
+    }
+
+    #[test]
+    fn multivec_local_ok() {
+        for b in [
+            InferenceBackend::Hashing,
+            InferenceBackend::Onnx,
+            InferenceBackend::Auto,
+        ] {
+            check_multivec_backend(b, true).expect("local backends allow multivec");
+        }
+        check_multivec_backend(InferenceBackend::Remote, false)
+            .expect("remote without multivec is fine");
     }
 }

@@ -1,5 +1,5 @@
 use crate::embedder::Embedder;
-use ragnarok_core::{EmbeddingTriple, Error, Result};
+use ragnarok_core::{EmbeddingOutput, Error, Result};
 use ragnarok_resource::BackpressureController;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Job {
     text: String,
-    respond: oneshot::Sender<Result<EmbeddingTriple>>,
+    respond: oneshot::Sender<Result<EmbeddingOutput>>,
 }
 
 /// Concurrent embedding service: callers submit texts over an mpsc queue,
@@ -79,7 +79,7 @@ impl InferencePool {
     }
 
     /// Queue one text for embedding.
-    pub async fn embed(&self, text: impl Into<String>) -> Result<EmbeddingTriple> {
+    pub async fn embed(&self, text: impl Into<String>) -> Result<EmbeddingOutput> {
         let (rtx, rrx) = oneshot::channel();
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
         if self
@@ -101,7 +101,7 @@ impl InferencePool {
     }
 
     /// Convenience batch API preserving order.
-    pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingTriple>> {
+    pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
         let mut futs = Vec::with_capacity(texts.len());
         for t in texts {
             futs.push(self.embed(t.clone()));

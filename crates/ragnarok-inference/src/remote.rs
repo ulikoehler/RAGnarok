@@ -1,7 +1,6 @@
 use crate::embedder::Embedder;
-use crate::hashing::HashingEmbedder;
 use async_trait::async_trait;
-use ragnarok_core::{EmbeddingTriple, Error, Result};
+use ragnarok_core::{EmbeddingOutput, Error, Result};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,13 +15,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ollama, LM Studio, vLLM and friends. **Document text leaves the
 /// machine** unless the URL points at a local server.
 ///
-/// Remote APIs only return dense vectors, so the [`Embedder`]
-/// contract's other two channels come from a local
-/// [`HashingEmbedder`]: `sparse` keeps lexical/RRF retrieval intact
-/// (real term matching, not noise) and `colbert` keeps the multi-vector
-/// schema populated — its hashed rows contribute near-constant MaxSim
-/// scores across candidates, so the remote dense score dominates the
-/// rescore without a special-cased search path.
+/// Remote APIs only return dense vectors — `tokens` is always `None`.
+/// Multivec (late-interaction) is an onnx-local feature: `[multivec]
+/// enabled = true` combined with `backend = "remote"` is refused at
+/// boot (R2.2). Dense+BM25 hybrid retrieval is unaffected.
 ///
 /// `dense_dim` is learned from a warmup probe at construction (and
 /// checked against `dimensions` when configured), so the vector store
@@ -45,7 +41,6 @@ pub struct RemoteEmbedder {
     /// prefers it when set, so index-time embeds are validated against
     /// the real provider output.
     learned_dim: AtomicUsize,
-    hashing: HashingEmbedder,
     name: &'static str,
     host_label: &'static str,
 }
@@ -79,7 +74,7 @@ impl RemoteEmbedder {
         dimensions: Option<usize>,
         query_prefix: Option<&str>,
         document_prefix: Option<&str>,
-        max_colbert_tokens: usize,
+        _max_colbert_tokens: usize,
     ) -> Result<Self> {
         let model = model.trim();
         if model.is_empty() {
@@ -115,7 +110,6 @@ impl RemoteEmbedder {
             query_prefix: query_prefix.unwrap_or_default().to_owned(),
             document_prefix: document_prefix.unwrap_or_default().to_owned(),
             learned_dim: AtomicUsize::new(0),
-            hashing: HashingEmbedder::new(max_colbert_tokens),
             name: Box::leak(format!("remote:{model}").into_boxed_str()),
             host_label: Box::leak(
                 format!("remote:{}", host.host_str().unwrap_or("api")).into_boxed_str(),
@@ -249,17 +243,18 @@ impl RemoteEmbedder {
         Ok(rows)
     }
 
-    /// Remote dense + hashing side-channels → one triple per input.
-    async fn embed_prefixed(&self, texts: &[String]) -> Result<Vec<EmbeddingTriple>> {
+    /// Remote APIs return dense only — `tokens` stays `None` (R2.2:
+    /// multivec is an onnx-local feature; `[multivec] enabled` +
+    /// backend=remote is refused at boot).
+    async fn embed_prefixed(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
         let rows = self.request(texts).await?;
         let mut out = Vec::with_capacity(rows.len());
-        for (row, raw) in rows.into_iter().zip(texts.iter()) {
+        for row in rows {
             let mut dense = row.embedding;
             l2_normalize(&mut dense);
-            let side = self.hashing.embed(raw).await?;
-            out.push(EmbeddingTriple {
+            out.push(EmbeddingOutput {
                 dense,
-                colbert: side.colbert,
+                tokens: None,
             });
         }
         Ok(out)
@@ -279,21 +274,21 @@ impl Embedder for RemoteEmbedder {
             .unwrap_or(0)
     }
 
-    async fn embed(&self, text: &str) -> Result<EmbeddingTriple> {
+    async fn embed(&self, text: &str) -> Result<EmbeddingOutput> {
         let mut out = self
             .embed_prefixed(&[format!("{}{text}", self.document_prefix)])
             .await?;
         Ok(out.remove(0))
     }
 
-    async fn embed_query(&self, text: &str) -> Result<EmbeddingTriple> {
+    async fn embed_query(&self, text: &str) -> Result<EmbeddingOutput> {
         let mut out = self
             .embed_prefixed(&[format!("{}{text}", self.query_prefix)])
             .await?;
         Ok(out.remove(0))
     }
 
-    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingTriple>> {
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<EmbeddingOutput>> {
         let prefixed: Vec<String> = texts
             .iter()
             .map(|t| format!("{}{t}", self.document_prefix))
@@ -368,7 +363,11 @@ mod tests {
         let mut data: Vec<serde_json::Value> = input
             .iter()
             .enumerate()
-            .map(|(i, _)| serde_json::json!({"index": i, "embedding": vec![0.1_f32; dim]}))
+            .map(|(i, _)| {
+                serde_json::json!({"index": i, "embedding": (0..dim)
+                    .map(|j| 0.1 + ((i * dim + j) % 7) as f32 * 0.01)
+                    .collect::<Vec<f32>>()})
+            })
             .collect();
         if shuffled {
             data.reverse();
@@ -388,7 +387,7 @@ mod tests {
         assert_eq!(t.dense.len(), 3);
         let n: f32 = t.dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 1e-5, "dense must be L2-normalized");
-        assert!(!t.colbert.is_empty(), "colbert side-channel populated");
+        assert!(t.tokens.is_none(), "remote returns dense only");
     }
 
     #[tokio::test]
@@ -402,9 +401,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.len(), 2);
-        // the hashing side-channel produces ColBERT rows — if the
-        // response rows had stayed reversed the pairs would be swapped
-        assert_ne!(out[0].colbert, out[1].colbert);
+        // rows must not be swapped — compare dense vectors instead
+        assert_ne!(out[0].dense, out[1].dense);
     }
 
     #[tokio::test]
