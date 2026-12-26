@@ -70,11 +70,12 @@ them in an embedded vector engine with SQLite metadata; serves a REST
   **Privacy boundary**: remote means document text leaves the machine —
   the UI warns explicitly; point `remote_url` at a local server to keep
   embeddings on-device.
-- `crates/ragnarok-store` — `VectorEngine` wrapping a `qdrant-edge`
-  `EdgeShard` (dense {model dim} HNSW + int8 quant pinned, `colbert` 128d
-  multi-vector MaxSim with m=0 on-disk, `lexical` sparse on-disk;
-  WAL-durable, memmap-backed) + `MetadataStore` (SQLite) +
-  `SearchEngine` (RRF hybrid → batched MaxSim rescore)
+- `crates/ragnarok-store` — `VectorEngine` over a **Qdrant server**
+  (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
+  quant pinned, `doc_id` keyword payload index; dense-only bridge —
+  colbert multivector returns in R2, lexical sparse retired in R1.5) +
+  `MetadataStore` (SQLite or postgres via `[storage.postgres]`) +
+  `SearchEngine` (RRF hybrid dense+FTS5; MaxSim rescore disabled until R2)
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
@@ -282,6 +283,11 @@ cd crates/ragnarok-ui/frontend && npx ng test --watch=false
 # spawns its own daemon on :7980 with a throwaway data dir)
 cd crates/ragnarok-ui/frontend && npx playwright test
 # PW_CHROME_PATH=/usr/bin/chromium overrides the Chrome binary
+
+# compose stack (postgres+qdrant+ragnarok) / deps-only for local dev
+# (see docs/deployment.md)
+docker compose up -d --build
+docker compose -f docker-compose.yml -f compose.dev.yml up -d postgres qdrant
 ```
 
 ## CLI
@@ -343,9 +349,11 @@ or `crawl = true` fail at load instead of being silently ignored.
   viewer overlay works on scans. Subprocesses get `timeout_secs` and are
   killed on overrun; `max_pages` caps scan rasterization. Set
   `enabled=false` to disable (images then land in `Unsupported`).
-- The edge shard's WAL is **single-writer**: only one `VectorEngine` may
-  have a given `data/vectorstore` dir open at a time — drop the old
-  instance before reopening.
+- The qdrant server is a hard dependency since S5: `[storage.qdrant]`
+  (`url` gRPC endpoint, default `http://127.0.0.1:6334`, env override
+  `RAGNAROK_QDRANT_URL`; `collection`, default `chunks`). `VectorEngine::open`
+  creates the collection when absent and refuses a dense-dim mismatch —
+  same "reindex required" contract as the `vector_dim` metadata check.
 - The LLM API key in `chat_settings` is server-side only: GET responses
   return a `…last4` mask, an empty `apiKey` on PUT keeps the stored one.
 - Every API surface enforces scope: `/search`, document stream, chat agent
@@ -402,3 +410,16 @@ top-level docs (unchanged content hash → skip). Depth cap is 1 (a
 extension picks the DocType; unsupported members skip individually.
 Children carry `metadata.parent`/`container`/`attachment_idx` and die
 with the parent (path-prefix cascade in `engine.delete_document`).
+
+## Retrieval redesign (active)
+
+The v3 storage/retrieval redesign is planned as a GitHub issue series:
+epics [#41](https://github.com/ulikoehler/RAGnarok/issues/41)–[#46](https://github.com/ulikoehler/RAGnarok/issues/46)
+with tickets #1–#40 (postgres+qdrant storage transition first, then
+measurement harness, BM25 hybrid, configurable multitoken
+representation, email quote dedup, rollout/migration). Ratified
+decisions in `docs/redesign/PG0-storage-architecture-decision.md`
+(owner locked: compose-first deployment, qdrant server, user-selectable
+BM25 flavors defaulting to sparse-vector, fresh-install-only deployment (no migration tool — no productive v1 instances)). `docs/redesign/README.md` indexes the analysis/design documents
+— read it plus the relevant epic before touching `ragnarok-store`, the
+embedder contract, or the email parser.

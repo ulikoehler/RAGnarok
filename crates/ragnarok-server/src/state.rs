@@ -135,16 +135,20 @@ impl AppState {
     }
 
     /// Compose the current `SystemStats` snapshot.
-    pub fn stats(&self) -> SystemStats {
+    pub async fn stats(&self) -> SystemStats {
         let t = self.monitor.latest();
         let bp = self.monitor.controller();
-        let est = self.engine.stats().unwrap_or(ragnarok_store::EngineStats {
-            documents: 0,
-            chunks: 0,
-            dense_points: 0,
-            sparse_docs: 0,
-            colbert_docs: 0,
-        });
+        let est = self
+            .engine
+            .stats()
+            .await
+            .unwrap_or(ragnarok_store::EngineStats {
+                documents: 0,
+                chunks: 0,
+                dense_points: 0,
+                sparse_docs: 0,
+                colbert_docs: 0,
+            });
         SystemStats {
             ram_total_bytes: t.total_ram,
             ram_available_bytes: t.available_ram,
@@ -163,7 +167,7 @@ impl AppState {
     }
 
     /// Registered sources joined with their live sync state.
-    pub fn sources_with_state(&self) -> Vec<SourceWithState> {
+    pub async fn sources_with_state(&self) -> Vec<SourceWithState> {
         let states: std::collections::HashMap<_, _> = self
             .pipeline
             .states()
@@ -173,6 +177,7 @@ impl AppState {
         self.engine
             .meta
             .list_sources()
+            .await
             .unwrap_or_default()
             .into_iter()
             .map(|s| {

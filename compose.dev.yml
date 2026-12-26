@@ -1,0 +1,20 @@
+# Dev override — exposes postgres/qdrant on localhost so a locally built
+# daemon (`cargo run -- serve`) can use the containerized dependencies:
+#
+#   docker compose -f docker-compose.yml -f compose.dev.yml up -d postgres qdrant
+#   RAGNAROK_PG_URL=postgres://ragnarok:ragnarok-dev@127.0.0.1:5432/ragnarok \
+#   RAGNAROK_QDRANT_URL=http://127.0.0.1:6334 \
+#   cargo run -- serve --data-dir ./data
+#
+# Bind is loopback-only on purpose: these are the public dev credentials
+# from docker-compose.yml — never expose them beyond your machine.
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  qdrant:
+    ports:
+      - "127.0.0.1:6333:6333" # REST (dashboard/healthz)
+      - "127.0.0.1:6334:6334" # gRPC (what the daemon uses)

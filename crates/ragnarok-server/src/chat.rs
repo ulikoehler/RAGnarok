@@ -135,12 +135,13 @@ fn ts(unix: i64) -> String {
 /// 404 unless the thread exists and belongs to the caller — admins see
 /// everything, legacy threads (empty owner) stay shared. We deliberately
 /// return the same "not found" for foreign threads so ids don't leak.
-fn own_thread(st: &ChatState, tid: &str, auth: &SessionAuth) -> Result<(), Response> {
+async fn own_thread(st: &ChatState, tid: &str, auth: &SessionAuth) -> Result<(), Response> {
     let owner = st
         .app
         .engine
         .meta
         .chat_thread_user(tid)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     match owner {
         Some(o) if o.is_empty() || o == auth.0.id || auth.is_admin() => Ok(()),
@@ -157,12 +158,17 @@ fn own_thread(st: &ChatState, tid: &str, auth: &SessionAuth) -> Result<(), Respo
 /// thread must not inject unrestricted results into that user's
 /// transcript. Resolved at claim time so a mid-run grant change takes
 /// effect on the next `/messages` or `/continue`.
-fn thread_perm(st: &ChatState, tid: &str, auth: &SessionAuth) -> ragnarok_core::scope::Permitted {
+async fn thread_perm(
+    st: &ChatState,
+    tid: &str,
+    auth: &SessionAuth,
+) -> ragnarok_core::scope::Permitted {
     let owner = st
         .app
         .engine
         .meta
         .chat_thread_user(tid)
+        .await
         .ok()
         .flatten()
         .unwrap_or_default();
@@ -175,6 +181,7 @@ fn thread_perm(st: &ChatState, tid: &str, auth: &SessionAuth) -> ragnarok_core::
             .engine
             .meta
             .user_by_id(&owner)
+            .await
             .ok()
             .flatten()
             .map(|u| u.role)
@@ -186,6 +193,7 @@ fn thread_perm(st: &ChatState, tid: &str, auth: &SessionAuth) -> ragnarok_core::
         .engine
         .meta
         .effective_scope(&uid, is_admin, None)
+        .await
         .unwrap_or_else(|_| ragnarok_core::scope::Permitted::all());
     // An API-key-bound scope narrows the caller too — the token defines
     // what this principal may ever see, regardless of thread ownership.
@@ -193,7 +201,9 @@ fn thread_perm(st: &ChatState, tid: &str, auth: &SessionAuth) -> ragnarok_core::
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Ok(f) = ragnarok_core::scope::ScopeFilter::from_value(&v) {
                 if !f.is_unrestricted() {
-                    if let Ok(extra) = ragnarok_store::resolve_permitted(&st.app.engine.meta, &f) {
+                    if let Ok(extra) =
+                        ragnarok_store::resolve_permitted(&st.app.engine.meta, &f).await
+                    {
                         perm = perm.combine(&extra);
                     }
                 }
@@ -270,6 +280,7 @@ async fn list_threads(
         .engine
         .meta
         .chat_threads(&q.q.unwrap_or_default(), uid)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     let threads: Vec<ThreadDto> = rows
         .into_iter()
@@ -299,13 +310,15 @@ async fn create_thread(
         .engine
         .meta
         .chat_create_thread(&id, req.title.as_deref().unwrap_or(""), &auth.0.id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     if req.model.is_some() || req.reasoning_effort.is_some() {
-        let _ = st.app.engine.meta.chat_update_thread_model(
-            &id,
-            req.model.as_deref(),
-            req.reasoning_effort.as_deref(),
-        );
+        let _ = st
+            .app
+            .engine
+            .meta
+            .chat_update_thread_model(&id, req.model.as_deref(), req.reasoning_effort.as_deref())
+            .await;
     }
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
@@ -315,12 +328,13 @@ async fn get_thread(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let Some((title, running, awaiting, model, effort, live_state, todos)) = st
         .app
         .engine
         .meta
         .chat_thread_row(&id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?
     else {
         return Err(err(
@@ -346,7 +360,7 @@ async fn update_thread_model(
     Path(id): Path<String>,
     Json(req): Json<PatchThread>,
 ) -> Result<Json<Value>, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     st.app
         .engine
         .meta
@@ -355,9 +369,10 @@ async fn update_thread_model(
             req.model.as_ref().map(|o| o.as_deref()),
             req.reasoning_effort.as_ref().map(|o| o.as_deref()),
         )
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     // echo the stored values so absent fields don't echo as fake `null`s
-    let row = st.app.engine.meta.chat_thread_row(&id).ok().flatten();
+    let row = st.app.engine.meta.chat_thread_row(&id).await.ok().flatten();
     Ok(Json(json!({
         "model": row.as_ref().map(|r| r.3.clone()),
         "reasoningEffort": row.map(|r| r.4),
@@ -369,11 +384,12 @@ async fn delete_thread(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     st.app
         .engine
         .meta
         .chat_delete_thread(&id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -383,18 +399,20 @@ async fn list_messages(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let rows = st
         .app
         .engine
         .meta
         .chat_messages(&id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     let tool_calls = st
         .app
         .engine
         .meta
         .chat_tool_calls(&id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     let messages: Vec<MessageDto> = rows
         .into_iter()
@@ -437,6 +455,7 @@ async fn get_settings(
         .engine
         .meta
         .chat_settings()
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     // The API key never leaves the server — mask like RiskMaster does.
     let masked = if s.api_key.is_empty() {
@@ -469,7 +488,7 @@ async fn put_settings(
     _a: AdminAuth,
     Json(req): Json<ChatSettingsRequest>,
 ) -> Result<Json<Value>, Response> {
-    let mut s = st.app.engine.meta.chat_settings().unwrap_or_default();
+    let mut s = st.app.engine.meta.chat_settings().await.unwrap_or_default();
     s.base_url = req.base_url.trim().trim_end_matches('/').to_owned();
     if let Some(k) = req.api_key {
         let k = k.trim();
@@ -508,6 +527,7 @@ async fn put_settings(
         .engine
         .meta
         .chat_put_settings(&s)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     Ok(Json(
         json!({ "ok": true, "configured": !s.base_url.is_empty(), "model": s.model }),
@@ -529,12 +549,12 @@ struct ProviderProbeQuery {
 
 /// Resolve probe credentials: request override wins, stored row is the
 /// fallback so the UI can test before saving.
-fn probe_credentials(
+async fn probe_credentials(
     st: &ChatState,
     base_url: Option<&str>,
     api_key: Option<&str>,
 ) -> Result<(String, String), Response> {
-    let stored = st.app.engine.meta.chat_settings().unwrap_or_default();
+    let stored = st.app.engine.meta.chat_settings().await.unwrap_or_default();
     let base = base_url
         .filter(|b| !b.trim().is_empty())
         .unwrap_or(&stored.base_url)
@@ -564,7 +584,7 @@ async fn list_provider_models(
     _a: AdminAuth,
     Query(q): Query<ProviderProbeQuery>,
 ) -> Result<Json<Value>, Response> {
-    let (base, key) = probe_credentials(&st, q.base_url.as_deref(), q.api_key.as_deref())?;
+    let (base, key) = probe_credentials(&st, q.base_url.as_deref(), q.api_key.as_deref()).await?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -634,11 +654,20 @@ async fn test_provider(
     _a: AdminAuth,
     Json(req): Json<ProviderTestRequest>,
 ) -> Result<Json<Value>, Response> {
-    let (base, key) = probe_credentials(&st, req.base_url.as_deref(), req.api_key.as_deref())?;
-    let model = req
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| st.app.engine.meta.chat_settings().unwrap_or_default().model);
+    let (base, key) =
+        probe_credentials(&st, req.base_url.as_deref(), req.api_key.as_deref()).await?;
+    let model = match req.model.filter(|m| !m.trim().is_empty()) {
+        Some(m) => m,
+        None => {
+            st.app
+                .engine
+                .meta
+                .chat_settings()
+                .await
+                .unwrap_or_default()
+                .model
+        }
+    };
     if model.trim().is_empty() {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -659,6 +688,7 @@ async fn test_provider(
                 .engine
                 .meta
                 .chat_settings()
+                .await
                 .unwrap_or_default()
                 .reasoning_effort
         }
@@ -713,12 +743,13 @@ async fn test_provider(
 
 /// Resolve the effective model for a run: thread override → settings →
 /// builtin default.
-fn resolve_model(st: &ChatState, tid: &str) -> String {
+async fn resolve_model(st: &ChatState, tid: &str) -> String {
     let thread_model = st
         .app
         .engine
         .meta
         .chat_thread_row(tid)
+        .await
         .ok()
         .flatten()
         .and_then(|t| t.3)
@@ -727,7 +758,7 @@ fn resolve_model(st: &ChatState, tid: &str) -> String {
     if !m.is_empty() {
         return m.to_owned();
     }
-    let s = st.app.engine.meta.chat_settings().unwrap_or_default();
+    let s = st.app.engine.meta.chat_settings().await.unwrap_or_default();
     if s.model.trim().is_empty() {
         DEFAULT_CHAT_MODEL.to_owned()
     } else {
@@ -743,7 +774,7 @@ async fn post_message(
     Path(id): Path<String>,
     Json(req): Json<PostMessage>,
 ) -> Result<Response, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err(err(
@@ -762,6 +793,7 @@ async fn post_message(
         .engine
         .meta
         .chat_claim_run(&id, &title, CLAIM_STALE_SECS)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     if !claimed {
         return Err(err(
@@ -777,34 +809,36 @@ async fn post_message(
             tokio::sync::mpsc::Receiver<Result<Bytes, Infallible>>,
         ),
         Response,
-    > = (|| {
+    > = (async {
         let msg_id = uuid::Uuid::new_v4().to_string();
         st.app
             .engine
             .meta
             .chat_add_message(&id, &msg_id, "user", &content, "[]", "", "")
+            .await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
-        let settings = st.app.engine.meta.chat_settings().unwrap_or_default();
+        let settings = st.app.engine.meta.chat_settings().await.unwrap_or_default();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(64);
         let rx = tee_run(&st.live, &id, rx);
         Ok::<_, Response>((
             agent::RunParams {
                 thread_id: id.clone(),
-                model: resolve_model(&st, &id),
+                model: resolve_model(&st, &id).await,
                 resume: None,
                 max_steps: settings.max_steps,
                 context_tokens: settings.context_tokens,
                 chat_max_tokens: settings.chat_max_tokens,
-                perm: thread_perm(&st, &id, &auth),
+                perm: thread_perm(&st, &id, &auth).await,
                 tx,
             },
             rx,
         ))
-    })();
+    })
+    .await;
     let (params, rx) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            let _ = st.app.engine.meta.chat_fail_run(&id);
+            let _ = st.app.engine.meta.chat_fail_run(&id).await;
             return Err(e);
         }
     };
@@ -819,12 +853,13 @@ async fn continue_thread(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let pending = st
         .app
         .engine
         .meta
         .chat_claim_continue(&id, CLAIM_STALE_SECS)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     let Some(pending) = pending else {
         let (running, has_pending) = st
@@ -832,6 +867,7 @@ async fn continue_thread(
             .engine
             .meta
             .chat_thread_flags(&id)
+            .await
             .unwrap_or((false, false));
         return Err(if running {
             err(
@@ -859,7 +895,7 @@ async fn continue_thread(
             tokio::sync::mpsc::Receiver<Result<Bytes, Infallible>>,
         ),
         Response,
-    > = (|| {
+    > = (async {
         let resume: AgentResume = serde_json::from_str(&pending).map_err(|e| {
             err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -867,27 +903,28 @@ async fn continue_thread(
                 &e.to_string(),
             )
         })?;
-        let settings = st.app.engine.meta.chat_settings().unwrap_or_default();
+        let settings = st.app.engine.meta.chat_settings().await.unwrap_or_default();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(64);
         let rx = tee_run(&st.live, &id, rx);
         Ok::<_, Response>((
             agent::RunParams {
                 thread_id: id.clone(),
-                model: resolve_model(&st, &id),
+                model: resolve_model(&st, &id).await,
                 resume: Some(resume),
                 max_steps: settings.max_steps,
                 context_tokens: settings.context_tokens,
                 chat_max_tokens: settings.chat_max_tokens,
-                perm: thread_perm(&st, &id, &auth),
+                perm: thread_perm(&st, &id, &auth).await,
                 tx,
             },
             rx,
         ))
-    })();
+    })
+    .await;
     let (params, rx) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            let _ = st.app.engine.meta.chat_fail_run(&id);
+            let _ = st.app.engine.meta.chat_fail_run(&id).await;
             return Err(e);
         }
     };
@@ -902,12 +939,13 @@ async fn stop_thread(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let stopping = st
         .app
         .engine
         .meta
         .chat_set_cancel(&id)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     Ok(Json(json!({ "ok": true, "stopping": stopping })))
 }
@@ -921,7 +959,7 @@ async fn steer_thread(
     Path(id): Path<String>,
     Json(req): Json<SteerRequest>,
 ) -> Result<Json<Value>, Response> {
-    own_thread(&st, &id, &auth)?;
+    own_thread(&st, &id, &auth).await?;
     let content = req.content.trim().to_owned();
     if content.is_empty() {
         return Err(err(
@@ -935,6 +973,7 @@ async fn steer_thread(
         .engine
         .meta
         .chat_append_steer(&id, &content)
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "db", &e.to_string()))?;
     if !appended {
         return Err(err(
@@ -948,7 +987,8 @@ async fn steer_thread(
         .app
         .engine
         .meta
-        .chat_add_message(&id, &msg_id, "user", &content, "[]", "", "");
+        .chat_add_message(&id, &msg_id, "user", &content, "[]", "", "")
+        .await;
     Ok(Json(json!({ "ok": true, "queued": true })))
 }
 
@@ -1009,7 +1049,7 @@ async fn attach_thread(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(e) = own_thread(&st, &id, &auth) {
+    if let Err(e) = own_thread(&st, &id, &auth).await {
         return e;
     }
     let run = st.live.lock().unwrap().get(&id).cloned();

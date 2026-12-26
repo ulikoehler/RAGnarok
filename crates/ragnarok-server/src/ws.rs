@@ -27,7 +27,7 @@ async fn serve(mut socket: WebSocket, st: Arc<AppState>) {
 
     loop {
         let msg = tokio::select! {
-            _ = ticker.tick() => TelemetryEvent::Stats(st.stats()),
+            _ = ticker.tick() => TelemetryEvent::Stats(st.stats().await),
             ev = rx.recv() => match ev {
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -57,7 +57,7 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataDb, SearchEngine, VectorEngine};
+    use ragnarok_store::{MetadataStore, SearchEngine};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -66,10 +66,18 @@ mod tests {
     #[tokio::test]
     async fn ws_pushes_stats_and_events() {
         let dir = tempfile::tempdir().unwrap();
-        let meta = Arc::new(MetadataDb::open(&dir.path().join("m.db")).unwrap());
-        let vectors = VectorEngine::open(&dir.path().join("v"), 1024).unwrap();
+        let meta = Arc::new(MetadataStore::sqlite(&dir.path().join("m.db")).unwrap());
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("ws");
+        let qcfg = ragnarok_core::QdrantConfig {
+            url: Some(q.grpc_url().to_string()),
+            collection: Some(col.name().to_string()),
+        };
+        std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
+        let engine = SearchEngine::open(dir.path(), meta, embedder.clone(), 1024, &qcfg)
+            .await
+            .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 1, 4, bp);
         let monitor = ResourceMonitor::sysinfo(ResourceConfig::default());
@@ -90,7 +98,7 @@ mod tests {
             cancel.clone(),
             std::time::Duration::from_millis(50),
         );
-        let token = crate::auth::seed_test_session(&st);
+        let token = crate::auth::seed_test_session(&st).await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

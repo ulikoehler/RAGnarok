@@ -48,6 +48,8 @@ rayon = "1"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"] }
 argon2 = "0.5"
 rand = "0.8"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+deadpool-postgres = "0.14"
 
 [dependencies]
 ragnarok-core = { workspace = true }
@@ -78,6 +80,7 @@ tempfile = "3"
 tokio = { workspace = true }
 ureq = { version = "3", features = ["json"] }
 serde_json.workspace = true
+ragnarok-testsupport = { path = "crates/ragnarok-testsupport" }
 
 [profile.release]
 lto = "thin"

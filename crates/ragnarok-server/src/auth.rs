@@ -1,7 +1,7 @@
 //! Multi-user authentication and authorization.
 //!
 //! * Passwords are hashed with **argon2id** (PHC string) — the hash never
-//!   leaves [`MetadataDb`]; `UserRow` carries no secret material.
+//!   leaves [`SqliteMetadataDb`]; `UserRow` carries no secret material.
 //! * Sessions are opaque bearer tokens (`Authorization: Bearer …` or a
 //!   `?token=` query param for transports that cannot set headers, i.e.
 //!   WebSocket/EventSource) with sliding expiry.
@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ragnarok_core::{Error, Result};
 use ragnarok_store::metadata::UserRow;
-use ragnarok_store::MetadataDb;
+use ragnarok_store::MetadataStore;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -54,8 +54,8 @@ fn new_token() -> String {
 /// First-boot: with zero users, create `admin` so the daemon is usable.
 /// `RAGNAROK_ADMIN_PASSWORD` wins; otherwise a random password is
 /// generated and logged exactly once.
-pub fn bootstrap_admin(meta: &MetadataDb) -> Result<()> {
-    if meta.user_count()? > 0 {
+pub async fn bootstrap_admin(meta: &MetadataStore) -> Result<()> {
+    if meta.user_count().await? > 0 {
         return Ok(());
     }
     let password = std::env::var("RAGNAROK_ADMIN_PASSWORD").unwrap_or_else(|_| {
@@ -70,7 +70,8 @@ pub fn bootstrap_admin(meta: &MetadataDb) -> Result<()> {
         "admin",
         &hash_password(&password)?,
         "admin",
-    )?;
+    )
+    .await?;
     if from_env {
         tracing::info!("bootstrap admin 'admin' created (password from RAGNAROK_ADMIN_PASSWORD)");
     } else {
@@ -188,12 +189,13 @@ fn urlencoding_decode(s: &str) -> String {
 /// everything else is a session token.
 pub const API_KEY_PREFIX: &str = "ragk_";
 
-fn user_for_token(state: &AppState, token: &str) -> Option<(UserRow, Option<String>)> {
+async fn user_for_token(state: &AppState, token: &str) -> Option<(UserRow, Option<String>)> {
     if token.starts_with(API_KEY_PREFIX) {
         state
             .engine
             .meta
             .api_key_user(&ragnarok_core::ids::content_hash(token.as_bytes()))
+            .await
             .ok()
             .flatten()
     } else {
@@ -201,6 +203,7 @@ fn user_for_token(state: &AppState, token: &str) -> Option<(UserRow, Option<Stri
             .engine
             .meta
             .session_user(token)
+            .await
             .ok()
             .flatten()
             .map(|u| (u, None))
@@ -209,23 +212,25 @@ fn user_for_token(state: &AppState, token: &str) -> Option<(UserRow, Option<Stri
 
 /// Test fixture: admin user + live session; returns the bearer token.
 #[cfg(test)]
-pub(crate) fn seed_test_session(state: &AppState) -> &'static str {
+pub(crate) async fn seed_test_session(state: &AppState) -> &'static str {
     const TOKEN: &str = "test-session-token";
     let meta = &state.engine.meta;
-    if meta.user_by_id("u-test").ok().flatten().is_none() {
-        meta.create_user("u-test", "tester", "x", "admin").unwrap();
-        meta.create_session(TOKEN, "u-test", 3600).unwrap();
+    if meta.user_by_id("u-test").await.ok().flatten().is_none() {
+        meta.create_user("u-test", "tester", "x", "admin")
+            .await
+            .unwrap();
+        meta.create_session(TOKEN, "u-test", 3600).await.unwrap();
     }
     TOKEN
 }
 
 #[allow(clippy::result_large_err)]
-fn resolve_session(
+async fn resolve_session(
     parts: &mut Parts,
     app: &AppState,
 ) -> std::result::Result<(UserRow, Option<String>), Response> {
     let token = extract_token(parts).ok_or_else(unauthorized)?;
-    user_for_token(app, &token).ok_or_else(unauthorized)
+    user_for_token(app, &token).await.ok_or_else(unauthorized)
 }
 
 // The extractors must be implemented for every router state type they
@@ -239,7 +244,9 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> std::result::Result<Self, Self::Rejection> {
-        resolve_session(parts, state).map(|(u, s)| SessionAuth(u, s))
+        resolve_session(parts, state)
+            .await
+            .map(|(u, s)| SessionAuth(u, s))
     }
 }
 
@@ -250,7 +257,7 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> std::result::Result<Self, Self::Rejection> {
-        let (user, _) = resolve_session(parts, state)?;
+        let (user, _) = resolve_session(parts, state).await?;
         if user.role == "admin" {
             Ok(AdminAuth(user))
         } else {
@@ -266,7 +273,9 @@ impl FromRequestParts<Arc<crate::chat::ChatState>> for SessionAuth {
         parts: &mut Parts,
         state: &Arc<crate::chat::ChatState>,
     ) -> std::result::Result<Self, Self::Rejection> {
-        resolve_session(parts, &state.app).map(|(u, s)| SessionAuth(u, s))
+        resolve_session(parts, &state.app)
+            .await
+            .map(|(u, s)| SessionAuth(u, s))
     }
 }
 
@@ -277,7 +286,7 @@ impl FromRequestParts<Arc<crate::chat::ChatState>> for AdminAuth {
         parts: &mut Parts,
         state: &Arc<crate::chat::ChatState>,
     ) -> std::result::Result<Self, Self::Rejection> {
-        let (user, _) = resolve_session(parts, &state.app)?;
+        let (user, _) = resolve_session(parts, &state.app).await?;
         if user.role == "admin" {
             Ok(AdminAuth(user))
         } else {
@@ -312,26 +321,31 @@ pub async fn login(
         .engine
         .meta
         .user_by_username(&req.username)
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?
     else {
         st.engine
             .meta
-            .audit(&req.username, "anonymous", "login.failed", None, None);
+            .audit(&req.username, "anonymous", "login.failed", None, None)
+            .await;
         return Err(unauthorized());
     };
     if user.disabled || !verify_password(&pass_hash, &req.password) {
         st.engine
             .meta
-            .audit(&req.username, "anonymous", "login.failed", None, None);
+            .audit(&req.username, "anonymous", "login.failed", None, None)
+            .await;
         return Err(unauthorized());
     }
     st.engine
         .meta
-        .audit(&user.username, "session", "login", None, None);
+        .audit(&user.username, "session", "login", None, None)
+        .await;
     let token = new_token();
     st.engine
         .meta
         .create_session(&token, &user.id, SESSION_TTL_SECS)
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?;
     Ok(Json(SessionOut { token, user }))
 }
@@ -349,7 +363,7 @@ pub async fn logout(
         .map(str::to_string)
         .or(q.token);
     if let Some(t) = token {
-        let _ = st.engine.meta.delete_session(&t);
+        let _ = st.engine.meta.delete_session(&t).await;
     }
     let _ = auth; // validated by the extractor already
     StatusCode::NO_CONTENT
@@ -394,6 +408,7 @@ pub async fn create_api_key(
         .engine
         .meta
         .user_by_id(&uid)
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?
     else {
         return Err(crate::routes::ApiError::from(Error::InvalidInput(format!(
@@ -425,14 +440,18 @@ pub async fn create_api_key(
             &uid,
             scope_json.as_deref(),
         )
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?;
-    st.engine.meta.audit(
-        &auth.0.username,
-        "admin",
-        "apikey.create",
-        Some(&id),
-        Some(&format!("{name} → {}", user.username)),
-    );
+    st.engine
+        .meta
+        .audit(
+            &auth.0.username,
+            "admin",
+            "apikey.create",
+            Some(&id),
+            Some(&format!("{name} → {}", user.username)),
+        )
+        .await;
     Ok(Json(serde_json::json!({
         "id": id,
         "key": key,
@@ -451,6 +470,7 @@ pub async fn list_api_keys(
         .engine
         .meta
         .list_api_keys()
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?;
     Ok(Json(keys))
 }
@@ -466,11 +486,13 @@ pub async fn delete_api_key(
         .engine
         .meta
         .delete_api_key(&id)
+        .await
         .map_err(|e| crate::routes::ApiError::from(e).into_response())?
     {
         st.engine
             .meta
-            .audit(&auth.0.username, "admin", "apikey.delete", Some(&id), None);
+            .audit(&auth.0.username, "admin", "apikey.delete", Some(&id), None)
+            .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(

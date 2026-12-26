@@ -9,7 +9,6 @@ use axum::Json;
 use ragnarok_core::scope::{Permitted, ScopeFilter};
 use ragnarok_core::{DocumentId, Error, SearchRequest, Source, SourceConfig, SystemStats};
 use ragnarok_store::metadata::UserRow;
-use ragnarok_store::MetadataDb;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -42,12 +41,12 @@ impl IntoResponse for ApiError {
 /// `GET /api/v1/system/stats`
 pub async fn get_stats(State(st): State<Arc<AppState>>, _a: SessionAuth) -> Json<SystemStats> {
     st.monitor.sample_once(); // force a fresh sample
-    Json(st.stats())
+    Json(st.stats().await)
 }
 
 /// `GET /api/v1/sources`
 pub async fn list_sources(State(st): State<Arc<AppState>>, _a: SessionAuth) -> impl IntoResponse {
-    Json(st.sources_with_state())
+    Json(st.sources_with_state().await)
 }
 
 /// `POST /api/v1/sources` — register and immediately start crawling.
@@ -69,7 +68,7 @@ pub async fn add_source(
     }
     let source = Source::new(req.name, req.config);
     let id = source.id.clone();
-    st.engine.meta.upsert_source(&source)?;
+    st.engine.meta.upsert_source(&source).await?;
     st.pipeline
         .spawn_all(vec![source.clone()], st.cancel.clone())
         .await;
@@ -79,7 +78,8 @@ pub async fn add_source(
         "source.add",
         Some(&source.id.to_string()),
         Some(&source.name),
-    );
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -108,18 +108,24 @@ pub async fn delete_source(
     Path(id): Path<String>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     let sid = ragnarok_core::SourceId::from(id.as_str());
-    let exists = st.engine.meta.list_sources()?.iter().any(|s| s.id == sid);
+    let exists = st
+        .engine
+        .meta
+        .list_sources()
+        .await?
+        .iter()
+        .any(|s| s.id == sid);
     if !exists {
         return Err(Error::SourceNotFound(id).into());
     }
     st.pipeline.stop_source(&sid);
-    st.engine.meta.delete_source(&sid)?;
+    st.engine.meta.delete_source(&sid).await?;
     // purge the source's documents from metadata + vector store —
     // deterministic ids make this exact
-    for doc in st.engine.meta.list_documents(Some(&sid))? {
-        let _ = st.engine.delete_document(doc.id);
+    for doc in st.engine.meta.list_documents(Some(&sid)).await? {
+        let _ = st.engine.delete_document(doc.id).await;
     }
-    audit_admin(&st, &auth, "source.delete", Some(&id), None);
+    audit_admin(&st, &auth, "source.delete", Some(&id), None).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -135,7 +141,8 @@ pub async fn rescan_source(
     let source = st
         .engine
         .meta
-        .list_sources()?
+        .list_sources()
+        .await?
         .into_iter()
         .find(|s| s.id == sid)
         .ok_or_else(|| Error::SourceNotFound(id.clone()))?;
@@ -169,13 +176,16 @@ pub async fn put_runtime(
     Json(rt): Json<ragnarok_core::RuntimeConfig>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
     rt.validate()?;
-    st.engine.meta.set_setting(
-        "runtime",
-        &serde_json::to_string(&rt).map_err(|e| Error::Metadata(e.to_string()))?,
-    )?;
+    st.engine
+        .meta
+        .set_setting(
+            "runtime",
+            &serde_json::to_string(&rt).map_err(|e| Error::Metadata(e.to_string()))?,
+        )
+        .await?;
     st.pipeline.apply_runtime(&rt);
     st.rate_limiter.set_rate(rt.rate_limit_per_min);
-    audit_admin(&st, &auth, "settings.runtime", None, None);
+    audit_admin(&st, &auth, "settings.runtime", None, None).await;
     Ok(Json(rt))
 }
 
@@ -199,7 +209,8 @@ pub async fn set_source_poll(
     let mut source = st
         .engine
         .meta
-        .list_sources()?
+        .list_sources()
+        .await?
         .into_iter()
         .find(|s| s.id == sid)
         .ok_or_else(|| Error::SourceNotFound(id.clone()))?;
@@ -240,7 +251,7 @@ pub async fn set_source_poll(
             .into());
         }
     }
-    st.engine.meta.upsert_source(&source)?;
+    st.engine.meta.upsert_source(&source).await?;
     st.pipeline.set_poll_interval(&sid, secs);
     audit_admin(
         &st,
@@ -248,7 +259,8 @@ pub async fn set_source_poll(
         "source.poll",
         Some(&id),
         Some(&secs.to_string()),
-    );
+    )
+    .await;
     Ok(Json(serde_json::json!({"poll_interval_secs": secs})))
 }
 
@@ -257,20 +269,20 @@ pub async fn set_source_poll(
 /// — every layer can only narrow. `key_scope` is the scope JSON bound to
 /// an API key (`SessionAuth.1`); `filterId` must be a filter the user
 /// owns or was granted; unknown/inaccessible ids are a 400.
-pub fn effective_search_scope(
-    meta: &MetadataDb,
+pub async fn effective_search_scope(
+    meta: &ragnarok_store::MetadataStore,
     user: &UserRow,
     key_scope: Option<&str>,
     filter_id: Option<&str>,
     scope: Option<&ScopeFilter>,
 ) -> ragnarok_core::Result<Permitted> {
     let is_admin = user.role == "admin";
-    let mut perm = ragnarok_store::user_permitted(meta, &user.id, is_admin)?;
+    let mut perm = ragnarok_store::user_permitted(meta, &user.id, is_admin).await?;
     if let Some(raw) = key_scope {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Ok(f) = ScopeFilter::from_value(&v) {
                 if !f.is_unrestricted() {
-                    perm = perm.combine(&ragnarok_store::resolve_permitted(meta, &f)?);
+                    perm = perm.combine(&ragnarok_store::resolve_permitted(meta, &f).await?);
                 }
             }
         }
@@ -278,25 +290,29 @@ pub fn effective_search_scope(
     if let Some(fid) = filter_id {
         let uid = (!is_admin).then_some(user.id.as_str());
         let row = meta
-            .filters_for_user(uid)?
+            .filters_for_user(uid)
+            .await?
             .into_iter()
             .find(|f| f.id == fid)
             .ok_or_else(|| Error::InvalidInput(format!("unknown or inaccessible filter: {fid}")))?;
         let expr: serde_json::Value = serde_json::from_str(&row.expr)
             .map_err(|e| Error::Config(format!("stored filter '{}': {e}", row.name)))?;
         let f = ScopeFilter::from_value(&expr)?;
-        perm = perm.combine(&ragnarok_store::resolve_permitted(meta, &f)?);
+        perm = perm.combine(&ragnarok_store::resolve_permitted(meta, &f).await?);
     }
     if let Some(f) = scope {
         if !f.is_unrestricted() {
-            perm = perm.combine(&ragnarok_store::resolve_permitted(meta, f)?);
+            perm = perm.combine(&ragnarok_store::resolve_permitted(meta, f).await?);
         }
     }
     Ok(perm)
 }
 
 /// Audit helper: record `action` for the caller (session or ragk_ key).
-pub(crate) fn audit(
+/// Awaited rather than spawned: the audit row is part of the request's
+/// semantics — a fire-and-forget write could be lost on shutdown and
+/// made the audit trail racy for readers.
+pub(crate) async fn audit(
     st: &AppState,
     actor: &str,
     kind: &str,
@@ -304,9 +320,12 @@ pub(crate) fn audit(
     target: Option<&str>,
     detail: Option<&str>,
 ) {
-    st.engine.meta.audit(actor, kind, action, target, detail);
+    st.engine
+        .meta
+        .audit(actor, kind, action, target, detail)
+        .await;
 }
-pub(crate) fn audit_session(
+pub(crate) async fn audit_session(
     st: &AppState,
     a: &SessionAuth,
     action: &str,
@@ -320,16 +339,17 @@ pub(crate) fn audit_session(
         action,
         target,
         detail,
-    );
+    )
+    .await;
 }
-pub(crate) fn audit_admin(
+pub(crate) async fn audit_admin(
     st: &AppState,
     a: &AdminAuth,
     action: &str,
     target: Option<&str>,
     detail: Option<&str>,
 ) {
-    audit(st, &a.0.username, "admin", action, target, detail);
+    audit(st, &a.0.username, "admin", action, target, detail).await;
 }
 
 /// `POST /api/v1/search` — scoped to the caller's permissions; `filterId`
@@ -352,7 +372,7 @@ async fn run_search(
     if req.query.trim().is_empty() {
         return Err(Error::InvalidInput("empty query".into()).into());
     }
-    audit_session(st, auth, "search", None, Some(&req.query));
+    audit_session(st, auth, "search", None, Some(&req.query)).await;
     let mut req = req;
     if req.hyde {
         // hypothetical-document expansion: a short provider answer is
@@ -367,7 +387,8 @@ async fn run_search(
         auth.1.as_deref(),
         req.filter_id.as_deref(),
         req.scope.as_ref(),
-    )?;
+    )
+    .await?;
     Ok(st.engine.search_scoped(&req, &perm).await?)
 }
 
@@ -391,7 +412,8 @@ pub async fn list_documents(
     auth: SessionAuth,
     axum::extract::Query(q): axum::extract::Query<DocListQuery>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    let perm = effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None)?;
+    let perm =
+        effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None).await?;
     let sid: Option<ragnarok_core::SourceId> =
         q.source.as_deref().map(ragnarok_core::SourceId::from);
     let mut docs = st
@@ -403,7 +425,8 @@ pub async fn list_documents(
             query: q.q.as_deref(),
             sort: q.sort.as_deref().unwrap_or("path"),
             desc: q.dir.as_deref() == Some("desc"),
-        })?;
+        })
+        .await?;
     if !perm.is_unrestricted() {
         docs.retain(|d| perm.allows(&d.id.to_string()));
     }
@@ -413,7 +436,8 @@ pub async fn list_documents(
     let names: std::collections::HashMap<String, String> = st
         .engine
         .meta
-        .list_sources()?
+        .list_sources()
+        .await?
         .into_iter()
         .map(|s| (s.id.to_string(), s.name))
         .collect();
@@ -449,17 +473,19 @@ pub async fn list_document_chunks(
     let doc_id: DocumentId = id
         .parse()
         .map_err(|_| Error::InvalidInput(format!("bad document id: {id}")))?;
-    let perm = effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None)?;
+    let perm =
+        effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None).await?;
     if !perm.allows(&doc_id.to_string()) {
         return Err(Error::DocumentNotFound(id).into());
     }
-    if st.engine.meta.get_document(doc_id)?.is_none() {
+    if st.engine.meta.get_document(doc_id).await?.is_none() {
         return Err(Error::DocumentNotFound(id).into());
     }
     let chunks: Vec<serde_json::Value> = st
         .engine
         .meta
-        .chunks_for_document(doc_id)?
+        .chunks_for_document(doc_id)
+        .await?
         .into_iter()
         .map(|c| {
             serde_json::json!({
@@ -488,11 +514,12 @@ pub async fn document_context(
     let doc_id: DocumentId = id
         .parse()
         .map_err(|_| Error::InvalidInput(format!("bad document id: {id}")))?;
-    let perm = effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None)?;
+    let perm =
+        effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None).await?;
     if !perm.allows(&doc_id.to_string()) {
         return Err(Error::DocumentNotFound(id).into());
     }
-    if st.engine.meta.get_document(doc_id)?.is_none() {
+    if st.engine.meta.get_document(doc_id).await?.is_none() {
         return Err(Error::DocumentNotFound(id).into());
     }
     let center: usize = q
@@ -509,7 +536,7 @@ pub async fn document_context(
         .and_then(|v| v.parse().ok())
         .unwrap_or(2)
         .min(20);
-    let chunks = st.engine.meta.chunks_for_document(doc_id)?;
+    let chunks = st.engine.meta.chunks_for_document(doc_id).await?;
     let by_idx: Vec<&ragnarok_core::Chunk> = chunks
         .iter()
         .filter(|c| {
@@ -553,10 +580,11 @@ pub async fn delete_document(
     let rec = st
         .engine
         .meta
-        .get_document(doc_id)?
+        .get_document(doc_id)
+        .await?
         .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
-    st.engine.delete_document(doc_id)?;
-    audit_admin(&st, &auth, "document.delete", Some(&id), Some(&rec.path));
+    st.engine.delete_document(doc_id).await?;
+    audit_admin(&st, &auth, "document.delete", Some(&id), Some(&rec.path)).await;
     let _ = st.events.send(ragnarok_core::TelemetryEvent::Ingest {
         source_id: rec.source_id.to_string(),
         path: rec.path.clone(),
@@ -579,9 +607,10 @@ pub async fn reindex_document(
     let rec = st
         .engine
         .meta
-        .get_document(doc_id)?
+        .get_document(doc_id)
+        .await?
         .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
-    audit_admin(&st, &auth, "document.reindex", Some(&id), Some(&rec.path));
+    audit_admin(&st, &auth, "document.reindex", Some(&id), Some(&rec.path)).await;
     let outcome = reingest_record(&st, &rec).await?;
     Ok(Json(
         serde_json::json!({ "outcome": format!("{outcome:?}").to_lowercase() }),
@@ -595,7 +624,7 @@ pub(crate) async fn reingest_record(
     st: &AppState,
     rec: &ragnarok_core::DocumentRecord,
 ) -> ragnarok_core::Result<ragnarok_crawler::pipeline::IngestOutcome> {
-    if let Some(blob) = st.engine.meta.get_blob(rec.id)? {
+    if let Some(blob) = st.engine.meta.get_blob(rec.id).await? {
         st.pipeline
             .ingest_virtual(&rec.source_id, &rec.path, &blob)
             .await
@@ -609,7 +638,8 @@ pub(crate) async fn reingest_record(
         let src = st
             .engine
             .meta
-            .list_sources()?
+            .list_sources()
+            .await?
             .into_iter()
             .find(|s| s.id == rec.source_id)
             .ok_or_else(|| Error::SourceNotFound(rec.source_id.to_string()))?;
@@ -681,6 +711,13 @@ pub async fn inference_status(State(st): State<Arc<AppState>>, _a: AdminAuth) ->
         .collect();
     // remote-provider block: config file + which key source applies,
     // with the key itself masked …last4 (server-side only)
+    let stored_embed_key = st
+        .engine
+        .meta
+        .get_setting("remote_embed_key")
+        .await
+        .ok()
+        .flatten();
     let remote = st
         .config_path
         .as_ref()
@@ -708,8 +745,8 @@ pub async fn inference_status(State(st): State<Arc<AppState>>, _a: AdminAuth) ->
                 } else if let Some(k) = env_key {
                     (mask(&k), "env")
                 } else {
-                    match st.engine.meta.get_setting("remote_embed_key") {
-                        Ok(Some(k)) if !k.is_empty() => (mask(&k), "stored"),
+                    match stored_embed_key.as_deref() {
+                        Some(k) if !k.is_empty() => (mask(k), "stored"),
                         _ => (String::new(), "none"),
                     }
                 };
@@ -942,7 +979,7 @@ pub async fn put_inference(
         let k = k.trim();
         if !k.is_empty() {
             // server-side only — masked …last4 in every GET response
-            st.engine.meta.set_setting("remote_embed_key", k)?;
+            st.engine.meta.set_setting("remote_embed_key", k).await?;
         }
     }
     if let Some(r) = req.rerank {
@@ -997,14 +1034,16 @@ pub async fn stream_document(
     let doc_id: DocumentId = id
         .parse()
         .map_err(|_| Error::InvalidInput(format!("bad document id: {id}")))?;
-    let perm = effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None)?;
+    let perm =
+        effective_search_scope(&st.engine.meta, &auth.0, auth.1.as_deref(), None, None).await?;
     if !perm.allows(&doc_id.to_string()) {
         return Err(Error::DocumentNotFound(id).into());
     }
     let rec = st
         .engine
         .meta
-        .get_document(doc_id)?
+        .get_document(doc_id)
+        .await?
         .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
 
     // `parent#att:{name}` children store no bytes — the container is
@@ -1014,7 +1053,8 @@ pub async fn stream_document(
         let parent = st
             .engine
             .meta
-            .get_document_by_path(&rec.source_id, parent_path)?
+            .get_document_by_path(&rec.source_id, parent_path)
+            .await?
             .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
         let (_pm, parent_bytes) = fetch_document_bytes(&st, &parent).await?;
         let parsed = st
@@ -1044,7 +1084,7 @@ async fn fetch_document_bytes(
     st: &AppState,
     rec: &ragnarok_core::model::DocumentRecord,
 ) -> std::result::Result<(String, Vec<u8>), ApiError> {
-    if let Some(blob) = st.engine.meta.get_blob(rec.id)? {
+    if let Some(blob) = st.engine.meta.get_blob(rec.id).await? {
         return Ok((mime_for_path(&rec.path), blob));
     }
     let p = std::path::Path::new(&rec.path);
@@ -1056,7 +1096,8 @@ async fn fetch_document_bytes(
             let src = st
                 .engine
                 .meta
-                .list_sources()?
+                .list_sources()
+                .await?
                 .into_iter()
                 .find(|s| s.id == rec.source_id)
                 .ok_or_else(|| Error::DocumentNotFound(rec.id.to_string()))?;
@@ -1182,6 +1223,7 @@ mod context_tests {
                 sort: "indexed_at",
                 desc: true,
             })
+            .await
             .unwrap();
         let id = docs[0].id.to_string();
         let n = docs[0].chunk_count as usize;
@@ -1229,14 +1271,16 @@ mod context_tests {
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
         // out-of-scope user → 404
-        let max = make_session(&st, "u-ctx", "user");
+        let max = make_session(&st, "u-ctx", "user").await;
         st.engine
             .meta
             .create_filter("fx", "nix", Some("u-ctx"), r#"{"path": "/nowhere/*"}"#)
+            .await
             .unwrap();
         st.engine
             .meta
             .set_grants("u-ctx", &[("fx".into(), "allow".into())])
+            .await
             .unwrap();
         let (code, _) = get_auth(
             &app,
@@ -1262,12 +1306,16 @@ pub async fn audit_list(
         .unwrap_or(100)
         .min(500);
     let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let (rows, total) = st.engine.meta.audit_list(
-        q.get("action").map(String::as_str),
-        q.get("actor").map(String::as_str),
-        limit,
-        offset,
-    )?;
+    let (rows, total) = st
+        .engine
+        .meta
+        .audit_list(
+            q.get("action").map(String::as_str),
+            q.get("actor").map(String::as_str),
+            limit,
+            offset,
+        )
+        .await?;
     Ok(Json(serde_json::json!({"rows": rows, "total": total})))
 }
 
@@ -1325,7 +1373,7 @@ mod audit_tests {
         assert_eq!(v["rows"][0]["action"], "search");
 
         // non-admin → 403
-        let max = make_session(&st, "u-aud", "user");
+        let max = make_session(&st, "u-aud", "user").await;
         let (code, _) = get_auth(&app, "/api/v1/audit", &max).await;
         assert_eq!(code, StatusCode::FORBIDDEN);
         cancel.cancel();
@@ -1336,7 +1384,7 @@ mod audit_tests {
 /// answer, return it for query augmentation. `None` when no provider is
 /// configured or the call fails — HyDE must never break search.
 async fn hyde_expand(st: &AppState, query: &str) -> Option<String> {
-    let s = st.engine.meta.chat_settings().ok()?;
+    let s = st.engine.meta.chat_settings().await.ok()?;
     if s.base_url.trim().is_empty() || s.model.trim().is_empty() {
         return None;
     }
@@ -1383,7 +1431,7 @@ pub async fn healthz() -> impl IntoResponse {
 /// needs no model and is ready immediately). 503 while a model is still
 /// downloading or after a provisioning failure.
 pub async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let db_ok = st.engine.stats().is_ok();
+    let db_ok = st.engine.stats().await.is_ok();
     let state_of = |p: &Option<Arc<ragnarok_inference::Provisioner>>| {
         p.as_ref().map(|p| p.status().read().unwrap().state)
     };
@@ -1422,7 +1470,7 @@ pub async fn saved_list(
     State(st): State<Arc<AppState>>,
     auth: SessionAuth,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    let rows = st.engine.meta.list_saved_searches(&auth.0.id)?;
+    let rows = st.engine.meta.list_saved_searches(&auth.0.id).await?;
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
@@ -1456,8 +1504,9 @@ pub async fn saved_create(
     let id = uuid::Uuid::new_v4().to_string();
     st.engine
         .meta
-        .save_search(&id, &auth.0.id, name, &req_val)?;
-    audit_session(&st, &auth, "saved_search.save", Some(name), None);
+        .save_search(&id, &auth.0.id, name, &req_val)
+        .await?;
+    audit_session(&st, &auth, "saved_search.save", Some(name), None).await;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "id": id, "name": name })),
@@ -1470,10 +1519,10 @@ pub async fn saved_delete(
     auth: SessionAuth,
     Path(id): Path<String>,
 ) -> std::result::Result<impl IntoResponse, ApiError> {
-    if !st.engine.meta.delete_saved_search(&id, &auth.0.id)? {
+    if !st.engine.meta.delete_saved_search(&id, &auth.0.id).await? {
         return Err(Error::InvalidInput(format!("saved search {id} not found")).into());
     }
-    audit_session(&st, &auth, "saved_search.delete", Some(&id), None);
+    audit_session(&st, &auth, "saved_search.delete", Some(&id), None).await;
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
@@ -1488,7 +1537,8 @@ pub async fn saved_run(
     let row = st
         .engine
         .meta
-        .get_saved_search(&id, &auth.0.id)?
+        .get_saved_search(&id, &auth.0.id)
+        .await?
         .ok_or_else(|| Error::InvalidInput(format!("saved search {id} not found")))?;
     let req: SearchRequest = serde_json::from_str(&row.request_json)
         .map_err(|e| Error::Internal(format!("stored search {id} corrupt: {e}")))?;

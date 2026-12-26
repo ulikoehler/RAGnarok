@@ -125,13 +125,13 @@ fn initialize_result() -> Value {
 
 /// Caller scope for one MCP call: user grants ∧ ragk_-key scope ∧
 /// optional `filterId` argument (must be owned/global/granted).
-fn call_scope(
+async fn call_scope(
     st: &AppState,
     user: &UserRow,
     key_scope: Option<&str>,
     filter_id: Option<&str>,
 ) -> ragnarok_core::Result<Permitted> {
-    crate::routes::effective_search_scope(&st.engine.meta, user, key_scope, filter_id, None)
+    crate::routes::effective_search_scope(&st.engine.meta, user, key_scope, filter_id, None).await
 }
 
 async fn tool_search(
@@ -169,7 +169,11 @@ async fn tool_search(
     Ok(json!({"hits": out, "count": out.len()}))
 }
 
-fn tool_read_document(st: &AppState, perm: &Permitted, args: &Value) -> Result<Value, String> {
+async fn tool_read_document(
+    st: &AppState,
+    perm: &Permitted,
+    args: &Value,
+) -> Result<Value, String> {
     let id = args["documentId"].as_str().unwrap_or_default();
     let doc_id = uuid::Uuid::parse_str(id)
         .ok()
@@ -182,12 +186,14 @@ fn tool_read_document(st: &AppState, perm: &Permitted, args: &Value) -> Result<V
         .engine
         .meta
         .get_document(doc_id)
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "document not found".to_owned())?;
     let chunks = st
         .engine
         .meta
         .chunks_for_document(doc_id)
+        .await
         .map_err(|e| e.to_string())?;
     let cap = args["maxChars"]
         .as_i64()
@@ -212,7 +218,11 @@ fn tool_read_document(st: &AppState, perm: &Permitted, args: &Value) -> Result<V
     }))
 }
 
-fn tool_list_documents(st: &AppState, perm: &Permitted, args: &Value) -> Result<Value, String> {
+async fn tool_list_documents(
+    st: &AppState,
+    perm: &Permitted,
+    args: &Value,
+) -> Result<Value, String> {
     let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize;
     let offset = args["offset"].as_i64().unwrap_or(0).max(0) as usize;
     let source = args["sourceId"].as_str().map(ragnarok_core::SourceId::from);
@@ -227,6 +237,7 @@ fn tool_list_documents(st: &AppState, perm: &Permitted, args: &Value) -> Result<
         .engine
         .meta
         .list_documents_filtered(&f)
+        .await
         .map_err(|e| e.to_string())?;
     let total = docs.len();
     let rows: Vec<Value> = docs
@@ -247,7 +258,7 @@ fn tool_list_documents(st: &AppState, perm: &Permitted, args: &Value) -> Result<
     Ok(json!({"documents": rows, "returned": rows.len(), "total": total}))
 }
 
-fn tool_list_sources(st: &AppState, _perm: &Permitted) -> Result<Value, String> {
+async fn tool_list_sources(st: &AppState, _perm: &Permitted) -> Result<Value, String> {
     let states: std::collections::HashMap<String, ragnarok_core::SourceState> = st
         .pipeline
         .states()
@@ -258,6 +269,7 @@ fn tool_list_sources(st: &AppState, _perm: &Permitted) -> Result<Value, String> 
         .engine
         .meta
         .list_sources()
+        .await
         .map_err(|e| e.to_string())?
         .iter()
         .map(|s| {
@@ -278,11 +290,12 @@ fn tool_list_sources(st: &AppState, _perm: &Permitted) -> Result<Value, String> 
     Ok(json!({"sources": rows}))
 }
 
-fn tool_list_filters(st: &AppState, user: &UserRow) -> Result<Value, String> {
+async fn tool_list_filters(st: &AppState, user: &UserRow) -> Result<Value, String> {
     let rows: Vec<Value> = st
         .engine
         .meta
         .filters_for_user(Some(user.id.as_str()))
+        .await
         .map_err(|e| e.to_string())?
         .iter()
         .map(|f| {
@@ -294,8 +307,8 @@ fn tool_list_filters(st: &AppState, user: &UserRow) -> Result<Value, String> {
     Ok(json!({"filters": rows}))
 }
 
-fn tool_system_stats(st: &AppState) -> Value {
-    let s = st.stats();
+async fn tool_system_stats(st: &AppState) -> Value {
+    let s = st.stats().await;
     json!({
         "indexedDocuments": s.indexed_documents,
         "indexedChunks": s.indexed_chunks,
@@ -331,14 +344,16 @@ async fn call_tool(
     args: &Value,
 ) -> std::result::Result<Value, String> {
     let filter_id = args["filterId"].as_str();
-    let perm = call_scope(st, user, key_scope, filter_id).map_err(|e| e.to_string())?;
+    let perm = call_scope(st, user, key_scope, filter_id)
+        .await
+        .map_err(|e| e.to_string())?;
     match name {
         "search" => tool_search(st, &perm, args).await,
-        "read_document" => tool_read_document(st, &perm, args),
-        "list_documents" => tool_list_documents(st, &perm, args),
-        "list_sources" => tool_list_sources(st, &perm),
-        "list_filters" => tool_list_filters(st, user),
-        "system_stats" => Ok(tool_system_stats(st)),
+        "read_document" => tool_read_document(st, &perm, args).await,
+        "list_documents" => tool_list_documents(st, &perm, args).await,
+        "list_sources" => tool_list_sources(st, &perm).await,
+        "list_filters" => tool_list_filters(st, user).await,
+        "system_stats" => Ok(tool_system_stats(st).await),
         _ => Err(format!("unknown tool '{name}'")),
     }
 }
@@ -565,7 +580,7 @@ mod tests {
         index_test_doc(&st, "/secret/b.md", "scope probe beta").await;
 
         // user max has a grant limiting to /allowed/* (non-admin: grants bind)
-        let max = make_session(&st, "u-max", "user");
+        let max = make_session(&st, "u-max", "user").await;
         st.engine
             .meta
             .create_filter(
@@ -574,10 +589,12 @@ mod tests {
                 Some("u-max"),
                 r#"{"path": "/allowed/*"}"#,
             )
+            .await
             .unwrap();
         st.engine
             .meta
             .set_grants("u-max", &[("f1".into(), "allow".into())])
+            .await
             .unwrap();
 
         // plain session: grant applies → only /allowed doc visible
@@ -606,6 +623,7 @@ mod tests {
                 "u-test",
                 Some(r#"{"path": "/allowed/*"}"#),
             )
+            .await
             .unwrap();
         let (_c, v) =
             call_tool_http(&app, &format!("Bearer {raw}"), "list_documents", json!({})).await;

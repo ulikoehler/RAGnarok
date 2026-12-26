@@ -1,5 +1,6 @@
-use crate::metadata::MetadataDb;
+use crate::metastore::MetadataStore;
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
+use ragnarok_core::config::QdrantConfig;
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingTriple, Result, SearchHit, SearchRequest,
@@ -32,7 +33,7 @@ pub struct EngineStats {
 /// ```
 pub struct SearchEngine {
     pub vectors: VectorEngine,
-    pub meta: Arc<MetadataDb>,
+    pub meta: Arc<MetadataStore>,
     embedder: Arc<dyn Embedder>,
     /// Cross-encoder rerank stage — absent on hashing builds unless one
     /// is attached explicitly (`with_reranker`).
@@ -45,7 +46,11 @@ const RESCORE_FACTOR: usize = 4;
 const RESCORE_MIN: usize = 32;
 
 impl SearchEngine {
-    pub fn new(vectors: VectorEngine, meta: Arc<MetadataDb>, embedder: Arc<dyn Embedder>) -> Self {
+    pub fn new(
+        vectors: VectorEngine,
+        meta: Arc<MetadataStore>,
+        embedder: Arc<dyn Embedder>,
+    ) -> Self {
         SearchEngine {
             vectors,
             meta,
@@ -82,30 +87,39 @@ impl SearchEngine {
         }
     }
 
-    /// Open an engine persisted under `data_dir` (`ragnarok.db` + `vectorstore/`).
-    pub fn open(
+    /// Open an engine: `data_dir` for local state, `meta` for the
+    /// caller-selected metadata backend (sqlite or postgres), `qdrant`
+    /// for the vector server (S5).
+    pub async fn open(
         data_dir: &Path,
+        meta: Arc<MetadataStore>,
         embedder: Arc<dyn Embedder>,
         dense_dim: usize,
+        qdrant: &QdrantConfig,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
-        let meta = Arc::new(MetadataDb::open(&data_dir.join("ragnarok.db"))?);
         // the store's dense dimension is model-bound — refuse to open a
         // store built for a different model dim instead of corrupting it
-        match meta.get_setting("vector_dim") {
+        match meta.get_setting("vector_dim").await {
             Ok(Some(stored)) if stored != dense_dim.to_string() => {
                 return Err(ragnarok_core::Error::Internal(format!(
                     "embedding dimension changed: index was built with {stored}d \
                      vectors but the active model produces {dense_dim}d — switch \
-                     the model back or reindex (stop, remove vectorstore/, reindex)"
+                     the model back or reindex (stop the daemon, drop the qdrant \
+                     collection, reindex)"
                 )));
             }
             Ok(None) => {
-                let _ = meta.set_setting("vector_dim", &dense_dim.to_string());
+                let _ = meta.set_setting("vector_dim", &dense_dim.to_string()).await;
             }
             _ => {}
         }
-        let vectors = VectorEngine::open(&data_dir.join("vectorstore"), dense_dim)?;
+        let vectors = VectorEngine::open(
+            &qdrant.resolved_url(),
+            &qdrant.resolved_collection(),
+            dense_dim,
+        )
+        .await?;
         Ok(Arc::new(Self::new(vectors, meta, embedder)))
     }
 
@@ -138,30 +152,32 @@ impl SearchEngine {
         // behind (they'd resurface as unresolvable hits). Remove the
         // points of every previously stored chunk not in the new set.
         let old_ids: std::collections::HashSet<_> = meta
-            .chunks_for_document(record.id)?
+            .chunks_for_document(record.id)
+            .await?
             .into_iter()
             .map(|c| c.id)
             .collect();
         let new_ids: std::collections::HashSet<_> = chunks.iter().map(|c| c.id).collect();
-        for stale in old_ids.difference(&new_ids) {
-            vectors.remove(*stale)?;
+        let stale_ids: Vec<ChunkId> = old_ids.difference(&new_ids).copied().collect();
+        if !stale_ids.is_empty() {
+            vectors.remove_many(&stale_ids).await?;
         }
-        // vectors first (cheap), then the sqlite txn
-        for (c, t) in chunks.iter().zip(triples.iter()) {
-            vectors.upsert(c.id, &doc_id, t)?;
-        }
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            meta.upsert_document(&record)?;
-            meta.replace_chunks(record.id, &chunks)
-        })
-        .await
-        .map_err(|e| ragnarok_core::Error::Internal(format!("join: {e}")))??;
+        // vectors first (cheap), then the metadata transaction —
+        // postgres makes this genuinely async; no spawn_blocking.
+        let items: Vec<(ChunkId, &str, &EmbeddingTriple)> = chunks
+            .iter()
+            .zip(triples.iter())
+            .map(|(c, t)| (c.id, doc_id.as_str(), t))
+            .collect();
+        vectors.upsert_batch(&items).await?;
+        meta.upsert_document(&record).await?;
+        meta.replace_chunks(record.id, &chunks).await?;
         Ok(())
     }
 
     /// Remove a document and all of its vectors.
-    pub fn delete_document(&self, id: DocumentId) -> Result<bool> {
-        let rec = self.meta.get_document(id)?;
+    pub async fn delete_document(&self, id: DocumentId) -> Result<bool> {
+        let rec = self.meta.get_document(id).await?;
         if rec.is_none() {
             return Ok(false);
         }
@@ -170,22 +186,19 @@ impl SearchEngine {
         let prefix = format!("{}#att:", rec.unwrap().path);
         let orphans: Vec<DocumentId> = self
             .meta
-            .list_documents(None)?
+            .list_documents(None)
+            .await?
             .into_iter()
             .filter(|d| d.path.starts_with(&prefix))
             .map(|d| d.id)
             .collect();
         for oid in orphans {
-            if let Ok(cids) = self.meta.delete_document(oid) {
-                for cid in cids {
-                    let _ = self.vectors.remove(cid);
-                }
+            if let Ok(cids) = self.meta.delete_document(oid).await {
+                let _ = self.vectors.remove_many(&cids).await;
             }
         }
-        let chunk_ids = self.meta.delete_document(id)?;
-        for cid in chunk_ids {
-            self.vectors.remove(cid)?;
-        }
+        let chunk_ids = self.meta.delete_document(id).await?;
+        self.vectors.remove_many(&chunk_ids).await?;
         Ok(true)
     }
 
@@ -211,11 +224,12 @@ impl SearchEngine {
             let mut hits = Vec::new();
             for (rank, (cid, score)) in self
                 .meta
-                .lexical_search(&req.query, req.limit.max(16))?
+                .lexical_search(&req.query, req.limit.max(16))
+                .await?
                 .into_iter()
                 .enumerate()
             {
-                if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(cid)? {
+                if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(cid).await? {
                     if !perm.allows(&doc.id.to_string()) {
                         continue;
                     }
@@ -255,21 +269,22 @@ impl SearchEngine {
         let q = self.embedder.embed_query(&req.query).await?;
 
         // stage 1: per-representation candidate retrieval, scope pushed
-        // into the shard as a payload filter on doc_id
+        // into the traversal as a payload filter on doc_id. The lexical
+        // sparse-vector channel is gone (S5 dense-only bridge); the FTS5
+        // keyword list below still contributes until R1.5 retires it.
         let filter = VectorEngine::scope_filter(perm);
-        let dense_hits =
-            self.vectors
-                .dense_search(&q.dense, req.dense_candidates, filter.clone())?;
-        let sparse_hits = self
+        let dense_hits = self
             .vectors
-            .sparse_search(&q.sparse, req.sparse_candidates, filter)?;
+            .dense_search(&q.dense, req.dense_candidates, filter)
+            .await?;
 
         // stage 1b: FTS5/BM25 keyword candidates — third fusion list.
         // Scope is enforced at enrichment (perm re-check); denied docs can
         // occupy fusion slots but never leak into the returned hits.
         let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             self.meta
-                .lexical_search(&req.query, req.fts_candidates)?
+                .lexical_search(&req.query, req.fts_candidates)
+                .await?
                 .into_iter()
                 .map(|(id, score)| ScoredPoint { id, score })
                 .collect()
@@ -277,20 +292,20 @@ impl SearchEngine {
             Vec::new()
         };
 
-        // stage 2: reciprocal rank fusion over dense + sparse + BM25
-        let fused = reciprocal_rank_fusion(&[&dense_hits, &sparse_hits, &fts_hits], req.rrf_k);
+        // stage 2: reciprocal rank fusion over dense + BM25
+        let fused = reciprocal_rank_fusion(&[&dense_hits, &fts_hits], req.rrf_k);
         let rescore_n = (req.limit * RESCORE_FACTOR).max(RESCORE_MIN);
         let fused_max = fused.first().map(|p| p.score).unwrap_or(1.0);
 
-        // stage 3: ColBERT MaxSim rescoring of the top fused candidates,
-        // batched into a single retrieve from the memmap-backed multivectors
-        let cand_ids: Vec<ragnarok_core::ChunkId> =
-            fused.iter().take(rescore_n).map(|p| p.id).collect();
-        let colbert_map: std::collections::HashMap<_, _> = self
-            .vectors
-            .colbert_scores(&cand_ids, &q.colbert)?
-            .into_iter()
-            .collect();
+        // stage 3: ColBERT MaxSim rescoring — DISABLED in the S5
+        // dense-only bridge (the multivector channel returns in R2).
+        // The stage structure is kept so R2 re-enables it cleanly: an
+        // empty score map makes every candidate score 0, i.e. the fused
+        // RRF order passes through scaled by (1 - colbert_weight).
+        // TODO(R2): restore `colbert_scores` retrieval here.
+        let _ = &q.colbert;
+        let colbert_map: std::collections::HashMap<ChunkId, f32> =
+            std::collections::HashMap::new();
         let mut rescored: Vec<(ScoredPoint, f32)> = fused
             .iter()
             .take(rescore_n)
@@ -325,7 +340,7 @@ impl SearchEngine {
             if pool.len() >= want {
                 break;
             }
-            if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(p.id)? {
+            if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(p.id).await? {
                 if !perm.allows(&doc.id.to_string()) {
                     continue;
                 }
@@ -375,6 +390,7 @@ impl SearchEngine {
             let vecs: std::collections::HashMap<ChunkId, Vec<f32>> = self
                 .vectors
                 .dense_vectors(&ids)
+                .await
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
@@ -431,37 +447,38 @@ impl SearchEngine {
         let q = self.embedder.embed_query(&req.query).await?;
         let dense = self
             .vectors
-            .dense_search(&q.dense, req.dense_candidates, None)?;
-        let sparse = self
-            .vectors
-            .sparse_search(&q.sparse, req.sparse_candidates, None)?;
+            .dense_search(&q.dense, req.dense_candidates, None)
+            .await?;
         let fts: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             self.meta
-                .lexical_search(&req.query, req.fts_candidates)?
+                .lexical_search(&req.query, req.fts_candidates)
+                .await?
                 .into_iter()
                 .map(|(id, score)| ScoredPoint { id, score })
                 .collect()
         } else {
             Vec::new()
         };
-        Ok(reciprocal_rank_fusion(&[&dense, &sparse, &fts], req.rrf_k))
+        Ok(reciprocal_rank_fusion(&[&dense, &fts], req.rrf_k))
     }
 
-    pub fn stats(&self) -> Result<EngineStats> {
-        // each point carries all three named representations
-        let points = self.vectors.len();
+    pub async fn stats(&self) -> Result<EngineStats> {
+        // one point per chunk; the sparse/colbert channels are gone in
+        // the S5 dense-only bridge (fields kept for API compatibility)
+        let points = self.vectors.len().await;
         Ok(EngineStats {
-            documents: self.meta.doc_count()?,
-            chunks: self.meta.chunk_count()?,
+            documents: self.meta.doc_count().await?,
+            chunks: self.meta.chunk_count().await?,
             dense_points: points,
-            sparse_docs: points,
-            colbert_docs: points,
+            sparse_docs: 0,
+            colbert_docs: 0,
         })
     }
 
-    /// Persist vector snapshot (metadata lives in SQLite already).
-    pub fn snapshot(&self) -> Result<()> {
-        self.vectors.snapshot()
+    /// Durability is the qdrant server's job (WAL) — no local snapshot.
+    /// Kept for call-site compatibility.
+    pub async fn snapshot(&self) -> Result<()> {
+        self.vectors.snapshot().await
     }
 }
 
@@ -471,10 +488,39 @@ mod tests {
     use ragnarok_core::{document_id, DocType, SourceId};
     use ragnarok_inference::HashingEmbedder;
 
-    pub(super) async fn engine() -> (tempfile::TempDir, Arc<SearchEngine>) {
+    /// Engine on throwaway sqlite metadata + a reserved qdrant-server
+    /// collection (S1 harness). The collection guard is returned so the
+    /// collection lives exactly as long as the test needs it.
+    pub(super) async fn engine(
+    ) -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let e = SearchEngine::open(dir.path(), Arc::new(HashingEmbedder::default()), 1024).unwrap();
-        (dir, e)
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine");
+        let meta = Arc::new(MetadataStore::sqlite(&dir.path().join("ragnarok.db")).unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+        )
+        .await
+        .unwrap();
+        (dir, col, e)
+    }
+
+    /// QdrantConfig pointing at the shared test server + `col`'s name.
+    pub(super) fn qdrant_config(
+        col: &ragnarok_testsupport::QdrantTestCollection,
+    ) -> QdrantConfig {
+        QdrantConfig {
+            url: Some(col.grpc_url().to_string()),
+            collection: Some(col.name().to_string()),
+        }
     }
 
     fn chunk(doc: DocumentId, i: u32, text: &str) -> Chunk {
@@ -513,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_search_ranks_relevant_first() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/cats.txt", "cats are fluffy pets that purr").await;
         index(&e, "/dogs.txt", "dogs are loyal pets that bark").await;
         index(&e, "/physics.txt", "quantum electrodynamics lecture").await;
@@ -527,36 +573,45 @@ mod tests {
 
     #[tokio::test]
     async fn delete_document_removes_hits() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         let doc = index(&e, "/a.txt", "unique pangolin sentence").await;
         let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(e.delete_document(doc).unwrap());
+        assert!(e.delete_document(doc).await.unwrap());
         let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
         assert!(hits.is_empty());
-        assert!(!e.delete_document(doc).unwrap());
+        assert!(!e.delete_document(doc).await.unwrap());
     }
 
     #[tokio::test]
     async fn stats_and_snapshot() {
-        let (t, e) = engine().await;
+        let (t, col, e) = engine().await;
         index(&e, "/a.txt", "alpha beta gamma").await;
-        let s = e.stats().unwrap();
+        let s = e.stats().await.unwrap();
         assert_eq!(s.documents, 1);
         assert_eq!(s.chunks, 1);
-        assert_eq!(s.colbert_docs, 1);
-        e.snapshot().unwrap();
-        // reopen from disk — the WAL is single-writer, so the first engine
-        // must release its lock before a second one can open the same dir
+        assert_eq!(s.dense_points, 1);
+        e.snapshot().await.unwrap();
+        // reopen against the same qdrant collection — the server owns
+        // durability, so the second engine sees the points immediately
         drop(e);
-        let e2 = SearchEngine::open(t.path(), Arc::new(HashingEmbedder::default()), 1024).unwrap();
+        let meta2 = Arc::new(MetadataStore::sqlite(&t.path().join("ragnarok.db")).unwrap());
+        let e2 = SearchEngine::open(
+            t.path(),
+            meta2,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+        )
+        .await
+        .unwrap();
         let hits = e2.search(&SearchRequest::new("alpha")).await.unwrap();
         assert_eq!(hits[0].path, "/a.txt");
     }
 
     #[tokio::test]
     async fn index_rejects_mismatched_lengths() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         let doc = document_id(&SourceId::from("s"), "/x");
         let rec = DocumentRecord {
             id: doc,
@@ -578,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_candidates_returns_fused_ids() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         let id = index(&e, "/c.txt", "candidate retrieval path").await;
         let cands = e
             .raw_candidates(&SearchRequest::new("retrieval"))
@@ -590,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn fts_channel_boosts_exact_term_candidates() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         let a = index(&e, "/a.txt", "ZebraQuoll Seltenheit steht hier").await;
         index(&e, "/b.txt", "gaenzlich anderer inhalt ohne begriff").await;
         let cid = ragnarok_core::chunk_id(a, 0);
@@ -611,17 +666,17 @@ mod tests {
 
     #[tokio::test]
     async fn reindex_replaces_old_chunks() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/r.txt", "version one text").await;
         index(&e, "/r.txt", "version two text").await; // same path -> same doc id
-        let s = e.stats().unwrap();
+        let s = e.stats().await.unwrap();
         assert_eq!(s.documents, 1);
         assert_eq!(s.chunks, 1); // replaced, not duplicated
     }
 
     #[tokio::test]
     async fn limit_is_respected() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         for i in 0..8 {
             index(&e, &format!("/{i}.txt"), &format!("shared token doc {i}")).await;
         }
@@ -661,7 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn reranker_reorders_top_candidates() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token pick-me beta").await;
         index(&e, "/c.txt", "shared token gamma").await;
@@ -687,7 +742,7 @@ mod tests {
 
     #[tokio::test]
     async fn rerank_top_zero_disables_stage() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token pick-me beta").await;
         let mut base_req = SearchRequest::new("shared token");
@@ -714,7 +769,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_reranker_keeps_hybrid_order() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token beta").await;
         let baseline = e.search(&SearchRequest::new("shared token")).await.unwrap();
@@ -731,7 +786,7 @@ mod tests {
 
     #[tokio::test]
     async fn lexical_reranker_promotes_best_coverage() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         // hybrid (hashing) ranks all "purr"-docs similar; the lexical
         // reranker scores query-token coverage
         index(&e, "/partial.txt", "cats sleep all day").await;
@@ -865,7 +920,7 @@ mod mmr_prf_tests {
 
     #[tokio::test]
     async fn mmr_lambda_zero_preserves_order_exactly() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/a.txt", "apple banana cherry fruit salad").await;
         index(&e, "/b.txt", "apple banana cherry fruit bowl").await;
         index(&e, "/c.txt", "completely different zebra topic").await;
@@ -901,7 +956,7 @@ mod mmr_prf_tests {
 
     #[tokio::test]
     async fn prf_expands_and_merges_deterministically() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(
             &e,
             "/a.txt",
@@ -947,7 +1002,7 @@ mod boost_tests {
     /// verbatim outranks one that only overlaps loosely.
     #[tokio::test]
     async fn literal_match_boost_prefers_exact_wording() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/exact.txt", "Wartungsvertrag Sensorik SHM-31 Laufzeit").await;
         index(&e, "/loose.txt", "Instandhaltung Vereinbarung Zeitraum").await;
 
@@ -969,7 +1024,7 @@ mod boost_tests {
     /// `exact_boost = 0` leaves both score and order untouched.
     #[tokio::test]
     async fn boost_zero_is_identical() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/a.txt", "alpha beta gamma").await;
         index(&e, "/b.txt", "alpha beta delta").await;
         let mut req = SearchRequest::new("alpha beta");
@@ -993,7 +1048,7 @@ mod lexical_tests {
     /// exact terms match, unrelated docs don't appear.
     #[tokio::test]
     async fn lexical_mode_matches_keywords() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(
             &e,
             "/invoice.txt",
@@ -1019,7 +1074,7 @@ mod lexical_tests {
     /// AND semantics: all terms must occur — partial matches drop out.
     #[tokio::test]
     async fn lexical_and_semantics() {
-        let (_t, e) = engine().await;
+        let (_t, _col, e) = engine().await;
         index(&e, "/both.txt", "alpha und beta zusammen").await;
         index(&e, "/only-one.txt", "nur alpha allein hier").await;
 

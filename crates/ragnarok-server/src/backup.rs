@@ -72,9 +72,9 @@ pub async fn create(
         .as_secs();
     let name = format!("{PREFIX}{ts}.db");
     let dest = dir.join(&name);
-    st.engine.meta.backup_to(&dest)?;
+    st.engine.meta.backup_to(&dest).await?;
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    audit_admin(&st, &a, "backup.create", Some(&name), None);
+    audit_admin(&st, &a, "backup.create", Some(&name), None).await;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "name": name, "bytes": bytes })),
@@ -143,6 +143,6 @@ pub async fn delete(
         return Err(ragnarok_core::Error::InvalidInput(format!("backup {name} not found")).into());
     }
     std::fs::remove_file(&path).map_err(ragnarok_core::Error::from)?;
-    audit_admin(&st, &a, "backup.delete", Some(&name), None);
+    audit_admin(&st, &a, "backup.delete", Some(&name), None).await;
     Ok(Json(serde_json::json!({ "deleted": name })))
 }

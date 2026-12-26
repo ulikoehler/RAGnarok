@@ -243,7 +243,12 @@ impl IngestPipeline {
         };
 
         // dedupe: same path+hash -> skip; same hash elsewhere -> reindex cheaply
-        if let Some(existing) = self.engine.meta.get_document_by_path(source_id, path_str)? {
+        if let Some(existing) = self
+            .engine
+            .meta
+            .get_document_by_path(source_id, path_str)
+            .await?
+        {
             if existing.hash == hash {
                 self.emit_ingest(source_id, path_str, IngestStatus::Skipped);
                 return Ok(IngestOutcome::Skipped);
@@ -287,7 +292,8 @@ impl IngestPipeline {
         if let Some(existing) = self
             .engine
             .meta
-            .get_document_by_path(source_id, virtual_path)?
+            .get_document_by_path(source_id, virtual_path)
+            .await?
         {
             if existing.hash == hash {
                 self.emit_ingest(source_id, virtual_path, IngestStatus::Skipped);
@@ -307,7 +313,7 @@ impl IngestPipeline {
             .await?;
         // persist raw bytes so the document viewer can stream virtual docs
         if out == IngestOutcome::Indexed {
-            self.engine.meta.put_blob(doc_id, bytes)?;
+            self.engine.meta.put_blob(doc_id, bytes).await?;
         }
         Ok(out)
     }
@@ -386,8 +392,13 @@ impl IngestPipeline {
             // nothing indexable — and if a previous version WAS indexed,
             // its chunks are stale now: drop the record so an emptied
             // file can't keep answering searches with old content
-            if let Some(existing) = self.engine.meta.get_document_by_path(source_id, path_str)? {
-                self.engine.delete_document(existing.id)?;
+            if let Some(existing) = self
+                .engine
+                .meta
+                .get_document_by_path(source_id, path_str)
+                .await?
+            {
+                self.engine.delete_document(existing.id).await?;
             }
             self.emit_ingest(source_id, path_str, IngestStatus::Skipped);
             return Ok(IngestOutcome::Unsupported);
@@ -417,7 +428,7 @@ impl IngestPipeline {
         // a GPU that died mid-run is reported by the pool — persist the
         // reason so later boots start on CPU instead of re-crashing
         if let Some(reason) = self.pool.gpu_dead() {
-            let _ = self.engine.meta.set_setting("gpu_dead", &reason);
+            let _ = self.engine.meta.set_setting("gpu_dead", &reason).await;
         }
         result?;
         self.mark_indexed();
@@ -452,6 +463,7 @@ impl IngestPipeline {
             .engine
             .meta
             .get_document_by_path(source_id, &child_path)
+            .await
             .ok()
             .flatten()
         {
@@ -499,9 +511,10 @@ impl IngestPipeline {
         if let Some(doc) = self
             .engine
             .meta
-            .get_document_by_path(source_id, &path_str)?
+            .get_document_by_path(source_id, &path_str)
+            .await?
         {
-            self.engine.delete_document(doc.id)?;
+            self.engine.delete_document(doc.id).await?;
             self.emit_ingest(source_id, &path_str, IngestStatus::Deleted);
             return Ok(true);
         }
@@ -637,6 +650,7 @@ impl IngestPipeline {
                                 .engine
                                 .meta
                                 .get_document_by_path(&source.id, &path_str)
+                                .await
                                 .ok()
                                 .flatten()
                                 .is_some();
@@ -713,7 +727,8 @@ impl IngestPipeline {
         let existing = self
             .engine
             .meta
-            .get_document_by_path(source_id, &doc.vpath)?;
+            .get_document_by_path(source_id, &doc.vpath)
+            .await?;
         if let (Some(e), Some(h)) = (&existing, &doc.etag) {
             if &e.hash == h {
                 self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
@@ -863,14 +878,14 @@ impl IngestPipeline {
         // children (`parent#att:*`) are never in the listing — they live
         // or die with their parent (delete_document cascades), so a
         // child whose parent is still advertised must NOT be swept.
-        for rec in self.engine.meta.list_documents(Some(&source.id))? {
+        for rec in self.engine.meta.list_documents(Some(&source.id)).await? {
             let child_of_seen = rec
                 .path
                 .split_once("#att:")
                 .map(|(parent, _)| seen.contains(parent))
                 .unwrap_or(false);
             if !seen.contains(&rec.path) && !child_of_seen {
-                self.engine.delete_document(rec.id)?;
+                self.engine.delete_document(rec.id).await?;
                 self.emit_ingest(&source.id, &rec.path, IngestStatus::Deleted);
             }
         }
@@ -929,6 +944,7 @@ impl IngestPipeline {
                         .engine
                         .meta
                         .list_documents(Some(&source.id))
+                        .await
                         .map(|d| d.len() as u64)
                         .unwrap_or(0);
                     self.set_state(&source.id, |s| {
@@ -969,7 +985,7 @@ impl IngestPipeline {
         self.set_state(source_id, |s| s.files_total = mb.exists as u64);
 
         // UIDVALIDITY change invalidates all stored UIDs -> resync from 0
-        let state = self.engine.meta.imap_get(source_id, mailbox)?;
+        let state = self.engine.meta.imap_get(source_id, mailbox).await?;
         let mut last_uid = match state {
             Some((v, uid)) if v == mb.uid_validity => uid,
             _ => 0,
@@ -995,7 +1011,8 @@ impl IngestPipeline {
                 last_uid = highest;
                 self.engine
                     .meta
-                    .imap_update(source_id, mailbox, mb.uid_validity, last_uid)?;
+                    .imap_update(source_id, mailbox, mb.uid_validity, last_uid)
+                    .await?;
             }
             if batch_len < 256 {
                 break;
@@ -1016,7 +1033,7 @@ impl IngestPipeline {
         let mut handles = Vec::new();
         for src in sources {
             // persist source registration
-            let _ = self.engine.meta.upsert_source(&src);
+            let _ = self.engine.meta.upsert_source(&src).await;
             // stop any task still running for this source (rescan /
             // re-register) — otherwise watchers and pollers stack up
             self.stop_source(&src.id);
@@ -1090,14 +1107,22 @@ mod tests {
     use super::*;
     use ragnarok_core::{CrawlerConfig, DocType, ResourceConfig};
     use ragnarok_inference::HashingEmbedder;
-    use ragnarok_store::{MetadataDb, VectorEngine};
+    use ragnarok_store::{MetadataStore, SearchEngine};
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
-        let meta = Arc::new(MetadataDb::open(&dir.join("m.db")).unwrap());
-        let vectors = VectorEngine::open(&dir.join("v"), 1024).unwrap();
+        let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("pipeline");
+        let qcfg = ragnarok_core::QdrantConfig {
+            url: Some(q.grpc_url().to_string()),
+            collection: Some(col.name().to_string()),
+        };
+        std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine = Arc::new(SearchEngine::new(vectors, meta, embedder.clone()));
+        let engine = SearchEngine::open(dir, meta, embedder.clone(), 1024, &qcfg)
+            .await
+            .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp.clone());
         let (tx, _rx) = broadcast::channel(16);
@@ -1182,7 +1207,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let st = p.states().into_iter().find(|s| s.source_id == sid);
-                if p.engine.meta.doc_count().unwrap() == 1
+                if p.engine.meta.doc_count().await.unwrap() == 1
                     && st.is_some_and(|s| s.status == SyncStatus::Watching)
                 {
                     break;
@@ -1199,7 +1224,7 @@ mod tests {
         fs::write(docs.path().join("two.txt"), "delta echo foxtrot").unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if p.engine.meta.doc_count().unwrap() == 2 {
+                if p.engine.meta.doc_count().await.unwrap() == 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1212,7 +1237,7 @@ mod tests {
         fs::remove_file(docs.path().join("two.txt")).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if p.engine.meta.doc_count().unwrap() == 1 {
+                if p.engine.meta.doc_count().await.unwrap() == 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1250,7 +1275,7 @@ mod tests {
         let st = p.states().into_iter().find(|s| s.source_id == sid).unwrap();
         assert_eq!(st.status, SyncStatus::Idle);
         assert!(st.last_sync.is_some());
-        assert_eq!(p.engine.meta.doc_count().unwrap(), 1);
+        assert_eq!(p.engine.meta.doc_count().await.unwrap(), 1);
     }
 
     /// Unsupported file type is skipped, not an error.
@@ -1297,6 +1322,7 @@ mod tests {
             .engine
             .meta
             .list_sources()
+            .await
             .unwrap()
             .iter()
             .any(|s| s.id == src.id));
@@ -1402,7 +1428,7 @@ mod tests {
         // wait until the cycle indexed the message
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if p.engine.meta.doc_count().unwrap() >= 1 {
+                if p.engine.meta.doc_count().await.unwrap() >= 1 {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1418,12 +1444,13 @@ mod tests {
             .engine
             .meta
             .get_document_by_path(&sid, "imap://INBOX/77.eml")
+            .await
             .unwrap()
             .expect("virtual doc indexed");
         assert_eq!(doc.doc_type, DocType::Email);
-        assert!(p.engine.meta.get_blob(doc.id).unwrap().is_some());
+        assert!(p.engine.meta.get_blob(doc.id).await.unwrap().is_some());
         assert_eq!(
-            p.engine.meta.imap_get(&sid, "INBOX").unwrap(),
+            p.engine.meta.imap_get(&sid, "INBOX").await.unwrap(),
             Some((55, 77))
         );
 
@@ -1528,22 +1555,23 @@ mod tests {
             },
         );
         let sid = src.id.clone();
-        p.engine.meta.upsert_source(&src).unwrap();
+        p.engine.meta.upsert_source(&src).await.unwrap();
         let cancel = CancellationToken::new();
 
         // cycle 1: both pages indexed, OCR/strip path — no blobs stored
         let n = p.remote_cycle(&src, &cancel).await.unwrap();
         assert_eq!(n, 2);
-        assert_eq!(p.engine.meta.doc_count().unwrap(), 2);
+        assert_eq!(p.engine.meta.doc_count().await.unwrap(), 2);
         assert!(hits.lock().unwrap().len() >= 2);
         let rec = p
             .engine
             .meta
             .get_document_by_path(&sid, &format!("{base}/a"))
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(rec.hash, "\"e-/a\""); // remote etag is the hash
-        assert!(p.engine.meta.get_blob(rec.id).unwrap().is_none());
+        assert!(p.engine.meta.get_blob(rec.id).await.unwrap().is_none());
         let hits_search = p
             .engine
             .search(&ragnarok_core::SearchRequest::new("alpha inhalt"))
@@ -1563,11 +1591,12 @@ mod tests {
         }
         let n = p.remote_cycle(&src, &cancel).await.unwrap();
         assert_eq!(n, 0);
-        assert_eq!(p.engine.meta.doc_count().unwrap(), 1);
+        assert_eq!(p.engine.meta.doc_count().await.unwrap(), 1);
         assert!(p
             .engine
             .meta
             .get_document_by_path(&sid, &format!("{base}/b"))
+            .await
             .unwrap()
             .is_none());
     }
@@ -1608,6 +1637,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&src, "/mail/m.eml#att:rechnung.txt")
+            .await
             .unwrap()
             .expect("child doc missing");
         assert_eq!(child.metadata["parent"], "/mail/m.eml");
@@ -1624,20 +1654,22 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .ingest_virtual(&src, "/mail/m.eml", &eml_with_txt_attachment())
             .await
             .unwrap();
-        let docs = p.engine.meta.list_documents(Some(&src)).unwrap();
+        let docs = p.engine.meta.list_documents(Some(&src)).await.unwrap();
         assert_eq!(docs.iter().filter(|d| d.path.contains("#att:")).count(), 1);
         // cascade: deleting the parent removes the child
         let parent = p
             .engine
             .meta
             .get_document_by_path(&src, "/mail/m.eml")
+            .await
             .unwrap()
             .unwrap();
-        p.engine.delete_document(parent.id).unwrap();
+        p.engine.delete_document(parent.id).await.unwrap();
         assert!(p
             .engine
             .meta
             .get_document_by_path(&src, "/mail/m.eml#att:rechnung.txt")
+            .await
             .unwrap()
             .is_none());
     }
@@ -1660,6 +1692,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&src, "/docs/a.zip#att:notizen.txt")
+            .await
             .unwrap()
             .is_some());
         // .bin member has no parser → skipped individually, not fatal
@@ -1667,6 +1700,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&src, "/docs/a.zip#att:binary.bin")
+            .await
             .unwrap()
             .is_none());
         // search hits the member content
@@ -1701,7 +1735,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             },
         );
         let sid = src.id.clone();
-        p.engine.meta.upsert_source(&src).unwrap();
+        p.engine.meta.upsert_source(&src).await.unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
 
         let parent_path = "maildir://INBOX/1001.eml";
@@ -1711,12 +1745,14 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&sid, parent_path)
+            .await
             .unwrap()
             .is_some());
         assert!(
             p.engine
                 .meta
                 .get_document_by_path(&sid, &child_path)
+                .await
                 .unwrap()
                 .is_some(),
             "attachment child swept by remote_cycle"
@@ -1728,6 +1764,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&sid, &child_path)
+            .await
             .unwrap()
             .is_some());
 
@@ -1738,12 +1775,14 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .engine
             .meta
             .get_document_by_path(&sid, parent_path)
+            .await
             .unwrap()
             .is_none());
         assert!(p
             .engine
             .meta
             .get_document_by_path(&sid, &child_path)
+            .await
             .unwrap()
             .is_none());
     }

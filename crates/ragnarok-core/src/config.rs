@@ -13,8 +13,113 @@ pub struct RagnarokConfig {
     pub resources: ResourceConfig,
     pub crawler: CrawlerConfig,
     pub inference: InferenceConfig,
+    pub storage: StorageConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
+}
+
+/// External storage backends. `[storage.postgres]` opts into PostgreSQL
+/// as the metadata system of record (epic S); absent = legacy SQLite
+/// path stays in effect until the S3–S5 cutover.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    pub postgres: Option<PostgresConfig>,
+    /// Qdrant server endpoint for the vector store (S5). Unlike postgres
+    /// this is not opt-in — qdrant server is the only vector backend, so
+    /// an absent section resolves to localhost defaults.
+    pub qdrant: Option<QdrantConfig>,
+}
+
+impl StorageConfig {
+    /// Effective qdrant settings: the `[storage.qdrant]` table when
+    /// present, otherwise defaults (localhost gRPC, `chunks` collection).
+    pub fn qdrant_config(&self) -> QdrantConfig {
+        self.qdrant.clone().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostgresConfig {
+    /// `postgres://user:pass@host:port/db` — contains credentials and is
+    /// NEVER logged. Falls back to the `RAGNAROK_PG_URL` env var when
+    /// unset; the config-file value wins over the env var.
+    pub url: Option<String>,
+    /// Maximum connections in the deadpool pool.
+    pub pool_size: usize,
+}
+
+impl Default for PostgresConfig {
+    fn default() -> Self {
+        PostgresConfig {
+            url: None,
+            pool_size: 8,
+        }
+    }
+}
+
+impl PostgresConfig {
+    /// Effective connection URL: config value first, then
+    /// `RAGNAROK_PG_URL`. `None` when neither is set.
+    pub fn resolved_url(&self) -> Option<String> {
+        self.url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RAGNAROK_PG_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+    }
+}
+
+/// Qdrant server connection settings (`[storage.qdrant]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QdrantConfig {
+    /// gRPC endpoint, e.g. `http://127.0.0.1:6334` (qdrant's gRPC port —
+    /// REST is 6333). Falls back to `RAGNAROK_QDRANT_URL`, then
+    /// `http://127.0.0.1:6334`.
+    pub url: Option<String>,
+    /// Collection holding the chunk vectors. Default `chunks`.
+    pub collection: Option<String>,
+}
+
+impl QdrantConfig {
+    /// Effective gRPC URL: config value, then `RAGNAROK_QDRANT_URL`,
+    /// then the localhost default. Always `Some` — qdrant server is a
+    /// hard dependency since S5.
+    pub fn resolved_url(&self) -> String {
+        self.url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RAGNAROK_QDRANT_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:6334".to_string())
+    }
+
+    /// Effective collection name (default `chunks`).
+    pub fn resolved_collection(&self) -> String {
+        self.collection
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "chunks".to_string())
+    }
+
+    /// `scheme://host:port` rendering of the resolved URL for logs —
+    /// strips any userinfo so credentials can never leak into output.
+    pub fn endpoint_label(&self) -> String {
+        let url = self.resolved_url();
+        let after_scheme = url.split("://").nth(1).unwrap_or(&url);
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let scheme = url.split("://").next().unwrap_or("http");
+        format!("{scheme}://{host_port}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +291,7 @@ impl Default for RagnarokConfig {
             resources: ResourceConfig::default(),
             crawler: CrawlerConfig::default(),
             inference: InferenceConfig::default(),
+            storage: StorageConfig::default(),
             sources: Vec::new(),
         }
     }
@@ -411,10 +517,6 @@ impl RagnarokConfig {
         self.data_dir.join("ragnarok.db")
     }
 
-    pub fn vector_dir(&self) -> PathBuf {
-        self.data_dir.join("vectorstore")
-    }
-
     /// Validate numeric invariants; called once at startup.
     pub fn validate(&self) -> Result<()> {
         let r = &self.resources;
@@ -437,6 +539,18 @@ impl RagnarokConfig {
         }
         if !(0.0..1.0).contains(&c.chunk_overlap) {
             return Err(Error::Config("chunk_overlap must be in [0,1)".into()));
+        }
+        if let Some(pg) = &self.storage.postgres {
+            if pg.resolved_url().is_none() {
+                return Err(Error::Config(
+                    "[storage.postgres] requires `url` or the RAGNAROK_PG_URL env var".into(),
+                ));
+            }
+            if pg.pool_size == 0 || pg.pool_size > 256 {
+                return Err(Error::Config(
+                    "storage.postgres.pool_size must be in 1..=256".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -575,10 +689,85 @@ mod tests {
     }
 
     #[test]
+    fn storage_postgres_config() {
+        // unknown keys inside [storage.postgres] are rejected
+        let err = toml::from_str::<RagnarokConfig>(
+            r#"
+            [storage.postgres]
+            typo_key = 1
+            url = "postgres://u:p@127.0.0.1:5432/db"
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        // section parses; pool_size defaults to 8
+        let cfg: RagnarokConfig = toml::from_str(
+            r#"
+            [storage.postgres]
+            url = "postgres://u:p@127.0.0.1:5432/db"
+            "#,
+        )
+        .unwrap();
+        let pg = cfg.storage.postgres.as_ref().unwrap();
+        assert_eq!(pg.pool_size, 8);
+        assert_eq!(
+            pg.resolved_url().as_deref(),
+            Some("postgres://u:p@127.0.0.1:5432/db")
+        );
+    }
+
+    #[test]
+    fn storage_qdrant_config() {
+        let cfg: RagnarokConfig = toml::from_str(
+            "[storage.qdrant]\nurl = \"http://qdrant:6334\"\ncollection = \"docs\"\n",
+        )
+        .unwrap();
+        let q = cfg.storage.qdrant_config();
+        assert_eq!(q.resolved_url(), "http://qdrant:6334");
+        assert_eq!(q.resolved_collection(), "docs");
+
+        // absent section → localhost gRPC default + `chunks` collection
+        let cfg2: RagnarokConfig = toml::from_str("").unwrap();
+        let q2 = cfg2.storage.qdrant_config();
+        assert_eq!(q2.resolved_url(), "http://127.0.0.1:6334");
+        assert_eq!(q2.resolved_collection(), "chunks");
+    }
+
+    #[test]
+    fn storage_postgres_env_fallback() {
+        // env supplies the URL when config omits it; config wins when both
+        std::env::set_var("RAGNAROK_PG_URL", "postgres://e:p@h:5432/envdb");
+        let cfg: RagnarokConfig = toml::from_str("[storage.postgres]\n").unwrap();
+        let pg = cfg.storage.postgres.as_ref().unwrap();
+        assert_eq!(
+            pg.resolved_url().as_deref(),
+            Some("postgres://e:p@h:5432/envdb")
+        );
+        cfg.validate().unwrap();
+
+        let cfg2: RagnarokConfig =
+            toml::from_str("[storage.postgres]\nurl = \"postgres://c:p@h:5432/cfgdb\"\n").unwrap();
+        assert_eq!(
+            cfg2.storage
+                .postgres
+                .as_ref()
+                .unwrap()
+                .resolved_url()
+                .as_deref(),
+            Some("postgres://c:p@h:5432/cfgdb")
+        );
+        std::env::remove_var("RAGNAROK_PG_URL");
+
+        // section present but no url anywhere → validation error
+        let cfg3: RagnarokConfig = toml::from_str("[storage.postgres]\n").unwrap();
+        assert!(cfg3.validate().is_err());
+    }
+
+    #[test]
     fn derived_paths() {
         let cfg = RagnarokConfig::default();
         assert!(cfg.db_path().ends_with("ragnarok.db"));
-        assert!(cfg.vector_dir().ends_with("vectorstore"));
         assert!(cfg.data_dir.ends_with("ragnarok"));
     }
 }

@@ -271,11 +271,19 @@ async fn save_checkpoint(st: &ChatState, tid: &str, resume: &AgentResume) {
         None,
     )
     .to_string();
-    st.app.engine.meta.chat_checkpoint(tid, &pending, &live);
+    st.app
+        .engine
+        .meta
+        .chat_checkpoint(tid, &pending, &live)
+        .await;
 }
 
-fn save_live(st: &ChatState, tid: &str, live: Value) {
-    st.app.engine.meta.chat_save_live(tid, &live.to_string());
+async fn save_live(st: &ChatState, tid: &str, live: Value) {
+    st.app
+        .engine
+        .meta
+        .chat_save_live(tid, &live.to_string())
+        .await;
 }
 
 /// Park a resumable run: persist the context, release the claim and tell
@@ -298,7 +306,7 @@ async fn park_run(
             None,
         )
         .to_string();
-        st.app.engine.meta.chat_park_run(tid, &p, &live);
+        st.app.engine.meta.chat_park_run(tid, &p, &live).await;
     }
     sse(
         tx,
@@ -342,7 +350,7 @@ pub fn spawn_agent(st: Arc<ChatState>, params: RunParams) {
             // Release the claim but KEEP pending_state/live_state — a
             // failed resume stays /continue-able (same guarantee as
             // RiskMaster). chat_finish_run would wipe the parked context.
-            let _ = st.app.engine.meta.chat_fail_run(&tid);
+            let _ = st.app.engine.meta.chat_fail_run(&tid).await;
             sse(&tx, &json!({ "type": "error", "message": e })).await;
         }
     });
@@ -350,7 +358,7 @@ pub fn spawn_agent(st: Arc<ChatState>, params: RunParams) {
 
 async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), String> {
     let meta = &st.app.engine.meta;
-    let settings = meta.chat_settings().map_err(|e| e.to_string())?;
+    let settings = meta.chat_settings().await.map_err(|e| e.to_string())?;
     if settings.base_url.trim().is_empty() {
         return Err(
             "Kein LLM-Provider konfiguriert — Basis-URL unter PUT /api/v1/chat/settings setzen."
@@ -379,6 +387,7 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
             None => {
                 let history = meta
                     .chat_history(tid, HISTORY_LIMIT)
+                    .await
                     .map_err(|e| e.to_string())?;
                 let mut messages = vec![json!({ "role": "system", "content": system_prompt() })];
                 for (_id, _seq, role, content, _c, _r, _m, _at) in &history {
@@ -413,7 +422,7 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
 
     for _step in 0..max_steps {
         steps_done += 1;
-        meta.chat_heartbeat(tid);
+        meta.chat_heartbeat(tid).await;
         save_checkpoint(
             st,
             tid,
@@ -430,7 +439,7 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
         .await;
         // --- stop/steer control: drain queued steering into the context;
         // a stop parks the run resumably.
-        let (cancelled, steered) = meta.chat_poll_control(tid);
+        let (cancelled, steered) = meta.chat_poll_control(tid).await;
         for s in steered {
             messages.push(json!({
                 "role": "user",
@@ -526,7 +535,7 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
             };
             if last_control_poll.elapsed() > std::time::Duration::from_millis(CONTROL_POLL_MS) {
                 last_control_poll = std::time::Instant::now();
-                if meta.chat_is_cancel(tid) {
+                if meta.chat_is_cancel(tid).await {
                     cancelled_mid_stream = true;
                     break;
                 }
@@ -543,7 +552,8 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
                         &params.model,
                         None,
                     ),
-                );
+                )
+                .await;
             }
             buf.extend_from_slice(&chunk);
             for event in drain_sse_events(&mut buf) {
@@ -678,7 +688,7 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
         for (id, name, args) in pending_calls.values() {
             // Stop between executions: run calls keep a schema-valid
             // assistant+tool pair; unrun calls are simply absent.
-            if meta.chat_is_cancel(tid) {
+            if meta.chat_is_cancel(tid).await {
                 if !assistant_tool_calls.is_empty() {
                     messages.push(json!({
                         "role": "assistant",
@@ -719,7 +729,8 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
                     &params.model,
                     Some((name, pos)),
                 ),
-            );
+            )
+            .await;
             if !allowed.contains(name.as_str()) {
                 sse(
                     &tx,
@@ -815,7 +826,8 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
                 st,
                 tid,
                 live_state_json(&content_acc, &reasoning_acc, &tool_log, &params.model, None),
-            );
+            )
+            .await;
             assistant_tool_calls.push(json!({
                 "id": id, "type": "function",
                 "function": { "name": name, "arguments": args },
@@ -873,41 +885,52 @@ async fn agent_inner(st: &Arc<ChatState>, params: RunParams) -> Result<(), Strin
     }
 
     // --- persist assistant message + tool call rows ---
-    let _ = st.app.engine.meta.chat_finish_run(
-        tid,
-        &serde_json::to_string(&todos).unwrap_or_else(|_| "[]".into()),
-    );
+    let _ = st
+        .app
+        .engine
+        .meta
+        .chat_finish_run(
+            tid,
+            &serde_json::to_string(&todos).unwrap_or_else(|_| "[]".into()),
+        )
+        .await;
     let msg_id = uuid::Uuid::new_v4().to_string();
-    let _ = st.app.engine.meta.chat_add_message(
-        tid,
-        &msg_id,
-        "assistant",
-        &content_acc,
-        "[]",
-        &reasoning_acc,
-        &params.model,
-    );
+    let _ = st
+        .app
+        .engine
+        .meta
+        .chat_add_message(
+            tid,
+            &msg_id,
+            "assistant",
+            &content_acc,
+            "[]",
+            &reasoning_acc,
+            &params.model,
+        )
+        .await;
     for (i, call) in tool_log.iter().enumerate() {
-        let _ =
-            st.app
-                .engine
-                .meta
-                .chat_add_tool_call(&ragnarok_store::metadata::ChatToolCallInsert {
-                    message_id: &msg_id,
-                    seq: i as i64,
-                    name: call["name"].as_str().unwrap_or_default(),
-                    arguments: call.get("arguments").map(|a| a.to_string()),
-                    // Results are elided (can be megabytes) — the row keeps the
-                    // sentinel, like RiskMaster's TOOL_RESULT_ELIDED.
-                    result: Some("{\"elided\":true}".to_owned()),
-                    status: call["status"].as_str().unwrap_or("ok"),
-                    duration_ms: call["durationMs"].as_i64(),
-                    pos: call["pos"].as_i64(),
-                    ref_json: call
-                        .get("ref")
-                        .filter(|r| !r.is_null())
-                        .map(|r| r.to_string()),
-                });
+        let _ = st
+            .app
+            .engine
+            .meta
+            .chat_add_tool_call(&ragnarok_store::metadata::ChatToolCallInsert {
+                message_id: &msg_id,
+                seq: i as i64,
+                name: call["name"].as_str().unwrap_or_default(),
+                arguments: call.get("arguments").map(|a| a.to_string()),
+                // Results are elided (can be megabytes) — the row keeps the
+                // sentinel, like RiskMaster's TOOL_RESULT_ELIDED.
+                result: Some("{\"elided\":true}".to_owned()),
+                status: call["status"].as_str().unwrap_or("ok"),
+                duration_ms: call["durationMs"].as_i64(),
+                pos: call["pos"].as_i64(),
+                ref_json: call
+                    .get("ref")
+                    .filter(|r| !r.is_null())
+                    .map(|r| r.to_string()),
+            })
+            .await;
     }
     sse(
         &tx,
@@ -979,8 +1002,8 @@ async fn exec_tool(
             if !perm.allows(&doc_id.to_string()) {
                 return ("Dokument nicht gefunden".to_owned(), "error");
             }
-            match app.engine.meta.get_document(doc_id) {
-                Ok(Some(rec)) => match app.engine.meta.chunks_for_document(doc_id) {
+            match app.engine.meta.get_document(doc_id).await {
+                Ok(Some(rec)) => match app.engine.meta.chunks_for_document(doc_id).await {
                     Ok(chunks) => {
                         // optional small-to-big window: `chunk`+`before`/`after`
                         let chunks: Vec<&ragnarok_core::Chunk> =
@@ -1022,7 +1045,7 @@ async fn exec_tool(
             let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize;
             // the schema advertises a `sourceId` filter — honor it
             let source_id = args["sourceId"].as_str().map(ragnarok_core::SourceId::from);
-            match app.engine.meta.list_documents(source_id.as_ref()) {
+            match app.engine.meta.list_documents(source_id.as_ref()).await {
                 Ok(docs) => {
                     let rows: Vec<Value> = docs
                         .iter()
@@ -1045,7 +1068,7 @@ async fn exec_tool(
                 Err(e) => (e.to_string(), "error"),
             }
         }
-        "list_sources" => match app.engine.meta.list_sources() {
+        "list_sources" => match app.engine.meta.list_sources().await {
             Ok(srcs) => {
                 let rows: Vec<Value> = srcs
                     .iter()
@@ -1064,7 +1087,7 @@ async fn exec_tool(
             Err(e) => (e.to_string(), "error"),
         },
         "system_stats" => {
-            let st = app.stats();
+            let st = app.stats().await;
             (
                 serde_json::to_string_pretty(&json!({
                     "indexedDocuments": st.indexed_documents,

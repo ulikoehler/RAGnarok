@@ -178,7 +178,7 @@ async fn main() -> Result<()> {
         Command::Sources => sources(cfg).await,
         Command::Search { query, limit } => search(query, limit, cfg).await,
         Command::Mcp => mcp_stdio().await,
-        Command::Passwd { username, password } => passwd(&username, password, &cfg),
+        Command::Passwd { username, password } => passwd(&username, password, &cfg).await,
     }
 }
 
@@ -246,6 +246,22 @@ fn resolve_backend(
     }
 }
 
+/// Open the configured metadata backend — postgres when
+/// `[storage.postgres]` is set *or* `RAGNAROK_PG_URL` is in the
+/// environment (env alone opts in: compose sets no config file),
+/// sqlite otherwise.
+async fn open_metadata(cfg: &RagnarokConfig) -> Result<Arc<ragnarok_store::MetadataStore>> {
+    let pg = cfg.storage.postgres.clone().unwrap_or_default();
+    if let Some(url) = pg.resolved_url() {
+        return Ok(Arc::new(
+            ragnarok_store::MetadataStore::postgres(&url, pg.pool_size).await?,
+        ));
+    }
+    Ok(Arc::new(ragnarok_store::MetadataStore::sqlite(
+        &cfg.data_dir.join("ragnarok.db"),
+    )?))
+}
+
 /// Build the embedder for the resolved backend — provisioning the ONNX
 /// model first when it is missing and `auto_provision` allows.
 async fn build_embedder(
@@ -253,6 +269,7 @@ async fn build_embedder(
     cfg: &RagnarokConfig,
     spec: &'static ragnarok_inference::ModelSpec,
     provisioner: &Arc<ragnarok_inference::Provisioner>,
+    meta: &ragnarok_store::MetadataStore,
     events: &broadcast::Sender<ragnarok_core::TelemetryEvent>,
     cancel: CancellationToken,
 ) -> Result<Arc<dyn Embedder>> {
@@ -280,18 +297,14 @@ async fn build_embedder(
             let mut provider = cfg.inference.provider.clone();
             let mut remembered_death: Option<String> = None;
             if provider.eq_ignore_ascii_case("auto") {
-                if let Ok(meta) =
-                    ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
-                {
-                    if let Ok(Some(reason)) = meta.get_setting("gpu_dead") {
-                        tracing::warn!(
-                            reason = %reason,
-                            "GPU provider died in a previous run — starting on CPU \
-                             (clear the 'gpu_dead' setting or set inference.provider to retry)"
-                        );
-                        provider = "cpu".into();
-                        remembered_death = Some(reason);
-                    }
+                if let Ok(Some(reason)) = meta.get_setting("gpu_dead").await {
+                    tracing::warn!(
+                        reason = %reason,
+                        "GPU provider died in a previous run — starting on CPU \
+                         (clear the 'gpu_dead' setting or set inference.provider to retry)"
+                    );
+                    provider = "cpu".into();
+                    remembered_death = Some(reason);
                 }
                 // fit check: even a living GPU can't run a model whose
                 // graph + workspace exceeds its device-local heap —
@@ -337,6 +350,12 @@ async fn build_embedder(
             // key precedence: config → env var → server-side runtime
             // setting (the UI writes `remote_embed_key`; it never
             // appears in GET responses or config file dumps)
+            let stored_key = meta
+                .get_setting("remote_embed_key")
+                .await
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_empty());
             let key = cfg
                 .inference
                 .remote_api_key
@@ -350,12 +369,7 @@ async fn build_embedder(
                         .unwrap_or_else(|| "OPENAI_API_KEY".into());
                     std::env::var(&var).ok().filter(|v| !v.is_empty())
                 })
-                .or_else(|| {
-                    ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
-                        .ok()
-                        .and_then(|m| m.get_setting("remote_embed_key").ok().flatten())
-                        .filter(|v| !v.is_empty())
-                });
+                .or(stored_key);
             let url = cfg
                 .inference
                 .remote_url
@@ -464,6 +478,8 @@ struct Runtime {
 }
 
 async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
+    let meta = open_metadata(cfg).await?;
+    tracing::info!("metadata store ready");
     let (tx, _rx) = broadcast::channel(512);
     let cancel = CancellationToken::new();
     let spec = ragnarok_inference::model_spec(&cfg.inference.model).ok_or_else(|| {
@@ -499,13 +515,43 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         cfg.inference.reranker_sha256.clone(),
     );
     let backend = resolve_backend(cfg, &provisioner);
-    let embedder =
-        build_embedder(backend, cfg, spec, &provisioner, &tx, cancel.child_token()).await?;
-    let mut engine = SearchEngine::open(&cfg.data_dir, embedder.clone(), embedder.dense_dim())?;
+    let embedder = build_embedder(
+        backend,
+        cfg,
+        spec,
+        &provisioner,
+        &meta,
+        &tx,
+        cancel.child_token(),
+    )
+    .await?;
+    let mut engine = SearchEngine::open(
+        &cfg.data_dir,
+        meta.clone(),
+        embedder.clone(),
+        embedder.dense_dim(),
+        &cfg.storage.qdrant_config(),
+    )
+    .await?;
+    // storage preflight summary — backend names/versions only, never
+    // credentials (the pg URL stays out of every log line)
+    let qdrant_cfg = cfg.storage.qdrant_config();
+    let qdrant_version = engine
+        .vectors
+        .server_version()
+        .await
+        .unwrap_or_else(|_| "?".to_string());
+    tracing::info!(
+        metadata = meta.backend_name(),
+        pg_version = meta.pg_server_version().unwrap_or("-"),
+        qdrant = %format!("{}@{}", qdrant_version, qdrant_cfg.endpoint_label()),
+        collection = %qdrant_cfg.resolved_collection(),
+        "storage backends validated"
+    );
     // a canary-time GPU death is already settled — persist it now instead
     // of waiting for the first ingested doc
     if let Some(reason) = embedder.gpu_dead() {
-        let _ = engine.meta.set_setting("gpu_dead", &reason);
+        let _ = engine.meta.set_setting("gpu_dead", &reason).await;
     }
     // the reranker follows the embedder's *effective* provider — after a
     // GPU death (persisted marker or explicit cpu config) it must not
@@ -543,7 +589,7 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         tx.clone(),
     );
     // persisted runtime overrides (PUT /settings/runtime) beat config.toml
-    if let Ok(Some(json)) = engine.meta.get_setting("runtime") {
+    if let Ok(Some(json)) = engine.meta.get_setting("runtime").await {
         if let Ok(rt) = serde_json::from_str::<ragnarok_core::RuntimeConfig>(&json) {
             if rt.validate().is_ok() {
                 pipeline.apply_runtime(&rt);
@@ -577,7 +623,7 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
 
     // configured + previously-registered sources
     let mut sources = cfg.sources.clone();
-    for s in rt.engine.meta.list_sources()? {
+    for s in rt.engine.meta.list_sources().await? {
         if !sources.iter().any(|x| x.id == s.id) {
             sources.push(s);
         }
@@ -610,7 +656,7 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
 
     // the persisted runtime blob carries the rate limit too — the
     // pipeline half was applied in bootstrap, the limiter lives on state
-    if let Ok(Some(json)) = state.engine.meta.get_setting("runtime") {
+    if let Ok(Some(json)) = state.engine.meta.get_setting("runtime").await {
         if let Ok(rt) = serde_json::from_str::<ragnarok_core::RuntimeConfig>(&json) {
             state.rate_limiter.set_rate(rt.rate_limit_per_min);
         }
@@ -639,7 +685,7 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
         }
     })
     .await;
-    let _ = rt.engine.snapshot();
+    let _ = rt.engine.snapshot().await;
     let _ = config_path; // (kept for future hot-reload)
     res?;
     Ok(())
@@ -649,12 +695,12 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
 /// mints a random id, so a fresh one every run would re-ingest everything
 /// under a new source id and leave the old runs' docs orphaned (dedup and
 /// the delete sweep are per-source).
-fn matching_source(
-    meta: &ragnarok_store::MetadataDb,
+async fn matching_source(
+    meta: &ragnarok_store::MetadataStore,
     name: &str,
     path: &Path,
 ) -> Result<Option<Source>> {
-    for s in meta.list_sources()? {
+    for s in meta.list_sources().await? {
         if s.name != name {
             continue;
         }
@@ -676,7 +722,7 @@ async fn index(path: PathBuf, name: String, watch: bool, cfg: RagnarokConfig) ->
     }
     let rt = bootstrap(&cfg).await?;
     let canon = path.canonicalize()?;
-    let source = match matching_source(&rt.engine.meta, &name, &canon)? {
+    let source = match matching_source(&rt.engine.meta, &name, &canon).await? {
         Some(mut s) => {
             // the stored source takes this run's watch intent
             if let SourceConfig::FileSystem { watch: w, .. } = &mut s.config {
@@ -696,7 +742,7 @@ async fn index(path: PathBuf, name: String, watch: bool, cfg: RagnarokConfig) ->
         ),
     };
     // persist so `sources` and later `serve` runs see it
-    rt.engine.meta.upsert_source(&source)?;
+    rt.engine.meta.upsert_source(&source).await?;
     let cancel = rt.cancel.clone();
     let p = rt.pipeline.clone();
     let src = source.clone();
@@ -718,8 +764,8 @@ async fn index(path: PathBuf, name: String, watch: bool, cfg: RagnarokConfig) ->
     let _ = task.await;
     reporter.abort();
     eprintln!();
-    rt.engine.snapshot()?;
-    println!("indexed — {}", rt.engine.stats()?.documents);
+    rt.engine.snapshot().await?;
+    println!("indexed — {}", rt.engine.stats().await?.documents);
     Ok(())
 }
 
@@ -751,7 +797,7 @@ async fn digest(
 
     let rt = bootstrap(&cfg).await?;
     let canon = path.canonicalize()?;
-    let source = match matching_source(&rt.engine.meta, &name, &canon)? {
+    let source = match matching_source(&rt.engine.meta, &name, &canon).await? {
         Some(s) => s,
         None => Source::new(
             name,
@@ -762,7 +808,7 @@ async fn digest(
             },
         ),
     };
-    rt.engine.meta.upsert_source(&source)?;
+    rt.engine.meta.upsert_source(&source).await?;
 
     // progress reporter while the cycle runs
     let p = rt.pipeline.clone();
@@ -792,7 +838,7 @@ async fn digest(
             .await;
         reporter.abort();
         eprintln!();
-        rt.engine.snapshot()?;
+        rt.engine.snapshot().await?;
         return Ok(());
     }
 
@@ -807,11 +853,11 @@ async fn digest(
         .find(|s| s.source_id == source.id)
         .map(|s| (s.files_total, s.files_indexed, s.last_error))
         .unwrap_or((0, 0, None));
-    rt.engine.snapshot()?;
+    rt.engine.snapshot().await?;
     let failed = total.saturating_sub(in_index);
     println!(
         "digested {fresh} new/changed — {in_index}/{total} messages in index ({failed} failed) — {} docs total",
-        rt.engine.stats()?.documents
+        rt.engine.stats().await?.documents
     );
     if let Some(e) = last_error {
         println!("last error: {e}");
@@ -905,9 +951,10 @@ async fn benchmark(
         // which models are even allowed to try the GPU; a persisted
         // death marker vetoes all of them
         let gpu = ragnarok_inference::gpu_probe::device_local_budget();
-        let mut dead_reason = ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))
-            .ok()
-            .and_then(|m| m.get_setting("gpu_dead").ok().flatten());
+        let mut dead_reason = match open_metadata(&cfg).await {
+            Ok(m) => m.get_setting("gpu_dead").await.ok().flatten(),
+            Err(_) => None,
+        };
         match &gpu {
             Some(g) => eprintln!(
                 "GPU probe: '{}' ({}) — device-local budget {:.2} GiB{}",
@@ -1346,7 +1393,7 @@ fn synth_mail(rng: &mut XorShift, body_words: usize, quote_depth: usize) -> Stri
 /// `ragnarok sources`: print registered sources.
 async fn sources(cfg: RagnarokConfig) -> Result<()> {
     let rt = bootstrap(&cfg).await?;
-    let list = rt.engine.meta.list_sources()?;
+    let list = rt.engine.meta.list_sources().await?;
     if list.is_empty() && cfg.sources.is_empty() {
         println!("no sources registered — use the web UI or add one to config.toml");
         return Ok(());
@@ -1373,11 +1420,12 @@ async fn sources(cfg: RagnarokConfig) -> Result<()> {
 
 /// `ragnarok passwd <user>`: reset a password directly on the metadata
 /// store — no engine/model bootstrap, works while the daemon is stopped.
-fn passwd(username: &str, password: Option<String>, cfg: &RagnarokConfig) -> Result<()> {
-    let meta = ragnarok_store::MetadataDb::open(&cfg.data_dir.join("ragnarok.db"))?;
-    let Some((user, _)) = meta.user_by_username(username)? else {
+async fn passwd(username: &str, password: Option<String>, cfg: &RagnarokConfig) -> Result<()> {
+    let meta = open_metadata(cfg).await?;
+    let Some((user, _)) = meta.user_by_username(username).await? else {
         let known = meta
-            .list_users()?
+            .list_users()
+            .await?
             .iter()
             .map(|u| u.username.clone())
             .collect::<Vec<_>>()
@@ -1401,8 +1449,9 @@ fn passwd(username: &str, password: Option<String>, cfg: &RagnarokConfig) -> Res
         None,
         None,
         Some(&ragnarok_server::auth::hash_password(&pw)?),
-    )?;
-    let killed = meta.delete_user_sessions(&user.id)?;
+    )
+    .await?;
+    let killed = meta.delete_user_sessions(&user.id).await?;
     if generated {
         println!("password for '{username}' reset — new password: {pw}");
     } else {

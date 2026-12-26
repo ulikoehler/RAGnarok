@@ -24,7 +24,7 @@ fn gauge(buf: &mut String, name: &str, help: &str, v: f64) {
 
 /// `GET /metrics` — Prometheus-compatible text exposition, bearer-auth.
 pub async fn metrics(State(st): State<Arc<AppState>>, _a: SessionAuth) -> impl IntoResponse {
-    let s = st.stats();
+    let s = st.stats().await;
     let mut b = String::with_capacity(4096);
     gauge(
         &mut b,
@@ -107,7 +107,7 @@ pub async fn metrics(State(st): State<Arc<AppState>>, _a: SessionAuth) -> impl I
         .into_iter()
         .map(|x| (x.source_id.to_string(), x))
         .collect();
-    if let Ok(sources) = st.engine.meta.list_sources() {
+    if let Ok(sources) = st.engine.meta.list_sources().await {
         for src in &sources {
             let ty = serde_json::to_value(&src.config)
                 .ok()
