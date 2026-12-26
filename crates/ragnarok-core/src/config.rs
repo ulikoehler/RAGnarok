@@ -357,8 +357,7 @@ impl Default for OcrConfig {
 }
 
 /// Retrieval-channel settings (`[retrieval]`). Channel composition and
-/// fusion weights are configuration (R1.4): the enum leaves room for
-/// R1.6's server-side fusion without schema churn.
+/// fusion weights are configuration (R1.4).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetrievalConfig {
@@ -390,8 +389,10 @@ impl Default for RetrievalConfig {
     }
 }
 
-/// Fusion strategy — strict-parsed; only `rrf` exists until R1.6's
-/// server-side (qdrant prefetch+RRF) evaluation lands.
+/// Fusion strategy — strict-parsed. R1.6 evaluated qdrant's
+/// server-side prefetch+RRF and kept application-side fusion
+/// (`docs/redesign/spikes/R1.6-fusion-location.md`); `server` is
+/// rejected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionMode {
@@ -804,6 +805,13 @@ mod tests {
         );
         // unknown keys inside [retrieval.bm25] are rejected too
         assert!(toml::from_str::<RagnarokConfig>("[retrieval.bm25]\nfrobnicate = 1\n").is_err());
+
+        // R1.6: server-side fusion was evaluated and rejected — the
+        // enum rejects "server" strictly (see
+        // docs/redesign/spikes/R1.6-fusion-location.md)
+        let cfg = toml::from_str::<RagnarokConfig>("[retrieval]\nfusion = \"rrf\"\n").unwrap();
+        assert_eq!(cfg.retrieval.fusion, FusionMode::Rrf);
+        assert!(toml::from_str::<RagnarokConfig>("[retrieval]\nfusion = \"server\"\n").is_err());
     }
 
     #[test]

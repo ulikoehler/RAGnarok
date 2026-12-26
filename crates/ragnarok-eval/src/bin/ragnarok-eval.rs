@@ -66,6 +66,12 @@ struct Cli {
     /// ignored by --target http, which uses the daemon's own config).
     #[arg(long, value_enum)]
     bm25_flavor: Option<Bm25FlavorArg>,
+    /// Extra latency-only query passes (in-process only; R1.6 spike).
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
+    /// Max in-flight queries on the extra passes (in-process only).
+    #[arg(long, default_value_t = 1)]
+    concurrency: usize,
     /// Write the run artifact JSON here (default: stdout is human table).
     #[arg(long)]
     out: Option<PathBuf>,
@@ -175,6 +181,8 @@ async fn main() -> anyhow::Result<()> {
                     },
                     ..Default::default()
                 },
+                repeat: cli.repeat,
+                concurrency: cli.concurrency,
             })
             .await?
         }

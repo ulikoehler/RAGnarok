@@ -93,7 +93,10 @@ metadata; serves a REST
   `language`), k1, b, refresh knobs. The hashing-sparse channel and
   postgres tsvector `lexical_search` were retired in R1.5; `mode=lexical`
   now means BM25-channel-only. The R1.1 spike (`RAGNAROK_SPIKE_BM25`,
-  `spike.rs`) can still redirect the channel.
+  `spike.rs`) can still redirect the channel. R1.6 evaluated qdrant
+  server-side prefetch+RRF fusion and kept app-side (degradation +
+  per-channel observability win over ~11–16 % latency) — report at
+  `docs/redesign/spikes/R1.6-fusion-location.md`.
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-corpusgen` — deterministic synthetic eval corpus

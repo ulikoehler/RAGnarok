@@ -53,6 +53,11 @@ pub struct QueryResult {
     pub ndcg_at_10: f64,
     /// Top hits that matched a golden doc: (golden doc key, grade, rank).
     pub matched: Vec<(String, u8, usize)>,
+    /// End-to-end search latency for this query (R1.6 fusion spike) —
+    /// in-process: `SearchEngine::search`; http: client-observed POST
+    /// round-trip. `None` for artifacts written before R1.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
 }
 
 impl QueryResult {
@@ -85,6 +90,11 @@ pub struct RunArtifact {
     /// backend produced this artifact. Absent on ad-hoc runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// Raw per-query latency samples in milliseconds from extra timed
+    /// passes (`--repeat`/`--concurrency`, R1.6 spike). Absent when only
+    /// the single scored pass ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_samples: Option<Vec<f64>>,
 }
 
 /// Identity of the system that produced a [`RunArtifact`] — required
@@ -130,6 +140,7 @@ impl RunArtifact {
             per_tag,
             queries,
             provenance: None,
+            latency_samples: None,
         }
     }
 

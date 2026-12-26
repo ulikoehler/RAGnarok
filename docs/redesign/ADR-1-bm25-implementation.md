@@ -264,7 +264,8 @@ are the frozen `eval/baselines/v2-r12-bm25-sparse.json`.
 ## R1.4 addendum — weighted channel fusion lands (2026-12-26)
 
 R1.4 made channel composition configuration: `[retrieval]` carries
-`fusion` (enum, `rrf` only until R1.6), `rrf_k`, `dense_weight`,
+`fusion` (enum; `rrf` — server-side evaluated and rejected in R1.6),
+`rrf_k`, `dense_weight`,
 `bm25_weight` and `prefetch_factor`; `SearchRequest` candidate counts,
 `rrf_k` and both weights became `Option` — `None` resolves to config,
 request fields win (precedence: request > `[retrieval]` > built-in
@@ -291,3 +292,17 @@ both-zero case at boot.
   semantic — the weight knobs are live (`bm25_weight=0` reproduces
   dense-only order exactly, verified in `weight_zero_disables_channel`).
   Artifacts: `/tmp/r14-results/{hybrid,dense-only}.json` (ephemeral).
+
+## R1.6 addendum — fusion location decided: application-side (2026-12-26)
+
+The server-side alternative (qdrant prefetch+`Rrf`, one round-trip) was
+implemented behind `fusion = "server"` and measured on the golden set:
+quality-identical (all metrics to 4 decimals, 115/120 queries
+byte-identical) and ~11–16 % faster end-to-end — but it loses
+per-channel degradation (a missing `bm25` named vector becomes a hard
+search failure instead of dense-only results), per-channel candidate
+lists for diagnostics, and exotic/spike channel support. Kept
+app-side; full report + capability matrix:
+`docs/redesign/spikes/R1.6-fusion-location.md`. R2.5 note: qdrant does
+support nested prefetch → multivec rescore natively if the calculus
+changes.

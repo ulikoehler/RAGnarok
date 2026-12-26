@@ -3354,6 +3354,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "futures",
  "ragnarok-core",
  "ragnarok-corpusgen",
  "ragnarok-crawler",

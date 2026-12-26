@@ -193,6 +193,7 @@ mod tests {
                 mrr_at_10: 1.0,
                 ndcg_at_10: 1.0,
                 matched: vec![],
+                latency_ms: None,
             },
             QueryResult {
                 query: "neg".into(),
@@ -204,6 +205,7 @@ mod tests {
                 mrr_at_10: 0.0,
                 ndcg_at_10: 0.0,
                 matched: vec![],
+                latency_ms: None,
             },
         ];
         let m = crate::score::aggregate_results(&qs);

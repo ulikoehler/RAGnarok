@@ -7,6 +7,7 @@ use crate::golden::{self, GoldenQuery};
 use crate::score;
 use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
 use anyhow::{Context, Result};
+use futures::StreamExt;
 use ragnarok_core::config::RetrievalConfig;
 use ragnarok_core::ResourceConfig;
 use ragnarok_core::{CrawlerConfig, QdrantConfig, SearchHit, Source, SourceConfig};
@@ -30,6 +31,12 @@ pub struct InprocessRun {
     /// sparse BM25 + uniform channel weights. `--bm25-flavor` and
     /// `[search]` weight overrides cover the A/B surface (R1.3/R1.4).
     pub retrieval: RetrievalConfig,
+    /// Total query passes. Pass 0 always scores every golden query
+    /// (sequential); passes 1..repeat are latency-only timed loops
+    /// (R1.6 fusion spike).
+    pub repeat: usize,
+    /// Max in-flight queries on the latency-only passes.
+    pub concurrency: usize,
 }
 
 /// Read `corpus-truth.json` for artifact provenance (best-effort).
@@ -88,6 +95,7 @@ pub(crate) fn to_query_result(
         mrr_at_10: s.mrr_at_10,
         ndcg_at_10: s.ndcg_at_10,
         matched,
+        latency_ms: None,
     }
 }
 
@@ -164,9 +172,37 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     let mut results = Vec::with_capacity(golden_queries.len());
     for q in &golden_queries {
         let req = request_for(q, &opts.tuning);
+        let t = std::time::Instant::now();
         let hits = engine.search(&req).await?;
         let (s, matched) = score_hits(q, &hits);
-        results.push(to_query_result(q, s, matched));
+        let mut qr = to_query_result(q, s, matched);
+        qr.latency_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+        results.push(qr);
+    }
+
+    // Latency-only passes (R1.6): repeat the query loop `repeat - 1`
+    // more times with `concurrency` in-flight searches and collect raw
+    // millisecond samples for percentile analysis. Results are
+    // deterministic — only timings matter here.
+    let mut latency_samples = Vec::new();
+    for _ in 1..opts.repeat.max(1) {
+        let reqs: Vec<_> = golden_queries
+            .iter()
+            .map(|q| request_for(q, &opts.tuning))
+            .collect();
+        let engine = Arc::clone(&engine);
+        let mut pass: Vec<f64> = futures::stream::iter(reqs.iter().map(move |req| {
+            let engine = Arc::clone(&engine);
+            async move {
+                let t = std::time::Instant::now();
+                let _ = engine.search(req).await;
+                t.elapsed().as_secs_f64() * 1e3
+            }
+        }))
+        .buffered(opts.concurrency.max(1))
+        .collect()
+        .await;
+        latency_samples.append(&mut pass);
     }
 
     // explicit teardown order: engine/meta pools before the pg database
@@ -177,13 +213,17 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     drop(col);
     drop(db);
 
-    Ok(RunArtifact::assemble(
+    let mut artifact = RunArtifact::assemble(
         opts.label,
         "inprocess".to_string(),
         corpus,
         opts.tuning.to_json(),
         results,
-    ))
+    );
+    if !latency_samples.is_empty() {
+        artifact.latency_samples = Some(latency_samples);
+    }
+    Ok(artifact)
 }
 
 /// Convenience: load golden + corpus info without running (used by tests).

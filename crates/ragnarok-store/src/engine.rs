@@ -5,7 +5,7 @@ use crate::vector::{
 };
 use crate::MetadataStore;
 use qdrant_client::qdrant::Filter;
-use ragnarok_core::config::{Bm25Flavor, FusionMode, QdrantConfig, RetrievalConfig};
+use ragnarok_core::config::{Bm25Flavor, QdrantConfig, RetrievalConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingTriple, Result, SearchHit, SearchRequest,
@@ -510,18 +510,19 @@ impl SearchEngine {
             ));
         }
         let filter = VectorEngine::scope_filter(perm);
-        let lists = self.fetch_channels(req, &params, &q.dense, filter).await;
 
-        // stage 2: weighted reciprocal rank fusion over the channel lists
-        let fused = match self.retrieval.fusion {
-            FusionMode::Rrf => reciprocal_rank_fusion_weighted(
-                &lists
-                    .iter()
-                    .map(|(w, v)| (*w, v.as_slice()))
-                    .collect::<Vec<_>>(),
-                params.rrf_k,
-            ),
-        };
+        // stage 2: fusion — app-side weighted RRF over the parallel
+        // channel lists (R1.4). R1.6 evaluated qdrant's server-side
+        // prefetch+RRF and kept this path — see
+        // docs/redesign/spikes/R1.6-fusion-location.md.
+        let lists = self.fetch_channels(req, &params, &q.dense, filter).await;
+        let fused = reciprocal_rank_fusion_weighted(
+            &lists
+                .iter()
+                .map(|(w, v)| (*w, v.as_slice()))
+                .collect::<Vec<_>>(),
+            params.rrf_k,
+        );
         let rescore_n = req
             .limit
             .saturating_mul(self.retrieval.prefetch_factor)
@@ -684,15 +685,13 @@ impl SearchEngine {
         }
         let q = self.embedder.embed_query(&req.query).await?;
         let lists = self.fetch_channels(req, &params, &q.dense, None).await;
-        Ok(match self.retrieval.fusion {
-            FusionMode::Rrf => reciprocal_rank_fusion_weighted(
-                &lists
-                    .iter()
-                    .map(|(w, v)| (*w, v.as_slice()))
-                    .collect::<Vec<_>>(),
-                params.rrf_k,
-            ),
-        })
+        Ok(reciprocal_rank_fusion_weighted(
+            &lists
+                .iter()
+                .map(|(w, v)| (*w, v.as_slice()))
+                .collect::<Vec<_>>(),
+            params.rrf_k,
+        ))
     }
 
     pub async fn stats(&self) -> Result<EngineStats> {

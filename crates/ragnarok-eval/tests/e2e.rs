@@ -34,6 +34,8 @@ async fn inprocess_eval_on_ci_corpus() {
         label: "test-ci".into(),
         tuning: SearchTuning::default(),
         retrieval: Default::default(),
+        repeat: 1,
+        concurrency: 1,
     })
     .await
     .expect("in-process eval run failed");
@@ -116,6 +118,7 @@ fn baseline_gate_catches_degradation() {
             mrr_at_10: 1.0,
             ndcg_at_10: ndcg10,
             matched: vec![],
+            latency_ms: None,
         };
         RunArtifact::assemble(
             "x".into(),

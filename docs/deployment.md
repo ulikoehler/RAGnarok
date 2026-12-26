@@ -113,7 +113,8 @@ fused by application-side weighted reciprocal rank fusion (R1.4):
 
 ```toml
 [retrieval]
-fusion = "rrf"            # only strategy today; enum leaves room for R1.6
+fusion = "rrf"            # app-side weighted RRF (only strategy — R1.6
+                          # evaluated qdrant server-side fusion and kept this)
 rrf_k = 60                # RRF constant: score += weight / (k + rank)
 dense_weight = 1.0        # 0 disables the dense channel
 bm25_weight = 1.0         # 0 disables the BM25 channel

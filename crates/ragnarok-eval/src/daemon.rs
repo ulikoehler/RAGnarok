@@ -239,9 +239,12 @@ pub async fn run(opts: DaemonRun) -> Result<RunArtifact> {
     for q in &golden_queries {
         let mut req = opts.tuning.apply(&q.query);
         req.limit = req.limit.max(20);
+        let t = Instant::now();
         let hit_paths = daemon.search(&req).await?;
         let (s, matched) = score_daemon_hits(q, &hit_paths);
-        results.push(crate::inprocess::to_query_result(q, s, matched));
+        let mut qr = crate::inprocess::to_query_result(q, s, matched);
+        qr.latency_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+        results.push(qr);
     }
 
     Ok(RunArtifact::assemble(
