@@ -90,7 +90,13 @@ metadata; serves a REST
   `bm25_weight`, `prefetch_factor` — request fields override per query;
   channel errors degrade to the surviving channel. `[retrieval.bm25]`:
   `flavor=sparse|fulltext` (R1.3 — qdrant payload text index, Snowball
-  `language`), k1, b, refresh knobs. The hashing-sparse channel and
+  `language`), k1, b, `refresh_batch`, `auto_refresh_interval_hours`.
+  R1.7: stored sparse vectors bake index-time IDF, so
+  `SearchEngine::bm25_refresh` rewrites them against a fresh stats
+  snapshot — keyset-paginated, checkpointed to `runtime_settings`
+  (`bm25_refresh`, resume-on-`running`), admin endpoints
+  `/api/v1/admin/bm25/{refresh,status,cancel}` + telemetry
+  `Bm25Refresh`; fulltext flavor is a no-op. The hashing-sparse channel and
   postgres tsvector `lexical_search` were retired in R1.5; `mode=lexical`
   now means BM25-channel-only. The R1.1 spike (`RAGNAROK_SPIKE_BM25`,
   `spike.rs`) can still redirect the channel. R1.6 evaluated qdrant

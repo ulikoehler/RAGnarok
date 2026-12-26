@@ -59,6 +59,13 @@ pub enum TelemetryEvent {
         failed: u64,
         finished: bool,
     },
+    /// BM25 IDF refresh progress (R1.7) — per-batch increments and a
+    /// final `finished` event.
+    Bm25Refresh {
+        done: u64,
+        total: u64,
+        finished: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

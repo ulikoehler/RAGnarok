@@ -49,6 +49,8 @@ pub struct AppState {
     pub rate_limiter: Arc<crate::rate_limit::RateLimiter>,
     /// Global reindex job state (progress + cancel token).
     pub reindex: std::sync::RwLock<crate::reindex::ReindexJob>,
+    /// BM25 IDF refresh job state (R1.7).
+    pub bm25_refresh: std::sync::RwLock<crate::bm25refresh::Bm25RefreshJob>,
     /// Daemon data dir — parent of `backups/` for admin snapshots (S8).
     /// Empty in bare test harnesses → falls back to the db's directory.
     pub data_dir: std::path::PathBuf,
@@ -99,6 +101,7 @@ impl AppState {
             model_provisioners: std::sync::Mutex::new(std::collections::HashMap::new()),
             rate_limiter: Arc::new(crate::rate_limit::RateLimiter::new(0)),
             reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            bm25_refresh: std::sync::RwLock::new(crate::bm25refresh::Bm25RefreshJob::default()),
             data_dir: std::path::PathBuf::new(),
         })
     }
@@ -135,6 +138,7 @@ impl AppState {
             model_provisioners,
             rate_limiter: self.rate_limiter.clone(),
             reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            bm25_refresh: std::sync::RwLock::new(crate::bm25refresh::Bm25RefreshJob::default()),
             data_dir: self.data_dir.clone(),
         })
     }
@@ -170,6 +174,7 @@ impl AppState {
             ),
             rate_limiter: self.rate_limiter.clone(),
             reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            bm25_refresh: std::sync::RwLock::new(crate::bm25refresh::Bm25RefreshJob::default()),
             data_dir: dir,
         })
     }

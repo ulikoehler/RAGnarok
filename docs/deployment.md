@@ -124,7 +124,29 @@ prefetch_factor = 4       # per-channel overfetch = limit * factor (floor 64)
 flavor = "sparse"         # sparse-vector BM25 (default) | fulltext (qdrant
                           # payload text index — needs a full reindex to switch)
 language = "english"      # Snowball stemmer for the fulltext flavor
+k1 = 1.2                  # BM25 term-frequency saturation
+b = 0.75                  # BM25 document-length normalization
+refresh_batch = 500       # chunks per batch in the IDF refresh job
+auto_refresh_interval_hours = 0   # 0 = manual only; N = refresh every N hours
 ```
+
+BM25 document vectors bake corpus IDF in at index time, so their weights
+drift as the corpus grows. The refresh job (R1.7) rewrites only the
+`bm25` named sparse vector on every point — dense vectors and payloads
+are untouched, no inference runs. It is keyset-paginated over `chunks`,
+checkpoints to `runtime_settings` after every batch, and resumes an
+interrupted run from its cursor on the next trigger.
+
+Admin API (AdminAuth):
+
+| Endpoint | Effect |
+|---|---|
+| `POST /api/v1/admin/bm25/refresh` | start a refresh (409 while running) |
+| `GET /api/v1/admin/bm25/status` | job + persisted checkpoint: `flavor`, `applicable`, `running`, `done`/`total`, `lastRun`, `stalenessEstimate` (chunks added since last completed refresh), `lastError` |
+| `POST /api/v1/admin/bm25/cancel` | cancel the running job — checkpoint flips to `cancelled`, next trigger resumes from the cursor |
+
+With `flavor = "fulltext"` the refresh is a no-op (`applicable: false`)
+— qdrant's text index recomputes IDF itself.
 
 Weights are `>= 0` and at least one must be `> 0` — misconfiguration
 fails at boot. Per-request overrides exist on the search API

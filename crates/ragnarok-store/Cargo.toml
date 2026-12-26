@@ -17,6 +17,7 @@ chrono.workspace = true
 parking_lot.workspace = true
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
+tokio-util.workspace = true
 flate2 = "1"
 qdrant-client = "1.21"
 

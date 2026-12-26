@@ -17,6 +17,7 @@ pub mod admin;
 pub mod agent;
 pub mod auth;
 pub mod backup;
+pub mod bm25refresh;
 pub mod chat;
 pub mod mcp;
 pub mod metrics;
@@ -59,6 +60,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(reindex::start).get(reindex::status),
         )
         .route("/api/v1/admin/reindex/cancel", post(reindex::cancel_job))
+        .route("/api/v1/admin/bm25/refresh", post(bm25refresh::start))
+        .route("/api/v1/admin/bm25/status", get(bm25refresh::status))
+        .route("/api/v1/admin/bm25/cancel", post(bm25refresh::cancel))
         .route("/api/v1/admin/restart", post(setup::restart))
         .route("/api/v1/setup", get(setup::status))
         .route("/api/v1/setup/done", post(setup::done))

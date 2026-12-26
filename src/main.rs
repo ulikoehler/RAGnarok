@@ -781,6 +781,31 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
         }
     }
 
+    // R1.7: periodic BM25 IDF refresh — sparse flavor only (fulltext
+    // scores live inside qdrant's text index). `trigger` no-ops while a
+    // run is in flight, so manual admin refreshes and the scheduler
+    // can't collide.
+    let bm25_hours = cfg.retrieval.bm25.auto_refresh_interval_hours;
+    if bm25_hours > 0 && cfg.retrieval.bm25.flavor == ragnarok_core::config::Bm25Flavor::Sparse {
+        let st = state.clone();
+        let cancel = rt.cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(bm25_hours * 3600));
+            tick.tick().await; // first tick completes immediately — skip it
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        if !ragnarok_server::bm25refresh::trigger(&st, "scheduler") {
+                            tracing::debug!("bm25 auto-refresh skipped: already running");
+                        }
+                    }
+                }
+            }
+        });
+        tracing::info!(hours = bm25_hours, "bm25 auto-refresh scheduler armed");
+    }
+
     // shutdown on ctrl-c / SIGTERM
     let cancel = rt.cancel.clone();
     tokio::spawn(async move {

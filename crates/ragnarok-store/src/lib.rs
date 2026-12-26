@@ -24,7 +24,9 @@ pub mod scope;
 pub mod spike;
 pub mod vector;
 
-pub use engine::{EngineStats, SearchEngine};
+pub use engine::{
+    Bm25RefreshOutcome, Bm25RefreshState, EngineStats, SearchEngine, BM25_REFRESH_KEY,
+};
 pub use metadata::DocumentListFilter;
 pub use pg::{Pg, PgPoolStats};
 pub use pgbackup::RestoreReport;

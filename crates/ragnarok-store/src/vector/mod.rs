@@ -24,10 +24,11 @@ use qdrant_client::qdrant::{
     payload_index_params, quantization_config, r#match::MatchValue, vector_output, vectors_config,
     vectors_output, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
     CreateVectorNameRequestBuilder, Distance, FieldType, Filter, GetPointsBuilder,
-    HnswConfigDiffBuilder, PointId, PointStruct, Query, QueryPointsBuilder,
+    HnswConfigDiffBuilder, PointId, PointStruct, PointVectors, Query, QueryPointsBuilder,
     ScalarQuantizationBuilder, SparseVectorConfig, SparseVectorCreationConfigBuilder,
     SparseVectorParams, TextIndexParamsBuilder, TextQueryBuilder, TokenizerType,
-    UpsertPointsBuilder, Vector, VectorParamsBuilder, Vectors, VectorsConfigBuilder,
+    UpdatePointVectorsBuilder, UpsertPointsBuilder, Vector, VectorParamsBuilder, Vectors,
+    VectorsConfigBuilder,
 };
 use qdrant_client::{Qdrant, QdrantError};
 use ragnarok_core::config::{Bm25Config, Bm25Flavor};
@@ -587,6 +588,79 @@ impl VectorEngine {
             .await
             .map_err(qdrant_err)?;
         Ok(())
+    }
+
+    /// Rewrite only the `bm25` named sparse vector on existing points
+    /// (R1.7 IDF refresh). `update_vectors` leaves every other named
+    /// vector — including `dense` — untouched, and skips points that no
+    /// longer exist rather than erroring, so the refresh is safe to run
+    /// over a corpus that is being ingested concurrently.
+    pub async fn update_bm25_vectors(&self, items: &[(ChunkId, Vec<(u32, f32)>)]) -> Result<()> {
+        for chunk in items.chunks(256) {
+            let points: Vec<PointVectors> = chunk
+                .iter()
+                .map(|(id, bm25)| {
+                    let mut named: HashMap<String, Vector> = HashMap::new();
+                    named.insert(VEC_BM25.to_string(), bm25.as_slice().into());
+                    PointVectors {
+                        id: Some(point_id(*id)),
+                        vectors: Some(Vectors::from(named)),
+                    }
+                })
+                .collect();
+            self.client
+                .update_vectors(
+                    UpdatePointVectorsBuilder::new(self.collection.as_str(), points).wait(true),
+                )
+                .await
+                .map_err(qdrant_err)?;
+        }
+        Ok(())
+    }
+
+    /// Read back the `bm25` sparse vectors of the given chunks — used by
+    /// refresh tests and diagnostics; not on the query path.
+    pub async fn bm25_vectors(&self, ids: &[ChunkId]) -> Result<Vec<(ChunkId, Vec<(u32, f32)>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(
+                    self.collection.as_str(),
+                    ids.iter().map(|id| point_id(*id)).collect::<Vec<_>>(),
+                )
+                .with_vectors(true)
+                .with_payload(false),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        let mut out = Vec::with_capacity(resp.result.len());
+        for rec in resp.result {
+            let Some(id) = rec.id.as_ref().and_then(chunk_id) else {
+                continue;
+            };
+            let sparse = rec
+                .vectors
+                .and_then(|v| v.vectors_options)
+                .and_then(|o| match o {
+                    vectors_output::VectorsOptions::Vectors(named) => {
+                        named.vectors.get(VEC_BM25).cloned()
+                    }
+                    _ => None,
+                })
+                .and_then(|v| v.vector)
+                .and_then(|o| match o {
+                    vector_output::Vector::Sparse(s) => Some(s),
+                    _ => None,
+                });
+            if let Some(s) = sparse {
+                let pairs: Vec<(u32, f32)> = s.indices.into_iter().zip(s.values).collect();
+                out.push((id, pairs));
+            }
+        }
+        Ok(out)
     }
 
     /// Delete one chunk's point.

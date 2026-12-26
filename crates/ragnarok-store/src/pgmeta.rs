@@ -611,6 +611,63 @@ impl MetadataDb {
         Ok(stats)
     }
 
+    /// Full BM25 corpus-statistics snapshot: the `bm25_corpus` singleton
+    /// plus *every* `bm25_terms` row. Used by the BM25 vector refresh
+    /// (R1.7) which needs df for all terms at once, not a query subset.
+    pub async fn bm25_stats_snapshot(&self) -> Result<Bm25Stats> {
+        let client = self.conn().await?;
+        let row = client
+            .query_one(
+                "SELECT chunk_count, total_len FROM bm25_corpus WHERE id = 1",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut stats = Bm25Stats {
+            chunk_count: row.get::<_, i64>(0usize).max(0) as u64,
+            total_len: row.get::<_, i64>(1usize).max(0) as u64,
+            df: HashMap::new(),
+        };
+        let rows = client
+            .query("SELECT term, df FROM bm25_terms", &[])
+            .await
+            .map_err(pg_err)?;
+        for r in &rows {
+            stats
+                .df
+                .insert(r.get::<_, String>(0usize), r.get::<_, i64>(1usize) as u64);
+        }
+        Ok(stats)
+    }
+
+    /// Keyset-paginated chunk scan for the BM25 vector refresh (R1.7):
+    /// returns `(chunk_id, text)` for chunks with `id > after`, ordered
+    /// by id, at most `limit` rows. `after` is the empty string for the
+    /// first page. Chunk ids are uuid strings, so ordering is stable.
+    pub async fn bm25_chunks_page(
+        &self,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<(ChunkId, String)>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, text FROM chunks WHERE id > $1 ORDER BY id LIMIT $2",
+                &[&after, &limit],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.get(0usize);
+                let text: String = r.get(1usize);
+                let cid = id.parse::<ChunkId>().unwrap_or_default();
+                Ok((cid, text))
+            })
+            .collect()
+    }
+
     /// Backstop rebuild of BM25 corpus statistics. Compares the tracked
     /// `bm25_corpus.chunk_count` against the real chunks table and, on
     /// mismatch — a pre-R1.2 database freshly migrated to schema v2, or

@@ -56,6 +56,47 @@ pub struct SearchEngine {
 /// the overfetch floor regardless of `prefetch_factor`.
 const RESCORE_MIN: usize = 32;
 
+/// `runtime_settings` key holding the serialized [`Bm25RefreshState`]
+/// checkpoint of the last/ongoing R1.7 BM25 IDF refresh.
+pub const BM25_REFRESH_KEY: &str = "bm25_refresh";
+
+/// Persisted checkpoint of a BM25 IDF refresh run (R1.7). Stored as
+/// JSON under [`BM25_REFRESH_KEY`] in `runtime_settings` so an
+/// interrupted refresh resumes from `last_chunk_id` on the next boot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Bm25RefreshState {
+    /// `running` | `done` | `cancelled` | `error`.
+    pub status: String,
+    /// Keyset cursor — last chunk id (uuid string) fully processed.
+    pub last_chunk_id: String,
+    /// RFC 3339 start timestamp.
+    pub started_at: String,
+    /// RFC 3339 completion timestamp (`done`/`cancelled`/`error`).
+    pub completed_at: Option<String>,
+    pub chunks_processed: u64,
+    /// Corpus chunk count snapshot taken at refresh start.
+    pub total_chunks: u64,
+    pub duration_ms: u64,
+    /// `bm25_corpus.chunk_count` observed when the run finished —
+    /// drift vs `total_chunks` means ingestion ran concurrently.
+    pub corpus_chunks_at_completion: u64,
+    pub error: Option<String>,
+}
+
+/// Outcome of one [`SearchEngine::bm25_refresh`] invocation.
+#[derive(Debug, Clone)]
+pub struct Bm25RefreshOutcome {
+    /// `false` when the active BM25 flavor is `fulltext` — there are no
+    /// app-side sparse vectors to rewrite.
+    pub applicable: bool,
+    /// `true` when the run resumed a previous `running` checkpoint
+    /// instead of starting from the corpus head.
+    pub resumed: bool,
+    pub chunks_processed: u64,
+    pub total_chunks: u64,
+    pub duration_ms: u64,
+}
+
 /// Per-query channel parameters resolved from request overrides +
 /// `[retrieval]` config (R1.4).
 struct ChannelParams {
@@ -93,6 +134,12 @@ impl SearchEngine {
     /// `/inference` so the UI can show the model's vector size.
     pub fn dense_dim(&self) -> usize {
         self.embedder.dense_dim()
+    }
+
+    /// The resolved retrieval-channel configuration (`[retrieval]`,
+    /// R1.4) — read-only; request fields may still override per query.
+    pub fn retrieval_config(&self) -> &RetrievalConfig {
+        &self.retrieval
     }
 
     /// Attach a cross-encoder reranker (post-RRF stage). Call at
@@ -196,6 +243,154 @@ impl SearchEngine {
         match self.retrieval.bm25.flavor {
             Bm25Flavor::Sparse => Bm25Query::Sparse(bm25::query_vector(query)),
             Bm25Flavor::Fulltext => Bm25Query::Text(query.to_string()),
+        }
+    }
+
+    /// Rewrite every stored `bm25` sparse vector against a fresh corpus
+    /// statistics snapshot (R1.7). Index-time IDF is baked into the
+    /// vectors at ingest; as the corpus grows those weights drift.
+    /// This walks `chunks` by keyset pagination, re-tokenizes each
+    /// chunk, recomputes `doc_vector` with the *current* `bm25_terms`/
+    /// `bm25_corpus` stats, and patches only the `bm25` named vector on
+    /// each point — dense vectors are untouched and no inference runs.
+    ///
+    /// Checkpointing: progress is persisted to `runtime_settings` under
+    /// [`BM25_REFRESH_KEY`] after every batch, so an interrupted run
+    /// resumes from `last_chunk_id` (predecessors left `running` or
+    /// `cancelled` resume; `done`/`error` start over). `cancel` flips
+    /// the checkpoint to `cancelled` and returns
+    /// `Ok` — cancellation is a normal outcome, not an error.
+    ///
+    /// `batch_size` is the page size (chunks per stats→vector→write
+    /// cycle); `progress(done, total)` fires after each batch.
+    /// No-op (`applicable: false`) for the `fulltext` flavor, whose
+    /// scores live inside qdrant's text index.
+    pub async fn bm25_refresh(
+        &self,
+        batch_size: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<Bm25RefreshOutcome> {
+        let started = std::time::Instant::now();
+        let now = || chrono::Utc::now().to_rfc3339();
+        if self.retrieval.bm25.flavor != Bm25Flavor::Sparse {
+            return Ok(Bm25RefreshOutcome {
+                applicable: false,
+                resumed: false,
+                chunks_processed: 0,
+                total_chunks: 0,
+                duration_ms: 0,
+            });
+        }
+        let batch = batch_size.max(1) as i64;
+
+        // Resume from an interrupted predecessor — `running` (crash)
+        // or `cancelled` (deliberate stop); terminal `done`/`error`
+        // states start a fresh pass from the corpus head.
+        let mut state = match self.meta.get_setting(BM25_REFRESH_KEY).await {
+            Ok(Some(raw)) => serde_json::from_str::<Bm25RefreshState>(&raw)
+                .ok()
+                .filter(|s| s.status == "running" || s.status == "cancelled")
+                .unwrap_or_else(|| Bm25RefreshState {
+                    status: "running".into(),
+                    last_chunk_id: String::new(),
+                    started_at: now(),
+                    completed_at: None,
+                    chunks_processed: 0,
+                    total_chunks: 0,
+                    duration_ms: 0,
+                    corpus_chunks_at_completion: 0,
+                    error: None,
+                }),
+            _ => Bm25RefreshState {
+                status: "running".into(),
+                last_chunk_id: String::new(),
+                started_at: now(),
+                completed_at: None,
+                chunks_processed: 0,
+                total_chunks: 0,
+                duration_ms: 0,
+                corpus_chunks_at_completion: 0,
+                error: None,
+            },
+        };
+        let resumed = !state.last_chunk_id.is_empty() || state.chunks_processed > 0;
+
+        // One stats snapshot for the whole pass — every vector in the
+        // refresh is scored against the same corpus state.
+        let stats = self.meta.bm25_stats_snapshot().await?;
+        if state.total_chunks == 0 {
+            state.total_chunks = stats.chunk_count;
+        }
+        let total = state.total_chunks;
+        self.bm25_refresh_checkpoint(&state).await;
+
+        loop {
+            if cancel.is_cancelled() {
+                state.status = "cancelled".into();
+                state.completed_at = Some(now());
+                state.duration_ms = started.elapsed().as_millis() as u64;
+                self.bm25_refresh_checkpoint(&state).await;
+                return Ok(Bm25RefreshOutcome {
+                    applicable: true,
+                    resumed,
+                    chunks_processed: state.chunks_processed,
+                    total_chunks: total,
+                    duration_ms: state.duration_ms,
+                });
+            }
+            let page = self
+                .meta
+                .bm25_chunks_page(&state.last_chunk_id, batch)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let items: Vec<(ChunkId, Vec<(u32, f32)>)> = page
+                .iter()
+                .map(|(id, text)| {
+                    let toks = bm25::tokenize(text);
+                    (*id, bm25::doc_vector(&toks, &self.retrieval.bm25, &stats))
+                })
+                .collect();
+            self.vectors.update_bm25_vectors(&items).await?;
+            state.last_chunk_id = items
+                .last()
+                .map(|(id, _)| id.to_string())
+                .unwrap_or_default();
+            state.chunks_processed += items.len() as u64;
+            state.duration_ms = started.elapsed().as_millis() as u64;
+            self.bm25_refresh_checkpoint(&state).await;
+            progress(state.chunks_processed, total);
+        }
+
+        state.status = "done".into();
+        state.completed_at = Some(now());
+        state.duration_ms = started.elapsed().as_millis() as u64;
+        state.corpus_chunks_at_completion = self
+            .meta
+            .bm25_stats_snapshot()
+            .await
+            .map(|s| s.chunk_count)
+            .unwrap_or(0);
+        self.bm25_refresh_checkpoint(&state).await;
+        Ok(Bm25RefreshOutcome {
+            applicable: true,
+            resumed,
+            chunks_processed: state.chunks_processed,
+            total_chunks: total,
+            duration_ms: state.duration_ms,
+        })
+    }
+
+    /// Persist a [`Bm25RefreshState`] checkpoint; failures are logged
+    /// and swallowed — a missed checkpoint only costs resume progress,
+    /// never correctness (vectors already written stay written).
+    async fn bm25_refresh_checkpoint(&self, st: &Bm25RefreshState) {
+        if let Ok(raw) = serde_json::to_string(st) {
+            if let Err(e) = self.meta.set_setting(BM25_REFRESH_KEY, &raw).await {
+                tracing::warn!("bm25 refresh checkpoint write failed: {e}");
+            }
         }
     }
 
@@ -1663,5 +1858,335 @@ mod fusion_channel_tests {
             expected,
             "degraded search must equal dense-only results"
         );
+    }
+}
+
+/// R1.7 — BM25 IDF refresh: rewrites stored sparse vectors against a
+/// fresh corpus-stats snapshot, checkpoints to `runtime_settings`, and
+/// resumes interrupted runs.
+#[cfg(test)]
+mod bm25_refresh_tests {
+    use super::tests::*;
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    fn sparse_retrieval() -> RetrievalConfig {
+        RetrievalConfig::default()
+    }
+
+    async fn chunk_ids(e: &SearchEngine) -> Vec<ChunkId> {
+        e.meta
+            .bm25_chunks_page("", 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    async fn stored_zebra_weight(e: &SearchEngine, ids: &[ChunkId]) -> Vec<f32> {
+        let zebra = bm25::term_index("zebra");
+        e.vectors
+            .bm25_vectors(ids)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, v)| v.into_iter().find(|(i, _)| *i == zebra).map(|(_, w)| w))
+            .collect()
+    }
+
+    /// [`engine_with`] but with a caller-supplied embedder — the
+    /// no-inference assertion needs a counting wrapper.
+    async fn engine_with_embedder(
+        embedder: Arc<dyn ragnarok_inference::Embedder>,
+        retrieval: RetrievalConfig,
+    ) -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            embedder,
+            1024,
+            &qdrant_config(&col),
+            retrieval,
+        )
+        .await
+        .unwrap();
+        (dir, pg, col, e)
+    }
+
+    /// Embedder wrapper counting `embed` calls — proves the refresh
+    /// path never touches inference.
+    struct CountingEmbedder {
+        inner: ragnarok_inference::HashingEmbedder,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ragnarok_inference::Embedder for CountingEmbedder {
+        fn name(&self) -> &'static str {
+            "hashing"
+        }
+        fn dense_dim(&self) -> usize {
+            1024
+        }
+        async fn embed(&self, text: &str) -> Result<EmbeddingTriple> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.embed(text).await
+        }
+    }
+
+    /// Stale IDF baked at index time is rewritten by a refresh pass;
+    /// the checkpoint lands in `runtime_settings` as `done`.
+    #[tokio::test]
+    async fn refresh_rewrites_vectors_when_idf_drifts() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        index(&e, "/a.txt", "zebra quorum refresh alpha").await;
+        index(&e, "/b.txt", "zebra beta gamma delta").await;
+        index(&e, "/c.txt", "unrelated mango content").await;
+        let ids = chunk_ids(&e).await;
+        assert_eq!(ids.len(), 3);
+
+        // sentinel-corrupt every stored vector, then refresh
+        let bogus = vec![(bm25::term_index("zebra"), 999.0f32)];
+        e.vectors
+            .update_bm25_vectors(
+                &ids.iter()
+                    .map(|id| (*id, bogus.clone()))
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+        assert!(stored_zebra_weight(&e, &ids)
+            .await
+            .iter()
+            .all(|w| *w == 999.0));
+
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(2, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.applicable);
+        assert!(!outcome.resumed);
+        assert_eq!(outcome.chunks_processed, 3);
+        assert_eq!(outcome.total_chunks, 3);
+
+        let weights = stored_zebra_weight(&e, &ids).await;
+        assert_eq!(weights.len(), 2, "only zebra-bearing chunks carry the term");
+        assert!(weights.iter().all(|w| *w > 0.0 && *w < 100.0));
+
+        let raw = e.meta.get_setting(BM25_REFRESH_KEY).await.unwrap().unwrap();
+        let st: Bm25RefreshState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(st.status, "done");
+        assert_eq!(st.chunks_processed, 3);
+        assert_eq!(st.corpus_chunks_at_completion, 3);
+    }
+
+    /// A predecessor checkpoint left `running` resumes from its cursor
+    /// instead of restarting at the corpus head.
+    #[tokio::test]
+    async fn refresh_resumes_from_running_checkpoint() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        index(&e, "/a.txt", "resume alpha one").await;
+        index(&e, "/b.txt", "resume beta two").await;
+        index(&e, "/c.txt", "resume gamma three").await;
+
+        // fake an interrupted run: cursor sits on the smallest chunk id,
+        // so the refresh must process only the remaining two
+        let first = e
+            .meta
+            .bm25_chunks_page("", 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .0;
+        let prior = Bm25RefreshState {
+            status: "running".into(),
+            last_chunk_id: first.to_string(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            completed_at: None,
+            chunks_processed: 1,
+            total_chunks: 3,
+            duration_ms: 0,
+            corpus_chunks_at_completion: 0,
+            error: None,
+        };
+        e.meta
+            .set_setting(BM25_REFRESH_KEY, &serde_json::to_string(&prior).unwrap())
+            .await
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.resumed);
+        assert_eq!(
+            outcome.chunks_processed, 3,
+            "cursor chunk counted as already done"
+        );
+        assert_eq!(outcome.total_chunks, 3);
+    }
+
+    /// A real interrupted run — cancel fires mid-pass from the progress
+    /// callback — leaves a `running` checkpoint the next invocation
+    /// resumes from, without reprocessing finished chunks.
+    #[tokio::test]
+    async fn refresh_cancel_mid_run_then_resumes() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        index(&e, "/a.txt", "midrun alpha one").await;
+        index(&e, "/b.txt", "midrun beta two").await;
+        index(&e, "/c.txt", "midrun gamma three").await;
+        index(&e, "/d.txt", "midrun delta four").await;
+
+        // batch_size=1 → one progress callback per chunk; cancel after
+        // the second batch so two chunks are durably done
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let outcome = e
+            .bm25_refresh(1, &cancel, &move |done, _| {
+                if done >= 2 {
+                    c2.cancel();
+                }
+            })
+            .await
+            .unwrap();
+        assert!(outcome.applicable);
+        assert_eq!(outcome.chunks_processed, 2);
+        let raw = e.meta.get_setting(BM25_REFRESH_KEY).await.unwrap().unwrap();
+        let st: Bm25RefreshState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(st.status, "cancelled");
+        assert_eq!(st.chunks_processed, 2);
+        assert!(!st.last_chunk_id.is_empty());
+
+        // resume: processes only the remaining two chunks
+        let cancel2 = CancellationToken::new();
+        let outcome2 = e.bm25_refresh(10, &cancel2, &|_, _| {}).await.unwrap();
+        assert!(outcome2.resumed);
+        assert_eq!(outcome2.chunks_processed, 4);
+        let raw = e.meta.get_setting(BM25_REFRESH_KEY).await.unwrap().unwrap();
+        let st: Bm25RefreshState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(st.status, "done");
+        assert_eq!(st.chunks_processed, 4);
+    }
+
+    /// Ingestion running concurrently with a refresh must not corrupt
+    /// either side — spot-check: refresh completes, stats stay
+    /// consistent, and a post-refresh query still answers.
+    #[tokio::test]
+    async fn refresh_tolerates_concurrent_ingest() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        for i in 0..4 {
+            index(
+                &e,
+                &format!("/pre{i}.txt"),
+                &format!("preexisting doc number {i} alpha"),
+            )
+            .await;
+        }
+        let cancel = CancellationToken::new();
+        let refresh = {
+            let e = e.clone();
+            let c = cancel.clone();
+            tokio::spawn(async move { e.bm25_refresh(1, &c, &|_, _| {}).await })
+        };
+        // ingest while the refresh walks the corpus
+        for i in 0..4 {
+            index(
+                &e,
+                &format!("/during{i}.txt"),
+                &format!("concurrent doc number {i} beta"),
+            )
+            .await;
+        }
+        let outcome = refresh.await.unwrap().unwrap();
+        assert!(outcome.applicable);
+        // stats must remain consistent: chunk_count tracks real chunks
+        let stats = e.meta.bm25_stats_snapshot().await.unwrap();
+        let real = e.meta.bm25_chunks_page("", 10_000).await.unwrap().len() as u64;
+        assert_eq!(stats.chunk_count, real);
+        let hits = e
+            .search(&SearchRequest::new("concurrent beta"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+    }
+
+    /// The refresh path performs zero inference — only sparse-vector
+    /// math over stored text.
+    #[tokio::test]
+    async fn refresh_invokes_no_inference() {
+        let counter = Arc::new(CountingEmbedder {
+            inner: ragnarok_inference::HashingEmbedder::default(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (_t, _pg, _col, e) = engine_with_embedder(counter.clone(), sparse_retrieval()).await;
+        index(&e, "/a.txt", "counting alpha").await;
+        index(&e, "/b.txt", "counting beta").await;
+        let before = counter.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(before > 0, "indexing itself must embed");
+
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.applicable);
+        assert_eq!(
+            counter.calls.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "refresh must not call the embedder"
+        );
+    }
+
+    /// A terminal (`done`) checkpoint does NOT resume — the next run
+    /// starts from the head.
+    #[tokio::test]
+    async fn refresh_done_checkpoint_starts_fresh() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        index(&e, "/a.txt", "fresh alpha").await;
+        index(&e, "/b.txt", "fresh beta").await;
+        let cancel = CancellationToken::new();
+        e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(!outcome.resumed);
+        assert_eq!(outcome.chunks_processed, 2);
+    }
+
+    /// Cancellation flips the checkpoint to `cancelled` and returns Ok.
+    #[tokio::test]
+    async fn refresh_cancel_marks_state() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        index(&e, "/a.txt", "cancel alpha").await;
+        index(&e, "/b.txt", "cancel beta").await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.applicable);
+        assert_eq!(outcome.chunks_processed, 0);
+        let raw = e.meta.get_setting(BM25_REFRESH_KEY).await.unwrap().unwrap();
+        let st: Bm25RefreshState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(st.status, "cancelled");
+    }
+
+    /// The `fulltext` flavor has no app-side vectors to rewrite.
+    #[tokio::test]
+    async fn refresh_noop_on_fulltext_flavor() {
+        let mut retrieval = sparse_retrieval();
+        retrieval.bm25.flavor = Bm25Flavor::Fulltext;
+        let (_t, _pg, _col, e) = engine_with(retrieval).await;
+        index(&e, "/a.txt", "fulltext alpha").await;
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(!outcome.applicable);
+        assert_eq!(outcome.chunks_processed, 0);
     }
 }
