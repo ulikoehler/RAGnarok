@@ -2992,11 +2992,13 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
         )
         .await;
         assert_eq!(code, StatusCode::OK);
-        assert!(hits
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["path"] == "j/invoice.txt"), "{hits}");
+        assert!(
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["path"] == "j/invoice.txt"),
+            "{hits}"
+        );
 
         // --- context endpoint ----------------------------------------
         let doc = st
