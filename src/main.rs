@@ -124,6 +124,18 @@ enum Command {
         #[arg(long)]
         password: Option<String>,
     },
+    /// Per-mechanism storage report (R0.1): postgres per-table sizes,
+    /// qdrant collection estimate, corpus stats, amplification ratios.
+    /// Read-only — never writes except --out. JSON schema versioned
+    /// (`"schema": 1`) for R0.4 baseline diffs.
+    StorageReport {
+        /// Machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+        /// Also write the JSON report to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Restore a metadata backup — DESTRUCTIVE: every metadata table is
     /// wiped and rebuilt from the file. Vectors are not part of the
     /// backup; reindex afterwards. Format is auto-detected:
@@ -154,6 +166,7 @@ enum DigestKind {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "ragnarok=info,tower_http=warn".into()),
@@ -193,6 +206,7 @@ async fn main() -> Result<()> {
         Command::Search { query, limit } => search(query, limit, cfg).await,
         Command::Mcp => mcp_stdio().await,
         Command::Passwd { username, password } => passwd(&username, password, &cfg).await,
+        Command::StorageReport { json, out } => storage_report(json, out, &cfg).await,
         Command::RestoreBackup { file, yes } => restore_backup(file, yes, &cfg).await,
     }
 }
@@ -1494,6 +1508,146 @@ fn synth_mail(rng: &mut XorShift, body_words: usize, quote_depth: usize) -> Stri
     }
     s.push_str(&format!("\n\nGrüße\n{}\n", rng.pick(NAMES)));
     s
+}
+
+/// `ragnarok storage-report` (R0.1): measured postgres sizes + derived
+/// qdrant estimate + corpus/amplification ratios. Read-only — the only
+/// writes are migrations-on-connect (same as every other command) and
+/// the optional `--out` file.
+async fn storage_report(json: bool, out: Option<PathBuf>, cfg: &RagnarokConfig) -> Result<()> {
+    use ragnarok_core::storage_report as sr;
+
+    let meta = open_metadata(cfg).await?;
+    let pg = meta.storage_stats().await?;
+
+    let qcfg = cfg.storage.qdrant_config();
+    let collection = qcfg.resolved_collection();
+    let engine = ragnarok_store::VectorEngine::inspect(&qcfg.resolved_url(), &collection).await?;
+    let vstats = engine.collection_stats().await?;
+
+    let (present, points, segments, indexed, dim, quantized) = match &vstats {
+        Some(s) => (
+            true,
+            s.points_count,
+            s.segments_count,
+            s.indexed_vectors_count,
+            s.vector_dim,
+            s.quantized,
+        ),
+        None => (false, 0, 0, 0, None, false),
+    };
+    let vec_est = sr::estimate_vector_bytes(points, dim, quantized);
+
+    let report = sr::StorageReport {
+        schema: 1,
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        postgres: sr::PostgresSection {
+            database_bytes: pg.database_bytes,
+            tables: pg
+                .tables
+                .iter()
+                .map(|t| sr::PostgresTable {
+                    table: t.table.clone(),
+                    total_bytes: t.total_bytes,
+                    heap_bytes: t.heap_bytes,
+                    index_bytes: t.index_bytes,
+                })
+                .collect(),
+        },
+        vector: sr::VectorSection {
+            collection,
+            present,
+            points_count: points,
+            segments_count: segments,
+            indexed_vectors_count: indexed,
+            vector_dim: dim,
+            quantized,
+            estimated_bytes: vec_est,
+            methodology: sr::VECTOR_METHODOLOGY.into(),
+        },
+        corpus: sr::CorpusSection {
+            documents: pg.documents,
+            chunks: pg.chunks,
+            avg_chunk_tokens: pg.avg_chunk_tokens,
+            source_bytes: pg.source_bytes,
+            text_bytes: pg.text_bytes,
+        },
+        derived: sr::compute_derived(
+            pg.database_bytes,
+            vec_est,
+            pg.chunks,
+            pg.text_bytes,
+            pg.source_bytes,
+        ),
+    };
+
+    let json_text = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = out {
+        std::fs::write(&path, &json_text)?;
+        eprintln!("wrote {}", path.display());
+    }
+    if json {
+        println!("{json_text}");
+    } else {
+        print_human(&report);
+    }
+    Ok(())
+}
+
+fn human_bytes(b: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+fn print_human(r: &ragnarok_core::storage_report::StorageReport) {
+    let d = &r.derived;
+    println!("storage report — {}", r.generated_at);
+    println!();
+    println!("corpus: {} documents, {} chunks (avg {:.0} tokens/chunk)",
+        r.corpus.documents, r.corpus.chunks, r.corpus.avg_chunk_tokens);
+    println!("  source bytes : {}", human_bytes(r.corpus.source_bytes));
+    println!("  chunk text   : {}", human_bytes(r.corpus.text_bytes));
+    println!();
+    println!("mechanisms ({} total)", human_bytes(d.total_bytes));
+    println!("  {:<24} {:>12}  {:>6}", "postgres metadata", human_bytes(r.postgres.database_bytes), format!("{:.1}%", d.postgres_share_pct));
+    println!("  {:<24} {:>12}  {:>6}  (estimate)", format!("vector index ({})", r.vector.collection), human_bytes(r.vector.estimated_bytes), format!("{:.1}%", d.vector_share_pct));
+    println!();
+    println!("per chunk: postgres {:.0} B, vector {:.0} B", d.postgres_bytes_per_chunk, d.vector_bytes_per_chunk);
+    if let Some(a) = d.amplification_vs_text {
+        println!("amplification vs chunk text  : {a:.1}×");
+    }
+    if let Some(a) = d.amplification_vs_source {
+        println!("amplification vs source bytes: {a:.1}×");
+    }
+    println!();
+    println!("postgres tables:");
+    for t in &r.postgres.tables {
+        println!("  {:<28} {:>12}  (heap {} idx {})",
+            t.table, human_bytes(t.total_bytes), human_bytes(t.heap_bytes), human_bytes(t.index_bytes));
+    }
+    if !r.vector.present {
+        println!("\nvector collection '{}' does not exist yet", r.vector.collection);
+    } else {
+        let dim = r
+            .vector
+            .vector_dim
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        println!("\nvector: {} points in {} segments, {} indexed, dim {}, quantized={}",
+            r.vector.points_count, r.vector.segments_count,
+            r.vector.indexed_vectors_count, dim, r.vector.quantized);
+        println!("estimate methodology: {}", r.vector.methodology);
+    }
 }
 
 /// `ragnarok sources`: print registered sources.

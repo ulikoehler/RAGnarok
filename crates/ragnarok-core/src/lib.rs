@@ -6,6 +6,7 @@ pub mod error;
 pub mod ids;
 pub mod model;
 pub mod scope;
+pub mod storage_report;
 pub mod telemetry;
 
 pub use config::*;

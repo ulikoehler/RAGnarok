@@ -300,6 +300,7 @@ cargo run -- benchmark --data-dir ./data          # per-model chunks/min on synt
 cargo run -- sources --data-dir ./data           # list sources
 cargo run -- search "query" --data-dir ./data    # hybrid search
 cargo run -- mcp                                 # MCP stdio proxy (env: RAGNAROK_API, RAGNAROK_TOKEN)
+cargo run -- storage-report [--json] [--out f]  # per-mechanism storage report (R0.1): pg table sizes, qdrant estimate, corpus stats; JSON schema versioned for R0.4 baselines
 ```
 
 ## MCP (AI-agent interface)

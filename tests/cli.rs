@@ -444,6 +444,67 @@ fn search_on_empty_index_succeeds_with_no_hits() {
     assert!(out.status.success());
 }
 
+/// R0.1: `storage-report --json` emits the versioned schema with all
+/// four sections; the collection need not exist yet (absent → zeros,
+/// `present: false`).
+#[test]
+fn storage_report_json_schema_v1() {
+    let data = tempfile::tempdir().unwrap();
+    let (_pg, pg_url) = pg_db("cli_storage_report");
+    let cfg = iso_cfg_pg(&data, &pg_url);
+    let col = collection_name(&data);
+    let out_path = data.path().join("report.json");
+
+    let out = bin_engine()
+        .args(["--config", &cfg, "storage-report", "--json"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert!(v["generated_at"].is_string());
+    assert!(v["postgres"]["database_bytes"].as_i64().unwrap() > 0);
+    assert!(v["postgres"]["tables"].as_array().unwrap().iter().any(|t| t["table"] == "documents"));
+    assert_eq!(v["vector"]["collection"], col);
+    assert_eq!(v["vector"]["present"], false);
+    assert!(v["vector"]["methodology"].is_string());
+    for k in ["documents", "chunks", "avg_chunk_tokens", "source_bytes", "text_bytes"] {
+        assert!(v["corpus"][k].is_number() || v["corpus"][k].is_null(), "corpus.{k}");
+    }
+    for k in [
+        "total_bytes",
+        "postgres_share_pct",
+        "vector_share_pct",
+        "postgres_bytes_per_chunk",
+        "vector_bytes_per_chunk",
+    ] {
+        assert!(v["derived"][k].is_number(), "derived.{k}");
+    }
+    // amplification ratios are null on an empty corpus
+    assert!(v["derived"]["amplification_vs_text"].is_null());
+    assert!(v["derived"]["amplification_vs_source"].is_null());
+    // --out wrote the same document
+    let file_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(file_v["schema"], 1);
+
+    // human-readable mode also succeeds
+    let out = bin_engine()
+        .args(["--config", &cfg, "storage-report"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("postgres metadata"), "stdout: {text}");
+}
+
 /// S9: postgres is the only metadata backend — booting without
 /// `[storage.postgres]`/`RAGNAROK_PG_URL` fails with a targeted error,
 /// and a leftover v1 sqlite database gets the no-migration message.
