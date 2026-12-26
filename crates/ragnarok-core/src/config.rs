@@ -746,10 +746,75 @@ pub fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
+/// Known-misplaced config keys → targeted boot error (R4.2). Strict
+/// `deny_unknown_fields` parsing would otherwise surface serde's generic
+/// "unknown field" message; this pre-scan recognizes keys users
+/// plausibly write for retired/relocated concepts and says where the
+/// value actually lives. Format: `(table, leaf_key, hint)` — matched
+/// against the `[table]` header in effect when `leaf_key =` appears.
+/// The redesign series removed NO config keys (verified against the
+/// pre-series config), so this list covers relocation traps, not true
+/// removals; add real retired keys here when one lands.
+const KEY_HINTS: &[(&str, &str, &str)] = &[
+    (
+        "retrieval",
+        "sparse_weight",
+        "the hashing-sparse channel was retired (R1.5) — lexical ranking \
+         weight is `bm25_weight`",
+    ),
+    (
+        "retrieval",
+        "lexical_weight",
+        "the lexical channel is BM25 — use `bm25_weight`",
+    ),
+    (
+        "retrieval",
+        "colbert_weight",
+        "`colbert_weight` is a per-request search field, not config — the \
+         config default lives at `[multivec] weight`",
+    ),
+];
+
+/// Scan raw TOML for [`KEY_HINTS`] before strict deserialization so a
+/// misplaced/retired key produces an actionable error instead of
+/// serde's generic "unknown field".
+fn scan_key_hints(text: &str) -> Result<()> {
+    let mut table = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            // `[a.b]` or `[[a.b]]` — normalize to the dotted table path
+            table = t
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let Some((key, _)) = t.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"');
+        for (sec, k, hint) in KEY_HINTS {
+            if table == *sec && key == *k {
+                return Err(Error::Config(format!(
+                    "config key '{sec}.{k}' is not valid — {hint} \
+                     (see docs/deployment.md)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl RagnarokConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::Config(format!("cannot read {}: {e}", path.display())))?;
+        scan_key_hints(&text)?;
         toml::from_str(&text)
             .map_err(|e| Error::Config(format!("invalid config {}: {e}", path.display())))
     }
@@ -799,7 +864,10 @@ impl RagnarokConfig {
         if let Some(pg) = &self.storage.postgres {
             if pg.resolved_url().is_none() {
                 return Err(Error::Config(
-                    "[storage.postgres] requires `url` or the RAGNAROK_PG_URL env var".into(),
+                    "[storage.postgres] requires `url` or the RAGNAROK_PG_URL env var \
+                     — v2 stores metadata in postgres + vectors in qdrant (compose \
+                     stack, see docs/deployment.md)"
+                        .into(),
                 ));
             }
             if pg.pool_size == 0 || pg.pool_size > 256 {
@@ -1296,5 +1364,45 @@ mod tests {
     fn derived_paths() {
         let cfg = RagnarokConfig::default();
         assert!(cfg.data_dir.ends_with("ragnarok"));
+    }
+
+    /// R4.2: known-misplaced keys produce targeted errors naming the
+    /// real config home instead of serde's generic "unknown field".
+    #[test]
+    fn key_hints_produce_targeted_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        for (toml, needle) in [
+            (
+                "[retrieval]\nsparse_weight = 0.5\n",
+                "retrieval.sparse_weight",
+            ),
+            (
+                "[retrieval]\nlexical_weight = 0.5\n",
+                "retrieval.lexical_weight",
+            ),
+            (
+                "[retrieval]\ncolbert_weight = 0.5\n",
+                "retrieval.colbert_weight",
+            ),
+        ] {
+            let p = dir
+                .path()
+                .join(format!("cfg-{}.toml", needle.replace('.', "_")));
+            std::fs::write(&p, toml).unwrap();
+            let err = RagnarokConfig::load(&p).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err} missing {needle}");
+            assert!(err.contains("docs/deployment.md"), "{err}");
+        }
+        // the same leaf under a DIFFERENT table is not a hint hit —
+        // it falls through to the generic strict-parse error
+        let p = dir.path().join("cfg-other.toml");
+        std::fs::write(&p, "[multivec]\ncolbert_weight = 0.5\n").unwrap();
+        let err = RagnarokConfig::load(&p).unwrap_err().to_string();
+        assert!(!err.contains("is not valid —"), "{err}");
+
+        // a clean config still loads
+        let p = dir.path().join("cfg-ok.toml");
+        std::fs::write(&p, "[retrieval]\nbm25_weight = 1.0\n").unwrap();
+        assert!(RagnarokConfig::load(&p).is_ok());
     }
 }

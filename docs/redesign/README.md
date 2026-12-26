@@ -54,6 +54,10 @@ Each epic lives in its own file with tickets and sub-tickets:
 | [R3-email-quote-dedup.md](R3-email-quote-dedup.md) | Email quotation de-duplication with inline-reply context | R3.1–R3.7 |
 | [R4-migration-rollout.md](R4-migration-rollout.md) | Migration, rollout, config deprecation, docs | R4.1–R4.6 |
 
+Cross-cutting: [breaking-changes.md](breaking-changes.md) is the
+R4.2 master inventory of retired/changed user-visible surfaces — the
+backbone of the R4.5 migration guide.
+
 ---
 
 ## 1. Problem statement, quantified
