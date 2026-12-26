@@ -216,9 +216,33 @@ impl IngestPipeline {
 
     /// Full ingest for one file on disk.
     pub async fn ingest_path(&self, source_id: &SourceId, path: &Path) -> Result<IngestOutcome> {
+        self.ingest_path_mode(source_id, path, false).await
+    }
+
+    /// Explicit reindex (R4.1): identical to [`ingest_path`] but bypasses
+    /// the path+hash dedupe skip — an operator reindex must re-embed so
+    /// stale stamps (`embedder`, `mv_fp`, …) get rewritten even when the
+    /// content is unchanged.
+    pub async fn ingest_path_reindex(
+        &self,
+        source_id: &SourceId,
+        path: &Path,
+    ) -> Result<IngestOutcome> {
+        self.ingest_path_mode(source_id, path, true).await
+    }
+
+    async fn ingest_path_mode(
+        &self,
+        source_id: &SourceId,
+        path: &Path,
+        force: bool,
+    ) -> Result<IngestOutcome> {
         let path_str = path.display().to_string();
         self.emit_ingest(source_id, &path_str, IngestStatus::Started);
-        match self.ingest_path_inner(source_id, path, &path_str).await {
+        match self
+            .ingest_path_inner(source_id, path, &path_str, force)
+            .await
+        {
             Err(e) => {
                 // a Started event without a terminal one leaves the ingest
                 // feed hanging — every error path must emit Failed
@@ -234,6 +258,7 @@ impl IngestPipeline {
         source_id: &SourceId,
         path: &Path,
         path_str: &str,
+        force: bool,
     ) -> Result<IngestOutcome> {
         let hash = {
             let p = path.to_path_buf();
@@ -243,15 +268,17 @@ impl IngestPipeline {
         };
 
         // dedupe: same path+hash -> skip; same hash elsewhere -> reindex cheaply
-        if let Some(existing) = self
-            .engine
-            .meta
-            .get_document_by_path(source_id, path_str)
-            .await?
-        {
-            if existing.hash == hash {
-                self.emit_ingest(source_id, path_str, IngestStatus::Skipped);
-                return Ok(IngestOutcome::Skipped);
+        if !force {
+            if let Some(existing) = self
+                .engine
+                .meta
+                .get_document_by_path(source_id, path_str)
+                .await?
+            {
+                if existing.hash == hash {
+                    self.emit_ingest(source_id, path_str, IngestStatus::Skipped);
+                    return Ok(IngestOutcome::Skipped);
+                }
             }
         }
 
@@ -269,9 +296,32 @@ impl IngestPipeline {
         virtual_path: &str,
         bytes: &[u8],
     ) -> Result<IngestOutcome> {
+        self.ingest_virtual_mode(source_id, virtual_path, bytes, false)
+            .await
+    }
+
+    /// Explicit reindex variant — bypasses the content-hash dedupe skip
+    /// (see [`ingest_path_reindex`]).
+    pub async fn ingest_virtual_reindex(
+        &self,
+        source_id: &SourceId,
+        virtual_path: &str,
+        bytes: &[u8],
+    ) -> Result<IngestOutcome> {
+        self.ingest_virtual_mode(source_id, virtual_path, bytes, true)
+            .await
+    }
+
+    async fn ingest_virtual_mode(
+        &self,
+        source_id: &SourceId,
+        virtual_path: &str,
+        bytes: &[u8],
+        force: bool,
+    ) -> Result<IngestOutcome> {
         self.emit_ingest(source_id, virtual_path, IngestStatus::Started);
         match self
-            .ingest_virtual_inner(source_id, virtual_path, bytes)
+            .ingest_virtual_inner(source_id, virtual_path, bytes, force)
             .await
         {
             Err(e) => {
@@ -287,17 +337,20 @@ impl IngestPipeline {
         source_id: &SourceId,
         virtual_path: &str,
         bytes: &[u8],
+        force: bool,
     ) -> Result<IngestOutcome> {
         let hash = crate::scanner::hash_bytes(bytes);
-        if let Some(existing) = self
-            .engine
-            .meta
-            .get_document_by_path(source_id, virtual_path)
-            .await?
-        {
-            if existing.hash == hash {
-                self.emit_ingest(source_id, virtual_path, IngestStatus::Skipped);
-                return Ok(IngestOutcome::Skipped);
+        if !force {
+            if let Some(existing) = self
+                .engine
+                .meta
+                .get_document_by_path(source_id, virtual_path)
+                .await?
+            {
+                if existing.hash == hash {
+                    self.emit_ingest(source_id, virtual_path, IngestStatus::Skipped);
+                    return Ok(IngestOutcome::Skipped);
+                }
             }
         }
         let doc_id = ragnarok_core::document_id(source_id, virtual_path);
@@ -709,8 +762,29 @@ impl IngestPipeline {
         cfg: &SourceConfig,
         doc: &crate::remote::RemoteDoc,
     ) -> Result<IngestOutcome> {
+        self.ingest_remote_mode(source_id, cfg, doc, false).await
+    }
+
+    /// Explicit reindex variant — bypasses the etag/hash dedupe skips
+    /// (see [`ingest_path_reindex`]).
+    pub async fn ingest_remote_reindex(
+        &self,
+        source_id: &SourceId,
+        cfg: &SourceConfig,
+        doc: &crate::remote::RemoteDoc,
+    ) -> Result<IngestOutcome> {
+        self.ingest_remote_mode(source_id, cfg, doc, true).await
+    }
+
+    async fn ingest_remote_mode(
+        &self,
+        source_id: &SourceId,
+        cfg: &SourceConfig,
+        doc: &crate::remote::RemoteDoc,
+        force: bool,
+    ) -> Result<IngestOutcome> {
         self.emit_ingest(source_id, &doc.vpath, IngestStatus::Started);
-        match self.ingest_remote_inner(source_id, cfg, doc).await {
+        match self.ingest_remote_inner(source_id, cfg, doc, force).await {
             Err(e) => {
                 self.emit_ingest(source_id, &doc.vpath, IngestStatus::Failed);
                 Err(e)
@@ -724,6 +798,7 @@ impl IngestPipeline {
         source_id: &SourceId,
         cfg: &SourceConfig,
         doc: &crate::remote::RemoteDoc,
+        force: bool,
     ) -> Result<IngestOutcome> {
         // etag is the remote change token — unchanged docs skip everything
         let existing = self
@@ -731,10 +806,12 @@ impl IngestPipeline {
             .meta
             .get_document_by_path(source_id, &doc.vpath)
             .await?;
-        if let (Some(e), Some(h)) = (&existing, &doc.etag) {
-            if &e.hash == h {
-                self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
-                return Ok(IngestOutcome::Skipped);
+        if !force {
+            if let (Some(e), Some(h)) = (&existing, &doc.etag) {
+                if &e.hash == h {
+                    self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
+                    return Ok(IngestOutcome::Skipped);
+                }
             }
         }
         let doc_id = ragnarok_core::document_id(source_id, &doc.vpath);
@@ -748,10 +825,12 @@ impl IngestPipeline {
                     .unwrap_or_else(|| crate::scanner::hash_bytes(text.as_bytes()));
                 // same dedupe as the download path: without an etag the
                 // content hash decides whether re-embedding is needed
-                if let Some(e) = &existing {
-                    if e.hash == hash {
-                        self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
-                        return Ok(IngestOutcome::Skipped);
+                if !force {
+                    if let Some(e) = &existing {
+                        if e.hash == hash {
+                            self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
+                            return Ok(IngestOutcome::Skipped);
+                        }
                     }
                 }
                 let mut p = ParsedDocument::new(&doc.vpath, mime_doctype(&doc.mime));
@@ -764,10 +843,12 @@ impl IngestPipeline {
                     .etag
                     .clone()
                     .unwrap_or_else(|| crate::scanner::hash_bytes(&bytes));
-                if let Some(e) = &existing {
-                    if e.hash == hash {
-                        self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
-                        return Ok(IngestOutcome::Skipped);
+                if !force {
+                    if let Some(e) = &existing {
+                        if e.hash == hash {
+                            self.emit_ingest(source_id, &doc.vpath, IngestStatus::Skipped);
+                            return Ok(IngestOutcome::Skipped);
+                        }
                     }
                 }
                 let parsed = match parse_with(&self.parsers.read(), Path::new(&doc.vpath), &bytes) {

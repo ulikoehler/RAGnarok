@@ -624,13 +624,15 @@ pub(crate) async fn reingest_record(
     st: &AppState,
     rec: &ragnarok_core::DocumentRecord,
 ) -> ragnarok_core::Result<ragnarok_crawler::pipeline::IngestOutcome> {
+    // R4.1: reindex must bypass content-hash dedupe — unchanged files
+    // still need re-embedding when their index stamps are stale.
     if let Some(blob) = st.engine.meta.get_blob(rec.id).await? {
         st.pipeline
-            .ingest_virtual(&rec.source_id, &rec.path, &blob)
+            .ingest_virtual_reindex(&rec.source_id, &rec.path, &blob)
             .await
     } else if std::path::Path::new(&rec.path).is_file() {
         st.pipeline
-            .ingest_path(&rec.source_id, std::path::Path::new(&rec.path))
+            .ingest_path_reindex(&rec.source_id, std::path::Path::new(&rec.path))
             .await
     } else {
         // remote original — rebuild a RemoteDoc from the record; etag
@@ -658,7 +660,7 @@ pub(crate) async fn reingest_record(
             metadata: rec.metadata.clone(),
         };
         st.pipeline
-            .ingest_remote(&rec.source_id, &src.config, &doc)
+            .ingest_remote_reindex(&rec.source_id, &src.config, &doc)
             .await
     }
 }

@@ -35,8 +35,8 @@ pub struct ReindexJob {
 pub struct ReindexRequest {
     pub source_id: Option<String>,
     pub doc_type: Option<String>,
-    /// Only docs whose `metadata["embedder"]` differs from the live
-    /// backend (missing stamp counts as stale).
+    /// Only documents the unified staleness report (R4.1) flags in any
+    /// dimension — embedder, bm25, multivec, dedup.
     pub only_stale: Option<bool>,
 }
 
@@ -68,9 +68,12 @@ pub async fn start(
         .list_documents_filtered(&f)
         .await
         .map_err(ApiError::from)?;
-    let fp = st.engine.embedder_name();
     if req.only_stale == Some(true) {
-        docs.retain(|d| d.metadata.get("embedder").map(String::as_str) != Some(fp));
+        // R4.1: the reindex set is the union of every stale dimension —
+        // same classification the staleness endpoint reports.
+        let report = st.engine.staleness_report().await.map_err(ApiError::from)?;
+        let stale_ids: std::collections::HashSet<_> = report.docs.iter().map(|d| d.id).collect();
+        docs.retain(|d| stale_ids.contains(&d.id));
     }
     let total = docs.len() as u64;
     let token = CancellationToken::new();

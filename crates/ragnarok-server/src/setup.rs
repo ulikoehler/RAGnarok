@@ -18,23 +18,14 @@ use std::sync::Arc;
 pub async fn status(State(st): State<Arc<AppState>>, _a: AdminAuth) -> impl IntoResponse {
     let meta = &st.engine.meta;
     let done = matches!(meta.get_setting("setup_done").await, Ok(Some(v)) if v == "1");
-    // stale = docs stamped with a different embedder than the live one
-    // (the hashing → onnx switch makes every older doc stale)
-    let fp = st.engine.embedder_name();
-    let stale_docs = meta
-        .list_documents_filtered(&ragnarok_store::metadata::DocumentListFilter {
-            source_id: None,
-            doc_type: None,
-            query: None,
-            sort: "indexed_at",
-            desc: false,
-        })
+    // R4.1: stale = documents flagged in ANY staleness dimension by the
+    // unified report (embedder switch, multivec policy drift, …) — the
+    // same set `only_stale` reindex would process.
+    let stale_docs = st
+        .engine
+        .staleness_report()
         .await
-        .map(|docs| {
-            docs.iter()
-                .filter(|d| d.metadata.get("embedder").map(String::as_str) != Some(fp))
-                .count()
-        })
+        .map(|r| r.stale_docs)
         .unwrap_or(0);
     let sources = meta.list_sources().await.map(|s| s.len()).unwrap_or(0);
     let llm = meta

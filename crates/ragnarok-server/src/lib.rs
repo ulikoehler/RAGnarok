@@ -25,6 +25,7 @@ pub mod rate_limit;
 pub mod reindex;
 pub mod routes;
 pub mod setup;
+pub mod staleness;
 pub mod state;
 pub mod ws;
 
@@ -60,6 +61,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(reindex::start).get(reindex::status),
         )
         .route("/api/v1/admin/reindex/cancel", post(reindex::cancel_job))
+        .route("/api/v1/admin/staleness", get(staleness::status))
         .route("/api/v1/admin/bm25/refresh", post(bm25refresh::start))
         .route("/api/v1/admin/bm25/status", get(bm25refresh::status))
         .route("/api/v1/admin/bm25/cancel", post(bm25refresh::cancel))

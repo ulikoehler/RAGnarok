@@ -272,6 +272,36 @@ Per-request control is the `colbert_weight` search field — `null`/absent
 uses `[multivec] weight`, `0` disables the stage and skips the extra
 query entirely.
 
+## Reindex & staleness (R4.1)
+
+Every index-time policy leaves a stamp; drift between stamps and live
+config is reported by `GET /api/v1/admin/staleness` (admin) and warned
+about at boot. `POST /api/v1/admin/reindex {"onlyStale": true}`
+re-ingests exactly the flagged set — reindex bypasses content-hash
+dedupe, so unchanged files are still re-embedded and re-stamped.
+
+Response shape: `{total, staleByEmbedder, staleByBm25, staleByMultivec,
+staleByDedup, staleDocs, docs[], docsTruncated}` — `docs` lists each
+stale document with its `dimensions` (capped at 500 entries; counts are
+always exact).
+
+| Change | Detection | Required action |
+|---|---|---|
+| `inference.backend` / `inference.model` (embedder identity) | per-doc `metadata.embedder` | `only_stale` reindex. If the dense dim also changed, boot **refuses** (`vector_dim` lock) → drop the qdrant collection and reindex everything |
+| `[retrieval.bm25] flavor` | `bm25_flavor_active` setting | **boot refuses** — points carry only one lexical representation. Revert the flavor, or drop the collection + full reindex |
+| `[retrieval.bm25] k1`, `b`, `language` (sparse) | none per-doc | `POST /api/v1/admin/bm25/refresh` rewrites sparse vectors with current stats — no re-embed needed |
+| `[retrieval.bm25] language` (fulltext) | none | payload text-index analyzer is collection-level → drop collection + full reindex |
+| `[multivec] enabled`, `selection`, `row_budget`, `budget_ratio_percent`, `min_rows`, `doc_types` | per-doc `metadata.mv_fp` fingerprint | `only_stale` reindex |
+| `[multivec] weight`, `rescore_factor`, `rescore_min` | none — query-time only | none |
+| BM25 IDF drift (corpus growth) | not staleness | `POST /api/v1/admin/bm25/refresh` (or `auto_refresh_interval_hours`) |
+| `[email_dedup]` scheme (R3.3) | per-doc `metadata.dedup.scheme` | `only_stale` reindex (dimension activates when the dedup pipeline lands) |
+| `[crawler]` chunking / preprocessing knobs | **no fingerprint** | full reindex — these change chunk boundaries, which no stamp tracks |
+| qdrant collection / postgres restore | n/a | full reindex after restore |
+
+Boot prints one warn line with the per-dimension counts whenever
+`staleDocs > 0`; it never refuses for staleness (only `vector_dim` and
+`bm25_flavor` mismatches are boot-fatal).
+
 ## Boot validation
 
 Before serving, the daemon:

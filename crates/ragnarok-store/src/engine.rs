@@ -1,5 +1,6 @@
 use crate::bm25;
 use crate::spike::{SpikeFlavor, SpikeLexical};
+use crate::staleness::{StalenessProbe, StalenessReport};
 use crate::vector::{
     reciprocal_rank_fusion_weighted, Bm25Query, ChunkVector, ScoredPoint, VectorEngine,
 };
@@ -146,6 +147,39 @@ impl SearchEngine {
     /// `/inference` so the UI can show the model's vector size.
     pub fn dense_dim(&self) -> usize {
         self.embedder.dense_dim()
+    }
+
+    /// R4.1: the live [`StalenessProbe`] — everything the unified
+    /// staleness classification compares document stamps against.
+    /// `dedup` stays `None` until the R3 dedup pipeline stamps
+    /// `metadata["dedup.scheme"]` (forward-compatible slot).
+    pub async fn staleness_probe(&self) -> Result<StalenessProbe> {
+        let flavor = match self.retrieval.bm25.flavor {
+            Bm25Flavor::Sparse => "sparse",
+            Bm25Flavor::Fulltext => "fulltext",
+        };
+        let bm25_flavor_active = self
+            .meta
+            .get_setting("bm25_flavor_active")
+            .await
+            .ok()
+            .flatten();
+        let mv = self.multivec.clone();
+        Ok(StalenessProbe {
+            embedder: self.embedder.name().to_owned(),
+            multivec_fp: self.multivec.index_fingerprint(),
+            multivec_enabled_for: Arc::new(move |dt| mv.enabled_for(dt)),
+            bm25_flavor: flavor.to_owned(),
+            bm25_flavor_active,
+            dedup: None,
+        })
+    }
+
+    /// R4.1: corpus-wide staleness report — shared by the admin
+    /// endpoint, `only_stale` reindex and boot warnings.
+    pub async fn staleness_report(&self) -> Result<StalenessReport> {
+        let probe = self.staleness_probe().await?;
+        self.meta.staleness_report(&probe).await
     }
 
     /// The resolved retrieval-channel configuration (`[retrieval]`,
@@ -429,6 +463,12 @@ impl SearchEngine {
         record
             .metadata
             .insert("embedder".into(), self.embedder.name().to_owned());
+        // R4.1: stamp the multivec index-policy fingerprint alongside —
+        // the unified staleness report compares it per document.
+        record.metadata.insert(
+            crate::staleness::MV_FP_META_KEY.into(),
+            self.multivec.index_fingerprint(),
+        );
         let chunks = chunks.to_vec();
         let triples = triples.to_vec();
         let vectors = &self.vectors;
@@ -2386,7 +2426,7 @@ mod multivec_storage_tests {
     use ragnarok_core::{chunk_id, SearchRequest};
     use std::sync::Arc;
 
-    async fn engine_mv() -> (
+    pub(super) async fn engine_mv() -> (
         tempfile::TempDir,
         ragnarok_testsupport::PgTestDb,
         ragnarok_testsupport::QdrantTestCollection,
@@ -2883,5 +2923,224 @@ mod multivec_storage_tests {
             e.meta.get_setting(MULTIVEC_FP_KEY).await.unwrap().unwrap(),
             expected
         );
+    }
+}
+
+#[cfg(test)]
+mod staleness_tests {
+    use super::multivec_storage_tests::engine_mv;
+    use super::tests::{engine, index, qdrant_config};
+    use super::*;
+    use crate::staleness::StaleDimension;
+    use ragnarok_core::config::MultivecConfig;
+    use ragnarok_inference::HashingEmbedder;
+    use std::sync::Arc;
+
+    /// Freshly indexed documents carry both stamps and report clean.
+    #[tokio::test]
+    async fn fresh_index_reports_clean() {
+        let (_t, _pg, _col, e) = engine().await;
+        let doc = index(&e, "/a.txt", "staleness alpha").await;
+        index(&e, "/b.txt", "staleness beta").await;
+
+        let rec = e.meta.get_document(doc).await.unwrap().unwrap();
+        assert_eq!(
+            rec.metadata.get("embedder").map(String::as_str),
+            Some(e.embedder_name())
+        );
+        assert!(rec.metadata.contains_key(crate::staleness::MV_FP_META_KEY));
+
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.total, 2);
+        assert_eq!(r.stale_docs, 0);
+        assert_eq!(r.stale_by_embedder, 0);
+        assert_eq!(r.stale_by_multivec, 0);
+        assert!(r.docs.is_empty());
+    }
+
+    /// Removing/corrupting the embedder stamp flags exactly that doc.
+    #[tokio::test]
+    async fn embedder_stamp_drift_flags_doc() {
+        let (_t, pg, _col, e) = engine().await;
+        let stale = index(&e, "/old.txt", "old embedder stamp").await;
+        let fresh = index(&e, "/new.txt", "new embedder stamp").await;
+
+        let client = pg.connect().await.unwrap();
+        let id = stale.to_string();
+        client
+            .execute(
+                "UPDATE documents SET metadata = metadata - 'embedder' WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        // sanity: the untouched doc keeps its stamp
+        let rec = e.meta.get_document(fresh).await.unwrap().unwrap();
+        assert!(rec.metadata.contains_key("embedder"));
+
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.total, 2);
+        assert_eq!(r.stale_docs, 1);
+        assert_eq!(r.stale_by_embedder, 1);
+        assert_eq!(r.docs.len(), 1);
+        assert_eq!(r.docs[0].id, stale);
+        assert_eq!(r.docs[0].dimensions, vec![StaleDimension::Embedder]);
+    }
+
+    /// Reopening under a different `[multivec]` policy makes every
+    /// stamped document multivec-stale — the R2.6 fingerprint now has a
+    /// per-document consumer.
+    #[tokio::test]
+    async fn multivec_policy_drift_flags_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_stale_mv")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_stale_mv");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let cfg_a = MultivecConfig {
+            enabled: true,
+            row_budget: 64,
+            ..Default::default()
+        };
+        let e = SearchEngine::open(
+            dir.path(),
+            meta.clone(),
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            cfg_a,
+        )
+        .await
+        .unwrap();
+        index(&e, "/mv.txt", "multivec policy alpha").await;
+        drop(e);
+
+        // same corpus, different index policy → every doc stale
+        let cfg_b = MultivecConfig {
+            enabled: true,
+            row_budget: 32,
+            ..Default::default()
+        };
+        let e2 = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            cfg_b,
+        )
+        .await
+        .unwrap();
+        let r = e2.staleness_report().await.unwrap();
+        assert_eq!(r.stale_docs, 1);
+        assert_eq!(r.stale_by_multivec, 1);
+        assert_eq!(r.docs[0].dimensions, vec![StaleDimension::Multivec]);
+    }
+
+    /// Legacy documents (no `mv_fp` stamp — written before R4.1): a doc
+    /// that already carries colbert rows is NOT stale; one whose rows
+    /// are absent IS — the stamp is only required going forward.
+    #[tokio::test]
+    async fn legacy_docs_fall_back_to_row_presence() {
+        let (_t, pg, _col, e) = engine_mv().await;
+        let with_rows = index(&e, "/rows.txt", "legacy with rows").await;
+        let no_rows = index(&e, "/norows.txt", "legacy without rows").await;
+
+        let client = pg.connect().await.unwrap();
+        for id in [with_rows, no_rows] {
+            client
+                .execute(
+                    "UPDATE documents SET metadata = metadata - 'mv_fp' WHERE id=$1",
+                    &[&id.to_string()],
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .execute(
+                "UPDATE chunks SET colbert_rows = NULL WHERE document_id=$1",
+                &[&no_rows.to_string()],
+            )
+            .await
+            .unwrap();
+
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.total, 2);
+        assert_eq!(r.stale_docs, 1);
+        assert_eq!(r.stale_by_multivec, 1);
+        assert_eq!(r.docs[0].id, no_rows);
+    }
+
+    /// Multivec disabled → the dimension is inert even for unstamped
+    /// row-less docs (nothing to produce rows for).
+    #[tokio::test]
+    async fn multivec_disabled_reports_no_multivec_staleness() {
+        let (_t, _pg, _col, e) = engine().await; // MultivecConfig::default()
+        index(&e, "/plain.txt", "no multivec here").await;
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.stale_docs, 0);
+        assert_eq!(r.stale_by_multivec, 0);
+    }
+
+    /// A doc whose type is disabled by the live `[multivec.doc_types]`
+    /// table needs no reindex — the channel is off for it.
+    #[tokio::test]
+    async fn disabled_doc_type_is_not_multivec_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_stale_dt")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_stale_dt");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        // text disabled, everything else enabled — index under the
+        // all-enabled policy first
+        let e = SearchEngine::open(
+            dir.path(),
+            meta.clone(),
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            MultivecConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        index(&e, "/t.txt", "type disabled later").await;
+        drop(e);
+
+        let mut types = std::collections::BTreeMap::new();
+        types.insert("text".to_string(), false);
+        let e2 = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            MultivecConfig {
+                enabled: true,
+                doc_types: types,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let r = e2.staleness_report().await.unwrap();
+        // fingerprint differs (doc_types changed) but `text` is disabled
+        // now → the doc needs no token rows → not stale.
+        assert_eq!(r.stale_by_multivec, 0);
+        assert_eq!(r.stale_docs, 0);
     }
 }

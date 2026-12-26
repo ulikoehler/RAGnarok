@@ -477,7 +477,12 @@ R0 (measurement harness), R1 (BM25 hybrid — sparse+fulltext flavors,
 weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
 R1-bm25-hybrid.md`), R2 (configurable multitoken
 representation — closeout `docs/redesign/closeouts/R2-multivec.md`).
-**In progress:** R3 email quote dedup (parallel work stream).
+**In progress:** R3 email quote dedup (parallel work stream), R4
+rollout — R4.1 unified staleness framework landed (`staleness.rs` in
+store: per-doc `mv_fp`/`embedder`/`dedup.scheme` stamps vs live probe;
+`GET /api/v1/admin/staleness`, `only_stale` reindex consumes the same
+classification, reindex bypasses content-hash dedupe, operator matrix
+in `docs/deployment.md`).
 R2 detail: embedder contract v2 `EmbeddingOutput{dense,
 tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
 `colbert` multivec storage at turbo4/max_sim (R2.4) and query-side

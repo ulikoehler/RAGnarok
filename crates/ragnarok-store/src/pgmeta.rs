@@ -15,6 +15,7 @@ use crate::metadata::{
     ChatToolCallRow, DocumentListFilter, FilterRow, SavedSearchRow, UserRow,
 };
 use crate::pg::Pg;
+use crate::staleness::{self, StaleDoc, StalenessProbe, StalenessReport};
 use chrono::{DateTime, TimeZone, Utc};
 use deadpool_postgres::Object;
 use ragnarok_core::scope::{email_folder_of, DocScopeFields};
@@ -148,6 +149,9 @@ fn meta_from_jsonb(v: &serde_json::Value) -> HashMap<String, String> {
 // Column order shared by every documents SELECT (keep in sync!).
 const DOC_COLS: &str =
     "id, source_id, path, hash, doc_type, size, modified, indexed_at, chunk_count, metadata";
+
+/// Column count of [`DOC_COLS`] — `staleness_scan` appends one bool.
+const DOC_COLS_LEN: usize = 10;
 
 fn row_to_record(r: &Row) -> Result<DocumentRecord> {
     let meta: serde_json::Value = r.get(9usize);
@@ -465,6 +469,62 @@ impl MetadataDb {
             .await
             .map_err(pg_err)?;
         rows.iter().map(row_to_record).collect()
+    }
+
+    /// Full-corpus scan for the R4.1 staleness framework: every document
+    /// plus whether any of its chunks carries `colbert_rows` (the
+    /// legacy multivec signal for documents written before the `mv_fp`
+    /// metadata stamp existed).
+    pub async fn staleness_scan(&self) -> Result<Vec<(DocumentRecord, bool)>> {
+        let client = self.conn().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {DOC_COLS}, \
+                     EXISTS(SELECT 1 FROM chunks c \
+                            WHERE c.document_id = d.id AND c.colbert_rows IS NOT NULL) \
+                     FROM documents d ORDER BY d.path"
+                ),
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let has_mv = r.try_get::<_, bool>(DOC_COLS_LEN).unwrap_or(false);
+                row_to_record(r).map(|d| (d, has_mv))
+            })
+            .collect()
+    }
+
+    /// R4.1: classify every document against the live [`StalenessProbe`]
+    /// and tally per-dimension counts. One implementation shared by the
+    /// admin staleness endpoint, `only_stale` reindex and boot warnings.
+    pub async fn staleness_report(&self, probe: &StalenessProbe) -> Result<StalenessReport> {
+        let mut report = StalenessReport::default();
+        for (doc, has_mv_rows) in self.staleness_scan().await? {
+            report.total += 1;
+            let dims = staleness::classify(&doc, has_mv_rows, probe);
+            if dims.is_empty() {
+                continue;
+            }
+            report.stale_docs += 1;
+            for d in &dims {
+                match d {
+                    staleness::StaleDimension::Embedder => report.stale_by_embedder += 1,
+                    staleness::StaleDimension::Bm25 => report.stale_by_bm25 += 1,
+                    staleness::StaleDimension::Multivec => report.stale_by_multivec += 1,
+                    staleness::StaleDimension::Dedup => report.stale_by_dedup += 1,
+                }
+            }
+            report.docs.push(StaleDoc {
+                id: doc.id,
+                path: doc.path,
+                doc_type: doc.doc_type,
+                dimensions: dims,
+            });
+        }
+        Ok(report)
     }
 
     /// Delete a document and its chunk offsets. Returns deleted chunk ids so

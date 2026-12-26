@@ -688,23 +688,28 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
     if let Some(reason) = embedder.gpu_dead() {
         let _ = engine.meta.set_setting("gpu_dead", &reason).await;
     }
-    // R2.6: multivec index-policy drift — the corpus was indexed under a
-    // different row budget/enablement than the current config. Warn,
-    // never refuse: stale rows degrade gracefully until a reindex.
-    if let Ok(Some(stored)) = engine
-        .meta
-        .get_setting(ragnarok_core::config::MULTIVEC_FP_KEY)
-        .await
-    {
-        let current = cfg.multivec.index_fingerprint();
-        if stored != current {
+    // R4.1: unified staleness report — warn on drift in ANY dimension
+    // (embedder switch, bm25 flavor, multivec policy, dedup scheme).
+    // Non-blocking: stale docs degrade gracefully until reindexed; the
+    // boot-fatal cases (vector_dim, bm25 flavor) already refused inside
+    // `SearchEngine::open` above.
+    match engine.staleness_report().await {
+        Ok(r) if r.stale_docs > 0 => {
             tracing::warn!(
-                "multivec index policy changed since the corpus was indexed \
-                 (stored fingerprint differs) — existing chunks keep their old \
-                 token rows until reindexed; new/changed documents use the \
-                 current [multivec] policy"
+                "index staleness: {stale} of {total} documents need reindex \
+                 (embedder={be}, bm25={bb}, multivec={bm}, dedup={bd}) — \
+                 POST /api/v1/admin/reindex {{\"onlyStale\": true}} or see \
+                 GET /api/v1/admin/staleness",
+                stale = r.stale_docs,
+                total = r.total,
+                be = r.stale_by_embedder,
+                bb = r.stale_by_bm25,
+                bm = r.stale_by_multivec,
+                bd = r.stale_by_dedup,
             );
         }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("staleness report failed: {e}"),
     }
     // the reranker follows the embedder's *effective* provider — after a
     // GPU death (persisted marker or explicit cpu config) it must not
