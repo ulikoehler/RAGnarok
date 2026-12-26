@@ -38,7 +38,14 @@ export default defineConfig({
       `exec ../../../target/debug/ragnarok --config ${ROOT}/config.toml serve`,
     ].join(' && '),
     url: `${BASE}/healthz`,
-    env: { RAGNAROK_ADMIN_PASSWORD: 'e2e-pw' },
+    env: {
+      RAGNAROK_ADMIN_PASSWORD: 'e2e-pw',
+      // postgres + qdrant are mandatory since the S9 cutover; CI provides
+      // them as service containers, locally use the compose dev override
+      // (docker-compose.yml + compose.dev.yml) with these env vars set.
+      RAGNAROK_PG_URL: process.env.RAGNAROK_PG_URL ?? '',
+      RAGNAROK_QDRANT_URL: process.env.RAGNAROK_QDRANT_URL ?? '',
+    },
     timeout: 60_000,
     reuseExistingServer: false,
   },

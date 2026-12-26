@@ -71,7 +71,8 @@ exact_boost = 0.6
 
 `--baseline FILE` diffs against a previous artifact; any recall@10 or
 nDCG@10 drop beyond `--max-recall10-drop`/`--max-ndcg10-drop`
-(default **0.005** = 0.5pp, per-tag slices with ≥5 queries also gated)
+(default **0.005** = 0.5pp overall; per-tag slices with ≥5 queries are
+gated at **2×** that — see "Noise" for why small tags jitter)
 prints `REGRESSION:` lines and exits **2**. CI usage:
 
 ```bash
@@ -85,9 +86,13 @@ Corpus seed, hashing embedder, and scoring are deterministic — two
 the artifact has no timestamps so the JSON is byte-identical modulo
 `label`/`target`. Observed exception: `--target http` against the v1
 daemon showed ≤0.0006 aggregate drift between runs (qdrant-edge ANN
-tie-breaks) — far below the 0.005 gate. If a future backend introduces
-larger nondeterminism (ONNX threading), pin threads in eval config and
-note it here; flaky diffs beyond that are a determinism bug, not noise.
+tie-breaks) — far below the 0.005 gate. The same effect appears
+in-process at small scale: qdrant HNSW graphs depend on ingestion
+insertion order (concurrency-dependent), so per-tag slices of ~15
+queries jitter ~0.5pp across environments — hence the 2× per-tag gate
+epsilon. If a future backend introduces larger nondeterminism (ONNX
+threading), pin threads in eval config and note it here; flaky diffs
+beyond that are a determinism bug, not noise.
 
 ## Runtime budget
 
