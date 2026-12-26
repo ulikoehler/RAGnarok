@@ -75,7 +75,19 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   quant pinned, `doc_id` keyword payload index; dense-only bridge —
   colbert multivector returns in R2, lexical sparse retired in R1.5) +
   `MetadataDb` (postgres — the only metadata backend since S9) +
-  `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2)
+  `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2).
+  BM25 lexical channel (R1.2, ADR-1 flavor `sparse`): app-side BM25 —
+  `bm25.rs` tokenizer (alnum, lower, len≥2) + FNV-1a `term_index` → u32;
+  doc sparse vectors `idf·(k1+1)·tf/(tf+k1(1−b+b·dl/avgdl))` with
+  `Modifier::Idf` off (idf baked in), query vectors binary weight-1.0.
+  Corpus stats live in postgres `bm25_terms`/`bm25_corpus` (schema v2),
+  maintained transactionally inside `replace_chunks`/`delete_document`
+  (df counts chunks; deletes re-tokenize stored text); `bm25_ensure_stats`
+  rebuilds on drift at engine open. Named sparse vector `bm25` on the
+  collection; `create_vector_name` upgrades pre-R1.2 collections.
+  Config `[retrieval.bm25]` (`flavor=sparse|fulltext`, k1, b,
+  refresh knobs; `fulltext` stubbed until R1.3). The R1.1 spike
+  (`RAGNAROK_SPIKE_BM25`, `spike.rs`) can still redirect the channel.
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-corpusgen` — deterministic synthetic eval corpus

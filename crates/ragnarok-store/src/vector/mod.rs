@@ -22,10 +22,11 @@
 
 use qdrant_client::qdrant::{
     quantization_config, r#match::MatchValue, vector_output, vectors_config, vectors_output,
-    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, Distance, FieldType,
-    Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct, QueryPointsBuilder,
-    ScalarQuantizationBuilder, UpsertPointsBuilder, VectorParamsBuilder, Vectors,
-    VectorsConfigBuilder,
+    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+    CreateVectorNameRequestBuilder, Distance, FieldType, Filter, GetPointsBuilder,
+    HnswConfigDiffBuilder, PointId, PointStruct, QueryPointsBuilder, ScalarQuantizationBuilder,
+    SparseVectorConfig, SparseVectorCreationConfigBuilder, SparseVectorParams, UpsertPointsBuilder,
+    Vector, VectorParamsBuilder, Vectors, VectorsConfigBuilder,
 };
 use qdrant_client::{Qdrant, QdrantError};
 use ragnarok_core::scope::Permitted;
@@ -35,6 +36,9 @@ use std::str::FromStr;
 
 /// Named-vector identifier inside the collection.
 const VEC_DENSE: &str = "dense";
+/// Named sparse vector carrying application-side BM25 weights (R1.2).
+/// Defined once in [`crate::bm25`]; re-exported here for the engine.
+pub(crate) use crate::bm25::VEC_BM25;
 /// Payload key carrying the owning document id (scope filter target).
 const PAYLOAD_DOC_ID: &str = "doc_id";
 
@@ -141,6 +145,17 @@ fn parse_version(v: &str) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
+/// Sparse-vector config for the `bm25` named vector: plain dot-product
+/// scoring (`Modifier::None`) — the app-side weights already carry IDF,
+/// so no server-side modifier may touch them.
+fn sparse_vector_config() -> SparseVectorConfig {
+    let mut sparse = SparseVectorConfig::default();
+    sparse
+        .map
+        .insert(VEC_BM25.to_string(), SparseVectorParams::default());
+    sparse
+}
+
 pub(crate) fn point_id(id: ChunkId) -> PointId {
     PointId::from(id.into_uuid().to_string())
 }
@@ -167,6 +182,16 @@ pub struct CollectionStats {
     /// True when the dense vector carries a quantization config
     /// (int8 scalar in our layout).
     pub quantized: bool,
+}
+
+/// One chunk's vectors for [`VectorEngine::upsert_chunks`]: the dense
+/// embedding plus the optional BM25 sparse vector (R1.2).
+pub struct ChunkVector<'a> {
+    pub id: ChunkId,
+    pub doc_id: &'a str,
+    pub triple: &'a EmbeddingTriple,
+    /// `(index, weight)` sparse pairs from [`crate::bm25::doc_vector`].
+    pub bm25: &'a [(u32, f32)],
 }
 
 /// Combined engine: a `qdrant-client` handle + collection name. All
@@ -208,6 +233,7 @@ impl VectorEngine {
             engine.verify_collection(dense_dim).await?;
         }
         engine.ensure_doc_id_index().await?;
+        engine.ensure_bm25_sparse().await?;
         Ok(engine)
     }
 
@@ -306,7 +332,47 @@ impl VectorEngine {
         );
         self.client
             .create_collection(
-                CreateCollectionBuilder::new(&self.collection).vectors_config(vectors),
+                CreateCollectionBuilder::new(&self.collection)
+                    .vectors_config(vectors)
+                    .sparse_vectors_config(sparse_vector_config()),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    /// Idempotent upgrade path (R1.2): collections created before the
+    /// BM25 channel existed get the named sparse vector `bm25` added via
+    /// `create_vector_name` (`PUT /collections/{c}/vectors/{v}`) —
+    /// `update_collection` only modifies params of vectors that already
+    /// exist. Existing points simply carry no `bm25` values until
+    /// reindexed (they never match lexical queries; R1.7's refresh can
+    /// backfill).
+    async fn ensure_bm25_sparse(&self) -> Result<()> {
+        let info = self
+            .client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
+        let has_bm25 = info
+            .config
+            .and_then(|c| c.params)
+            .and_then(|p| p.sparse_vectors_config)
+            .map(|s| s.map.contains_key(VEC_BM25))
+            .unwrap_or(false);
+        if has_bm25 {
+            return Ok(());
+        }
+        self.client
+            .create_vector_name(
+                CreateVectorNameRequestBuilder::new(
+                    self.collection.as_str(),
+                    VEC_BM25,
+                    SparseVectorCreationConfigBuilder::new(),
+                )
+                .wait(true),
             )
             .await
             .map_err(qdrant_err)?;
@@ -387,17 +453,37 @@ impl VectorEngine {
     /// invocation (chunked server-side for large docs).
     // TODO(R2): store the multivector representation once epic R2 lands.
     pub async fn upsert_batch(&self, items: &[(ChunkId, &str, &EmbeddingTriple)]) -> Result<()> {
+        let owned: Vec<ChunkVector<'_>> = items
+            .iter()
+            .map(|(id, doc_id, t)| ChunkVector {
+                id: *id,
+                doc_id,
+                triple: t,
+                bm25: &[],
+            })
+            .collect();
+        self.upsert_chunks(&owned).await
+    }
+
+    /// Batched upsert carrying dense + BM25 sparse vectors on the same
+    /// point (R1.2) — a point upsert replaces the whole point, so both
+    /// named vectors must ride one call. `bm25` empty omits the sparse
+    /// vector (the point then never matches lexical queries).
+    pub async fn upsert_chunks(&self, items: &[ChunkVector<'_>]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
         let points: Vec<PointStruct> = items
             .iter()
-            .map(|(id, doc_id, t)| {
-                let mut named = HashMap::new();
-                named.insert(VEC_DENSE.to_string(), t.dense.clone());
+            .map(|item| {
+                let mut named: HashMap<String, Vector> = HashMap::new();
+                named.insert(VEC_DENSE.to_string(), item.triple.dense.as_slice().into());
+                if !item.bm25.is_empty() {
+                    named.insert(VEC_BM25.to_string(), item.bm25.into());
+                }
                 let mut payload = serde_json::Map::new();
-                payload.insert(PAYLOAD_DOC_ID.into(), (*doc_id).into());
-                PointStruct::new(point_id(*id), Vectors::from(named), payload)
+                payload.insert(PAYLOAD_DOC_ID.into(), (*item.doc_id).into());
+                PointStruct::new(point_id(item.id), Vectors::from(named), payload)
             })
             .collect();
         self.client
@@ -442,6 +528,40 @@ impl VectorEngine {
         let mut req = QueryPointsBuilder::new(self.collection.as_str())
             .query(query.to_vec())
             .using(VEC_DENSE)
+            .limit(k as u64)
+            .with_payload(false);
+        if let Some(f) = filter {
+            req = req.filter(f);
+        }
+        let resp = self.client.query(req).await.map_err(qdrant_err)?;
+        Ok(resp
+            .result
+            .iter()
+            .filter_map(|p| {
+                p.id.as_ref()
+                    .and_then(chunk_id)
+                    .map(|id| ScoredPoint { id, score: p.score })
+            })
+            .collect())
+    }
+
+    /// BM25 lexical candidates: sparse-vector query against the `bm25`
+    /// named vector (R1.2). `query` is the `(index, weight)` vector from
+    /// [`crate::bm25::query_vector`] — binary term weights; the stored
+    /// document vectors already carry `idf · tf_sat`, so the dot
+    /// product is textbook BM25. Same scope-filter machinery as dense.
+    pub async fn bm25_search(
+        &self,
+        query: &[(u32, f32)],
+        k: usize,
+        filter: Option<Filter>,
+    ) -> Result<Vec<ScoredPoint>> {
+        if k == 0 || query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut req = QueryPointsBuilder::new(self.collection.as_str())
+            .query(query.to_vec())
+            .using(VEC_BM25)
             .limit(k as u64)
             .with_payload(false);
         if let Some(f) = filter {

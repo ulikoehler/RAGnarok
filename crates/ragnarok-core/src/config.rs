@@ -14,6 +14,7 @@ pub struct RagnarokConfig {
     pub crawler: CrawlerConfig,
     pub inference: InferenceConfig,
     pub storage: StorageConfig,
+    pub retrieval: RetrievalConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
 }
@@ -297,6 +298,7 @@ impl Default for RagnarokConfig {
             crawler: CrawlerConfig::default(),
             inference: InferenceConfig::default(),
             storage: StorageConfig::default(),
+            retrieval: RetrievalConfig::default(),
             sources: Vec::new(),
         }
     }
@@ -352,6 +354,57 @@ impl Default for OcrConfig {
             max_pages: 50,
         }
     }
+}
+
+/// Retrieval-channel settings (`[retrieval]`). Epic R1 owns the BM25
+/// lexical channel; the surface is flavor-agnostic by design so R1.3's
+/// `fulltext` flavor drops in without schema churn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrievalConfig {
+    pub bm25: Bm25Config,
+}
+
+/// BM25 lexical-channel parameters (`[retrieval.bm25]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bm25Config {
+    /// Sparse-vector flavor: `sparse` = application-computed BM25 weights
+    /// stored as a named sparse vector (R1.2, the default); `fulltext`
+    /// = qdrant payload text index scored server-side (lands in R1.3 —
+    /// selecting it before then fails engine open with a clear error).
+    pub flavor: Bm25Flavor,
+    /// BM25 term-frequency saturation.
+    pub k1: f32,
+    /// BM25 document-length normalization strength.
+    pub b: f32,
+    /// Chunks per batch for the R1.7 IDF-refresh job.
+    pub refresh_batch: usize,
+    /// Automatic IDF refresh cadence in hours; `0` = manual only.
+    pub auto_refresh_interval_hours: u64,
+}
+
+impl Default for Bm25Config {
+    fn default() -> Self {
+        Bm25Config {
+            flavor: Bm25Flavor::Sparse,
+            k1: 1.2,
+            b: 0.75,
+            refresh_batch: 500,
+            auto_refresh_interval_hours: 0,
+        }
+    }
+}
+
+/// BM25 backend flavor — strict-parsed: unknown values fail config load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bm25Flavor {
+    /// App-side BM25 weights → qdrant named sparse vector `bm25`.
+    #[default]
+    Sparse,
+    /// Qdrant payload `text` index with server-side BM25 scoring (R1.3).
+    Fulltext,
 }
 
 /// Subset of crawler/resource settings that can be changed at runtime
@@ -616,6 +669,35 @@ mod tests {
         assert_eq!(cfg.crawler.ocr.dpi, 200);
         // unknown keys inside [crawler.ocr] are rejected too
         assert!(toml::from_str::<RagnarokConfig>("[crawler.ocr]\nfrobnicate=1\n").is_err());
+    }
+
+    #[test]
+    fn bm25_defaults_and_strict_flavor() {
+        // fresh deployment: sparse flavor is the effective default
+        let cfg = RagnarokConfig::default();
+        assert_eq!(cfg.retrieval.bm25.flavor, Bm25Flavor::Sparse);
+        assert_eq!(cfg.retrieval.bm25.k1, 1.2);
+        assert_eq!(cfg.retrieval.bm25.b, 0.75);
+        assert_eq!(cfg.retrieval.bm25.refresh_batch, 500);
+        assert_eq!(cfg.retrieval.bm25.auto_refresh_interval_hours, 0);
+
+        let cfg: RagnarokConfig = toml::from_str(
+            r#"
+            [retrieval.bm25]
+            flavor = "fulltext"
+            k1 = 1.5
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.retrieval.bm25.flavor, Bm25Flavor::Fulltext);
+        assert_eq!(cfg.retrieval.bm25.k1, 1.5);
+
+        // unknown flavor values fail strict parsing
+        assert!(
+            toml::from_str::<RagnarokConfig>("[retrieval.bm25]\nflavor = \"bogus\"\n").is_err()
+        );
+        // unknown keys inside [retrieval.bm25] are rejected too
+        assert!(toml::from_str::<RagnarokConfig>("[retrieval.bm25]\nfrobnicate = 1\n").is_err());
     }
 
     #[test]

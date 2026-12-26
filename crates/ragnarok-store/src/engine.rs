@@ -1,7 +1,8 @@
+use crate::bm25;
 use crate::spike::{SpikeFlavor, SpikeLexical};
-use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
+use crate::vector::{reciprocal_rank_fusion, ChunkVector, ScoredPoint, VectorEngine};
 use crate::MetadataStore;
-use ragnarok_core::config::QdrantConfig;
+use ragnarok_core::config::{Bm25Config, Bm25Flavor, QdrantConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingTriple, Result, SearchHit, SearchRequest,
@@ -42,8 +43,11 @@ pub struct SearchEngine {
     /// R1.1 spike: optional BM25-flavor lexical channel writing to a
     /// companion qdrant collection. `None` unless `RAGNAROK_SPIKE_BM25`
     /// selects a flavor — then the lexical channel reads from the spike
-    /// instead of `meta.lexical_search`.
+    /// instead of the production `bm25` sparse vector.
     spike: Option<SpikeLexical>,
+    /// BM25 lexical-channel parameters (`[retrieval.bm25]`): k1/b for
+    /// document-side weights; flavor gates which backend serves queries.
+    bm25: Bm25Config,
 }
 
 /// Fraction of fused candidates forwarded to MaxSim rescoring
@@ -63,6 +67,7 @@ impl SearchEngine {
             embedder,
             reranker: None,
             spike: None,
+            bm25: Bm25Config::default(),
         }
     }
 
@@ -103,6 +108,7 @@ impl SearchEngine {
         embedder: Arc<dyn Embedder>,
         dense_dim: usize,
         qdrant: &QdrantConfig,
+        bm25: Bm25Config,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         // the store's dense dimension is model-bound — refuse to open a
@@ -127,7 +133,19 @@ impl SearchEngine {
             dense_dim,
         )
         .await?;
+        if bm25.flavor == Bm25Flavor::Fulltext {
+            return Err(ragnarok_core::Error::InvalidInput(
+                "retrieval.bm25.flavor = \"fulltext\" is not implemented yet \
+                 (scheduled for R1.3) — use \"sparse\""
+                    .into(),
+            ));
+        }
+        // BM25 corpus stats must agree with the chunks table before any
+        // vector is computed — one-time backfill on pre-R1.2 databases,
+        // no-op otherwise.
+        meta.bm25_ensure_stats().await?;
         let mut engine = Self::new(vectors, meta, embedder);
+        engine.bm25 = bm25;
         if let Some(flavor) = SpikeFlavor::from_env() {
             engine.spike = Some(
                 SpikeLexical::open(
@@ -183,14 +201,38 @@ impl SearchEngine {
                 spike.remove_many(&stale_ids).await?;
             }
         }
-        // vectors first (cheap), then the metadata transaction —
-        // postgres makes this genuinely async; no spawn_blocking.
-        let items: Vec<(ChunkId, &str, &EmbeddingTriple)> = chunks
+        // BM25 sparse vectors (R1.2): tokenise once, snapshot corpus
+        // stats for the term set, then bake `idf · tf_sat` weights —
+        // point-in-time IDF; R1.7's refresh rewrites them as stats drift.
+        // The stats snapshot precedes `replace_chunks`, so the new
+        // document's own chunks are not yet counted (standard BM25
+        // treats df as corpus state before this write).
+        let tokenized: Vec<Vec<String>> = chunks.iter().map(|c| bm25::tokenize(&c.text)).collect();
+        let mut terms: Vec<String> = tokenized
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        terms.shrink_to_fit();
+        let stats = self.meta.bm25_stats(&terms).await?;
+        let sparse: Vec<Vec<(u32, f32)>> = tokenized
+            .iter()
+            .map(|toks| bm25::doc_vector(toks, &self.bm25, &stats))
+            .collect();
+        let items: Vec<ChunkVector<'_>> = chunks
             .iter()
             .zip(triples.iter())
-            .map(|(c, t)| (c.id, doc_id.as_str(), t))
+            .zip(sparse.iter())
+            .map(|((c, t), bm)| ChunkVector {
+                id: c.id,
+                doc_id: doc_id.as_str(),
+                triple: t,
+                bm25: bm,
+            })
             .collect();
-        vectors.upsert_batch(&items).await?;
+        vectors.upsert_chunks(&items).await?;
         if let Some(spike) = &self.spike {
             let sitems: Vec<(ChunkId, &str, &str)> = chunks
                 .iter()
@@ -265,13 +307,15 @@ impl SearchEngine {
                         )
                         .await?
                 }
-                None => self
-                    .meta
-                    .lexical_search(&req.query, req.limit.max(16))
-                    .await?
-                    .into_iter()
-                    .map(|(id, score)| ScoredPoint { id, score })
-                    .collect(),
+                None => {
+                    self.vectors
+                        .bm25_search(
+                            &bm25::query_vector(&req.query),
+                            req.limit.max(16),
+                            VectorEngine::scope_filter(perm),
+                        )
+                        .await?
+                }
             };
             let mut hits = Vec::new();
             for (rank, cand) in cands.into_iter().enumerate() {
@@ -328,19 +372,17 @@ impl SearchEngine {
 
         // stage 1b: BM25 keyword candidates — fusion list. Reads the R1.1
         // spike collection when `RAGNAROK_SPIKE_BM25` is set, else the
-        // postgres tsvector channel (R1 flavor-4). Scope is enforced at
-        // enrichment (perm re-check); denied docs can occupy fusion slots
-        // but never leak into the returned hits.
+        // production `bm25` sparse vector (R1.2). Scope is pushed into
+        // the traversal as a payload filter; denied docs can still occupy
+        // fusion slots but never leak into the returned hits.
         let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             match &self.spike {
                 Some(spike) => spike.search(&req.query, req.fts_candidates, filter).await?,
-                None => self
-                    .meta
-                    .lexical_search(&req.query, req.fts_candidates)
-                    .await?
-                    .into_iter()
-                    .map(|(id, score)| ScoredPoint { id, score })
-                    .collect(),
+                None => {
+                    self.vectors
+                        .bm25_search(&bm25::query_vector(&req.query), req.fts_candidates, filter)
+                        .await?
+                }
             }
         } else {
             Vec::new()
@@ -505,13 +547,11 @@ impl SearchEngine {
         let fts: Vec<ScoredPoint> = if req.fts_candidates > 0 {
             match &self.spike {
                 Some(spike) => spike.search(&req.query, req.fts_candidates, None).await?,
-                None => self
-                    .meta
-                    .lexical_search(&req.query, req.fts_candidates)
-                    .await?
-                    .into_iter()
-                    .map(|(id, score)| ScoredPoint { id, score })
-                    .collect(),
+                None => {
+                    self.vectors
+                        .bm25_search(&bm25::query_vector(&req.query), req.fts_candidates, None)
+                        .await?
+                }
             }
         } else {
             Vec::new()
@@ -570,6 +610,7 @@ mod tests {
             Arc::new(HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -663,6 +704,7 @@ mod tests {
             Arc::new(HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1134,11 +1176,11 @@ mod lexical_tests {
         assert_eq!(hits[0].path, "/invoice.txt");
     }
 
-    /// AND semantics: `websearch_to_tsquery` requires every query term —
-    /// partial matches drop out. The R1.1 spike measured this as the
-    /// best-fusing pg variant (precision filter over dense recall).
+    /// BM25 is an OR-scored channel, not AND: a partial match still
+    /// returns, just ranked below docs covering more query terms.
+    /// (Replaces the tsvector AND-semantics test — R1.2 channel.)
     #[tokio::test]
-    async fn lexical_and_semantics() {
+    async fn lexical_partial_match_ranks_below_full() {
         let (_t, _pg, _col, e) = engine().await;
         index(&e, "/both.txt", "alpha und beta zusammen").await;
         index(&e, "/only-one.txt", "nur alpha allein hier").await;
@@ -1147,11 +1189,104 @@ mod lexical_tests {
         req.mode = Some("lexical".into());
         req.limit = 5;
         let hits = e.search(&req).await.unwrap();
-        assert_eq!(
-            hits.len(),
-            1,
-            "AND semantics drops partial matches: {hits:?}"
-        );
+        assert_eq!(hits.len(), 2, "partial match still returns: {hits:?}");
         assert_eq!(hits[0].path, "/both.txt");
+        assert!(hits[0].score > hits[1].score);
+    }
+}
+
+#[cfg(test)]
+mod bm25_channel_tests {
+    use super::tests::*;
+    use super::*;
+    use ragnarok_core::SearchRequest;
+
+    /// Exact-term retrieval (R1.2 acceptance): a rare meaningless token
+    /// that dense embeddings handle poorly must surface its chunk via
+    /// the BM25 channel — both in pure lexical mode and fused into
+    /// hybrid results ahead of the dense-only neighbour.
+    #[tokio::test]
+    async fn exact_term_ranks_first() {
+        let (_t, _pg, _col, e) = engine().await;
+        index(
+            &e,
+            "/with-token.txt",
+            "quarterly report summary xbc-2049 attached",
+        )
+        .await;
+        index(
+            &e,
+            "/without-token.txt",
+            "quarterly report summary generic filler text",
+        )
+        .await;
+
+        // pure lexical: only the token-bearing doc can match at all
+        let mut req = SearchRequest::new("xbc-2049");
+        req.mode = Some("lexical".into());
+        req.limit = 5;
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits.len(), 1, "lexical: {hits:?}");
+        assert_eq!(hits[0].path, "/with-token.txt");
+
+        // fused: the BM25 list puts the token doc first even when the
+        // dense channel ranks the generic doc ahead
+        let mut req = SearchRequest::new("xbc-2049");
+        req.limit = 2;
+        req.dense_candidates = 8;
+        req.fts_candidates = 8;
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits[0].path, "/with-token.txt", "fused: {hits:?}");
+    }
+
+    /// Upgrade path (R1.2 acceptance): a collection created before the
+    /// BM25 channel existed — dense named vector only, no sparse config
+    /// — gains the `bm25` sparse vector at engine open and serves
+    /// lexical queries immediately after.
+    #[tokio::test]
+    async fn pre_r1_2_collection_gains_bm25_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("bm25upgrade")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("bm25upgrade");
+
+        // simulate a pre-R1.2 collection: dense-only named vector, no
+        // sparse_vectors_config at all
+        let resp = reqwest::Client::new()
+            .put(format!("{}/collections/{}", col.rest_url(), col.name()))
+            .json(&serde_json::json!({
+                "vectors": {
+                    "dense": {"size": 1024, "distance": "Cosine"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "create: {}", resp.status());
+
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        // the sparse vector now exists — index + lexical query works
+        index(&e, "/upgraded.txt", "migration checksum a1b2c3 verified").await;
+        let mut req = SearchRequest::new("a1b2c3");
+        req.mode = Some("lexical".into());
+        req.limit = 5;
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits.len(), 1, "post-upgrade lexical: {hits:?}");
+        assert_eq!(hits[0].path, "/upgraded.txt");
     }
 }
