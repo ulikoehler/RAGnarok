@@ -227,6 +227,8 @@ pub struct SearchTuning {
     pub sparse_candidates: Option<usize>,
     pub fts_candidates: Option<usize>,
     pub rrf_k: Option<f32>,
+    pub dense_weight: Option<f32>,
+    pub bm25_weight: Option<f32>,
     pub colbert_weight: Option<f32>,
     pub rerank_top: Option<usize>,
     pub mmr_lambda: Option<f32>,
@@ -243,16 +245,22 @@ impl SearchTuning {
             req.limit = v;
         }
         if let Some(v) = self.dense_candidates {
-            req.dense_candidates = v;
+            req.dense_candidates = Some(v);
         }
         if let Some(v) = self.sparse_candidates {
             req.sparse_candidates = v;
         }
         if let Some(v) = self.fts_candidates {
-            req.fts_candidates = v;
+            req.fts_candidates = Some(v);
         }
         if let Some(v) = self.rrf_k {
-            req.rrf_k = v;
+            req.rrf_k = Some(v);
+        }
+        if let Some(v) = self.dense_weight {
+            req.dense_weight = Some(v);
+        }
+        if let Some(v) = self.bm25_weight {
+            req.bm25_weight = Some(v);
         }
         if let Some(v) = self.colbert_weight {
             req.colbert_weight = v;

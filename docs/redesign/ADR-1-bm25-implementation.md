@@ -260,3 +260,34 @@ opt-in for stemming/multilingual corpora.
 
 Artifacts: `/tmp/r13-results/fulltext.json` (ephemeral); sparse numbers
 are the frozen `eval/baselines/v2-r12-bm25-sparse.json`.
+
+## R1.4 addendum — weighted channel fusion lands (2026-12-26)
+
+R1.4 made channel composition configuration: `[retrieval]` carries
+`fusion` (enum, `rrf` only until R1.6), `rrf_k`, `dense_weight`,
+`bm25_weight` and `prefetch_factor`; `SearchRequest` candidate counts,
+`rrf_k` and both weights became `Option` — `None` resolves to config,
+request fields win (precedence: request > `[retrieval]` > built-in
+defaults). Validation rejects negative/non-finite weights and the
+both-zero case at boot.
+
+- **Execution**: `fetch_channels` runs dense ANN + BM25 under
+  `tokio::join!`, logs per-channel latency/candidate count at debug,
+  and degrades a failing channel to an empty list with a `warn!` —
+  same fallback philosophy as the rerank stage. Both-weights-zero is
+  a loud `InvalidInput`, not an empty result.
+- **Fusion**: `reciprocal_rank_fusion_weighted(lists, k)` —
+  `score = Σ_c w_c / (k + rank_c)`; non-positive-weight lists are
+  skipped entirely. `reciprocal_rank_fusion` remains as the uniform
+  wrapper.
+- **A/B on the golden set** (ci corpus, same seed/harness):
+
+  | run | r@10 | exact-term r@10 | de r@10 | semantic r@10 |
+  |-----|------|-----------------|---------|---------------|
+  | dense-only (`bm25_weight=0`) | 0.0391 | 0.068 | 0.048 | 0.039 |
+  | hybrid 1.0/1.0 (this PR) | **0.0626** | **0.124** | **0.078** | 0.045 |
+
+  Hybrid beats dense-only on exact-term and `de` without regressing
+  semantic — the weight knobs are live (`bm25_weight=0` reproduces
+  dense-only order exactly, verified in `weight_zero_disables_channel`).
+  Artifacts: `/tmp/r14-results/{hybrid,dense-only}.json` (ephemeral).

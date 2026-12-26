@@ -106,6 +106,33 @@ Other runtime env vars: `RAGNAROK_ADMIN_PASSWORD` (bootstrap admin),
 `RAGNAROK_API`/`RAGNAROK_TOKEN` (CLI/MCP), `RAGNAROK_NEW_PASSWORD`
 (`passwd` subcommand).
 
+### Retrieval tuning (`[retrieval]`)
+
+Hybrid search runs two channels in parallel — dense ANN and BM25 —
+fused by application-side weighted reciprocal rank fusion (R1.4):
+
+```toml
+[retrieval]
+fusion = "rrf"            # only strategy today; enum leaves room for R1.6
+rrf_k = 60                # RRF constant: score += weight / (k + rank)
+dense_weight = 1.0        # 0 disables the dense channel
+bm25_weight = 1.0         # 0 disables the BM25 channel
+prefetch_factor = 4       # per-channel overfetch = limit * factor (floor 64)
+
+[retrieval.bm25]
+flavor = "sparse"         # sparse-vector BM25 (default) | fulltext (qdrant
+                          # payload text index — needs a full reindex to switch)
+language = "english"      # Snowball stemmer for the fulltext flavor
+```
+
+Weights are `>= 0` and at least one must be `> 0` — misconfiguration
+fails at boot. Per-request overrides exist on the search API
+(`dense_weight`/`bm25_weight`/`dense_candidates`/`fts_candidates`/`rrf_k`):
+request fields win over config, `null`/absent falls back to `[retrieval]`.
+A channel that errors at query time degrades to the surviving channels
+with a warning in the log — the search still answers (same fallback
+philosophy as the rerank stage).
+
 ## Boot validation
 
 Before serving, the daemon:

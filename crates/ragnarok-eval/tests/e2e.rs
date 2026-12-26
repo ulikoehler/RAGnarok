@@ -33,7 +33,7 @@ async fn inprocess_eval_on_ci_corpus() {
         golden_path: golden_path(),
         label: "test-ci".into(),
         tuning: SearchTuning::default(),
-        bm25: Default::default(),
+        retrieval: Default::default(),
     })
     .await
     .expect("in-process eval run failed");

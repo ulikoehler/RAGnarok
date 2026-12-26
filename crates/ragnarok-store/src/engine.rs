@@ -1,8 +1,11 @@
 use crate::bm25;
 use crate::spike::{SpikeFlavor, SpikeLexical};
-use crate::vector::{reciprocal_rank_fusion, Bm25Query, ChunkVector, ScoredPoint, VectorEngine};
+use crate::vector::{
+    reciprocal_rank_fusion_weighted, Bm25Query, ChunkVector, ScoredPoint, VectorEngine,
+};
 use crate::MetadataStore;
-use ragnarok_core::config::{Bm25Config, Bm25Flavor, QdrantConfig};
+use qdrant_client::qdrant::Filter;
+use ragnarok_core::config::{Bm25Flavor, FusionMode, QdrantConfig, RetrievalConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingTriple, Result, SearchHit, SearchRequest,
@@ -45,15 +48,25 @@ pub struct SearchEngine {
     /// selects a flavor — then the lexical channel reads from the spike
     /// instead of the production `bm25` sparse vector.
     spike: Option<SpikeLexical>,
-    /// BM25 lexical-channel parameters (`[retrieval.bm25]`): k1/b for
-    /// document-side weights; flavor gates which backend serves queries.
-    bm25: Bm25Config,
+    /// Retrieval-channel configuration (`[retrieval]`, R1.4): fusion
+    /// mode, RRF constant, per-channel weights and the candidate
+    /// overfetch factor. Request fields override per query.
+    retrieval: RetrievalConfig,
 }
 
-/// Fraction of fused candidates forwarded to MaxSim rescoring
-/// (>= limit * this factor).
-const RESCORE_FACTOR: usize = 4;
+/// Minimum fused candidates forwarded to the rescore/rerank window —
+/// the overfetch floor regardless of `prefetch_factor`.
 const RESCORE_MIN: usize = 32;
+
+/// Per-query channel parameters resolved from request overrides +
+/// `[retrieval]` config (R1.4).
+struct ChannelParams {
+    dense_k: usize,
+    fts_k: usize,
+    dense_w: f32,
+    bm25_w: f32,
+    rrf_k: f32,
+}
 
 impl SearchEngine {
     pub fn new(
@@ -67,7 +80,7 @@ impl SearchEngine {
             embedder,
             reranker: None,
             spike: None,
-            bm25: Bm25Config::default(),
+            retrieval: RetrievalConfig::default(),
         }
     }
 
@@ -108,7 +121,7 @@ impl SearchEngine {
         embedder: Arc<dyn Embedder>,
         dense_dim: usize,
         qdrant: &QdrantConfig,
-        bm25: Bm25Config,
+        retrieval: RetrievalConfig,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         // the store's dense dimension is model-bound — refuse to open a
@@ -132,7 +145,7 @@ impl SearchEngine {
         // so switching flavors on an existing index would silently drop
         // the channel — refuse with a reindex instruction instead, same
         // contract as `vector_dim` above.
-        let flavor_name = match bm25.flavor {
+        let flavor_name = match retrieval.bm25.flavor {
             Bm25Flavor::Sparse => "sparse",
             Bm25Flavor::Fulltext => "fulltext",
         };
@@ -154,7 +167,7 @@ impl SearchEngine {
             &qdrant.resolved_url(),
             &qdrant.resolved_collection(),
             dense_dim,
-            &bm25,
+            &retrieval.bm25,
         )
         .await?;
         // BM25 corpus stats must agree with the chunks table before any
@@ -164,7 +177,7 @@ impl SearchEngine {
         // warm makes a flavor switch + reindex honest.
         meta.bm25_ensure_stats().await?;
         let mut engine = Self::new(vectors, meta, embedder);
-        engine.bm25 = bm25;
+        engine.retrieval = retrieval;
         if let Some(flavor) = SpikeFlavor::from_env() {
             engine.spike = Some(
                 SpikeLexical::open(
@@ -182,7 +195,7 @@ impl SearchEngine {
     /// app-side sparse weights for `sparse`, raw text for `fulltext`
     /// (R1.3 — qdrant tokenizes/stems/scores it server-side).
     fn bm25_query(&self, query: &str) -> Bm25Query {
-        match self.bm25.flavor {
+        match self.retrieval.bm25.flavor {
             Bm25Flavor::Sparse => Bm25Query::Sparse(bm25::query_vector(query)),
             Bm25Flavor::Fulltext => Bm25Query::Text(query.to_string()),
         }
@@ -240,7 +253,7 @@ impl SearchEngine {
         // * `fulltext` — no app-side weights at all: the chunk text is
         //   duplicated into the point's `text` payload field and scored
         //   by qdrant's BM25 text index server-side.
-        let sparse: Vec<Vec<(u32, f32)>> = if self.bm25.flavor == Bm25Flavor::Sparse {
+        let sparse: Vec<Vec<(u32, f32)>> = if self.retrieval.bm25.flavor == Bm25Flavor::Sparse {
             let tokenized: Vec<Vec<String>> =
                 chunks.iter().map(|c| bm25::tokenize(&c.text)).collect();
             let mut terms: Vec<String> = tokenized
@@ -254,12 +267,12 @@ impl SearchEngine {
             let stats = self.meta.bm25_stats(&terms).await?;
             tokenized
                 .iter()
-                .map(|toks| bm25::doc_vector(toks, &self.bm25, &stats))
+                .map(|toks| bm25::doc_vector(toks, &self.retrieval.bm25, &stats))
                 .collect()
         } else {
             vec![Vec::new(); chunks.len()]
         };
-        let fulltext = self.bm25.flavor == Bm25Flavor::Fulltext;
+        let fulltext = self.retrieval.bm25.flavor == Bm25Flavor::Fulltext;
         let items: Vec<ChunkVector<'_>> = chunks
             .iter()
             .zip(triples.iter())
@@ -396,41 +409,125 @@ impl SearchEngine {
         self.search_once(req, perm).await
     }
 
+    /// Resolved per-query channel parameters (R1.4): request fields win
+    /// over `[retrieval]` config — `None` falls back to the configured
+    /// default. Candidate counts default to `limit * prefetch_factor`
+    /// floored at 64 (the historical flat default).
+    fn channel_params(&self, req: &SearchRequest) -> ChannelParams {
+        let default_k = || {
+            req.limit
+                .saturating_mul(self.retrieval.prefetch_factor)
+                .max(64)
+        };
+        ChannelParams {
+            dense_k: req.dense_candidates.unwrap_or_else(default_k),
+            fts_k: req.fts_candidates.unwrap_or_else(default_k),
+            dense_w: req.dense_weight.unwrap_or(self.retrieval.dense_weight),
+            bm25_w: req.bm25_weight.unwrap_or(self.retrieval.bm25_weight),
+            rrf_k: req.rrf_k.unwrap_or(self.retrieval.rrf_k),
+        }
+    }
+
+    /// Stage 1: run the enabled retrieval channels in parallel and
+    /// return `(weight, candidates)` lists for fusion. A channel error
+    /// degrades to an empty list with a warning — same fallback
+    /// philosophy as the rerank stage; the search still answers from
+    /// the surviving channels.
+    async fn fetch_channels(
+        &self,
+        req: &SearchRequest,
+        params: &ChannelParams,
+        dense: &[f32],
+        filter: Option<Filter>,
+    ) -> Vec<(f32, Vec<ScoredPoint>)> {
+        let dense_fut = async {
+            if params.dense_w <= 0.0 || params.dense_k == 0 {
+                return None;
+            }
+            let t = std::time::Instant::now();
+            let r = self
+                .vectors
+                .dense_search(dense, params.dense_k, filter.clone())
+                .await;
+            Some((t.elapsed(), r))
+        };
+        // BM25 keyword channel — reads the R1.1 spike collection when
+        // `RAGNAROK_SPIKE_BM25` is set, else the production `bm25`
+        // vector/fulltext index (R1.2/R1.3).
+        let bm25_fut = async {
+            if params.bm25_w <= 0.0 || params.fts_k == 0 {
+                return None;
+            }
+            let t = std::time::Instant::now();
+            let r = match &self.spike {
+                Some(spike) => spike.search(&req.query, params.fts_k, filter.clone()).await,
+                None => {
+                    self.vectors
+                        .bm25_search(self.bm25_query(&req.query), params.fts_k, filter.clone())
+                        .await
+                }
+            };
+            Some((t.elapsed(), r))
+        };
+        let (dense_res, bm25_res) = tokio::join!(dense_fut, bm25_fut);
+        let mut lists = Vec::with_capacity(2);
+        for (name, w, res) in [
+            ("dense", params.dense_w, dense_res),
+            ("bm25", params.bm25_w, bm25_res),
+        ] {
+            let Some((elapsed, result)) = res else {
+                continue;
+            };
+            match result {
+                Ok(hits) => {
+                    tracing::debug!(
+                        channel = name,
+                        candidates = hits.len(),
+                        latency_ms = elapsed.as_secs_f64() * 1e3,
+                        "retrieval channel"
+                    );
+                    lists.push((w, hits));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "{name} retrieval channel failed ({e}) — degrading to remaining channels"
+                    );
+                }
+            }
+        }
+        lists
+    }
+
     /// Single hybrid pass — all stages up to the final hits.
     async fn search_once(&self, req: &SearchRequest, perm: &Permitted) -> Result<Vec<SearchHit>> {
         let q = self.embedder.embed_query(&req.query).await?;
 
         // stage 1: per-representation candidate retrieval, scope pushed
-        // into the traversal as a payload filter on doc_id. The lexical
-        // sparse-vector channel is gone (S5 dense-only bridge); the lexical
-        // keyword list below still contributes until R1.5 retires it.
+        // into the traversal as a payload filter on doc_id — dense ANN
+        // + BM25 keyword channel run in parallel (R1.4).
+        let params = self.channel_params(req);
+        if params.dense_w <= 0.0 && params.bm25_w <= 0.0 {
+            return Err(ragnarok_core::Error::InvalidInput(
+                "all retrieval channel weights are 0 — nothing to search".into(),
+            ));
+        }
         let filter = VectorEngine::scope_filter(perm);
-        let dense_hits = self
-            .vectors
-            .dense_search(&q.dense, req.dense_candidates, filter.clone())
-            .await?;
+        let lists = self.fetch_channels(req, &params, &q.dense, filter).await;
 
-        // stage 1b: BM25 keyword candidates — fusion list. Reads the R1.1
-        // spike collection when `RAGNAROK_SPIKE_BM25` is set, else the
-        // production `bm25` sparse vector (R1.2). Scope is pushed into
-        // the traversal as a payload filter; denied docs can still occupy
-        // fusion slots but never leak into the returned hits.
-        let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
-            match &self.spike {
-                Some(spike) => spike.search(&req.query, req.fts_candidates, filter).await?,
-                None => {
-                    self.vectors
-                        .bm25_search(self.bm25_query(&req.query), req.fts_candidates, filter)
-                        .await?
-                }
-            }
-        } else {
-            Vec::new()
+        // stage 2: weighted reciprocal rank fusion over the channel lists
+        let fused = match self.retrieval.fusion {
+            FusionMode::Rrf => reciprocal_rank_fusion_weighted(
+                &lists
+                    .iter()
+                    .map(|(w, v)| (*w, v.as_slice()))
+                    .collect::<Vec<_>>(),
+                params.rrf_k,
+            ),
         };
-
-        // stage 2: reciprocal rank fusion over dense + BM25
-        let fused = reciprocal_rank_fusion(&[&dense_hits, &fts_hits], req.rrf_k);
-        let rescore_n = (req.limit * RESCORE_FACTOR).max(RESCORE_MIN);
+        let rescore_n = req
+            .limit
+            .saturating_mul(self.retrieval.prefetch_factor)
+            .max(RESCORE_MIN);
         let fused_max = fused.first().map(|p| p.score).unwrap_or(1.0);
 
         // stage 3: ColBERT MaxSim rescoring — DISABLED in the S5
@@ -578,25 +675,26 @@ impl SearchEngine {
     }
 
     /// Chunk ids whose scores matter for a query (used by tests/diagnostics).
+    /// Mirrors `search_once`'s stage 1+2 — same channel resolution,
+    /// parallel fetch, degradation and weighted fusion.
     pub async fn raw_candidates(&self, req: &SearchRequest) -> Result<Vec<ScoredPoint>> {
+        let params = self.channel_params(req);
+        if params.dense_w <= 0.0 && params.bm25_w <= 0.0 {
+            return Err(ragnarok_core::Error::InvalidInput(
+                "all retrieval channel weights are 0 — nothing to search".into(),
+            ));
+        }
         let q = self.embedder.embed_query(&req.query).await?;
-        let dense = self
-            .vectors
-            .dense_search(&q.dense, req.dense_candidates, None)
-            .await?;
-        let fts: Vec<ScoredPoint> = if req.fts_candidates > 0 {
-            match &self.spike {
-                Some(spike) => spike.search(&req.query, req.fts_candidates, None).await?,
-                None => {
-                    self.vectors
-                        .bm25_search(self.bm25_query(&req.query), req.fts_candidates, None)
-                        .await?
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        Ok(reciprocal_rank_fusion(&[&dense, &fts], req.rrf_k))
+        let lists = self.fetch_channels(req, &params, &q.dense, None).await;
+        Ok(match self.retrieval.fusion {
+            FusionMode::Rrf => reciprocal_rank_fusion_weighted(
+                &lists
+                    .iter()
+                    .map(|(w, v)| (*w, v.as_slice()))
+                    .collect::<Vec<_>>(),
+                params.rrf_k,
+            ),
+        })
     }
 
     pub async fn stats(&self) -> Result<EngineStats> {
@@ -638,10 +736,11 @@ mod tests {
         engine_with(Default::default()).await
     }
 
-    /// [`engine`] with an explicit `[retrieval.bm25]` config — the
-    /// flavor-mismatch and fulltext-channel tests need non-defaults.
+    /// [`engine`] with an explicit `[retrieval]` config — the
+    /// flavor-mismatch, fulltext-channel and fusion-weight tests need
+    /// non-defaults.
     pub(super) async fn engine_with(
-        bm25: Bm25Config,
+        retrieval: RetrievalConfig,
     ) -> (
         tempfile::TempDir,
         ragnarok_testsupport::PgTestDb,
@@ -663,7 +762,7 @@ mod tests {
             Arc::new(HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
-            bm25,
+            retrieval,
         )
         .await
         .unwrap();
@@ -811,7 +910,7 @@ mod tests {
 
         let mut req = SearchRequest::new("ZebraQuoll");
         let with_fts = e.raw_candidates(&req).await.unwrap();
-        req.fts_candidates = 0;
+        req.fts_candidates = Some(0);
         let without = e.raw_candidates(&req).await.unwrap();
 
         let s_on = with_fts.iter().find(|p| p.id == cid).map(|p| p.score);
@@ -1286,8 +1385,8 @@ mod bm25_channel_tests {
         // dense channel ranks the generic doc ahead
         let mut req = SearchRequest::new("xbc-2049");
         req.limit = 2;
-        req.dense_candidates = 8;
-        req.fts_candidates = 8;
+        req.dense_candidates = Some(8);
+        req.fts_candidates = Some(8);
         let hits = e.search(&req).await.unwrap();
         assert_eq!(hits[0].path, "/with-token.txt", "fused: {hits:?}");
     }
@@ -1343,9 +1442,12 @@ mod bm25_channel_tests {
         assert_eq!(hits[0].path, "/upgraded.txt");
     }
 
-    fn fulltext_bm25() -> Bm25Config {
-        Bm25Config {
-            flavor: Bm25Flavor::Fulltext,
+    fn fulltext_retrieval() -> RetrievalConfig {
+        RetrievalConfig {
+            bm25: ragnarok_core::config::Bm25Config {
+                flavor: Bm25Flavor::Fulltext,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -1356,7 +1458,7 @@ mod bm25_channel_tests {
     /// app-side sparse channel does not do.
     #[tokio::test]
     async fn fulltext_flavor_serves_lexical_and_stems() {
-        let (_t, _pg, col, e) = engine_with(fulltext_bm25()).await;
+        let (_t, _pg, col, e) = engine_with(fulltext_retrieval()).await;
 
         // the text payload index exists on the collection
         let info: serde_json::Value = reqwest::Client::new()
@@ -1423,7 +1525,7 @@ mod bm25_channel_tests {
             Arc::new(ragnarok_inference::HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
-            fulltext_bm25(),
+            fulltext_retrieval(),
         )
         .await
         .err()
@@ -1444,5 +1546,128 @@ mod bm25_channel_tests {
         )
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fusion_channel_tests {
+    use super::tests::*;
+    use super::*;
+    use ragnarok_core::SearchRequest;
+
+    fn paths(hits: &[SearchHit]) -> Vec<String> {
+        hits.iter().map(|h| h.path.clone()).collect()
+    }
+
+    /// R1.4: a zero channel weight must behave exactly like disabling
+    /// that channel's fetch — and `dense_weight = 0` must reduce the
+    /// pipeline to pure BM25 order.
+    #[tokio::test]
+    async fn weight_zero_disables_channel() {
+        let (_t, _pg, _col, e) = engine().await;
+        index(&e, "/a.txt", "alpha beta gamma shared terms here").await;
+        index(&e, "/b.txt", "alpha delta epsilon zeta terms").await;
+        index(&e, "/c.txt", "unrelated omega sigma theta iota").await;
+
+        let mut req = SearchRequest::new("alpha beta");
+        req.limit = 3;
+        req.exact_boost = 0.0; // isolate fusion order from the literal-match stage
+
+        // bm25_weight = 0 ≡ fts_candidates = 0 (dense-only fusion)
+        let mut w0 = req.clone();
+        w0.bm25_weight = Some(0.0);
+        let mut f0 = req.clone();
+        f0.fts_candidates = Some(0);
+        assert_eq!(
+            paths(&e.search(&w0).await.unwrap()),
+            paths(&e.search(&f0).await.unwrap()),
+            "bm25_weight=0 must equal disabling the fts channel"
+        );
+
+        // dense_weight = 0 ≡ pure BM25 channel order
+        let mut dw = req.clone();
+        dw.dense_weight = Some(0.0);
+        let mut lex = SearchRequest::new("alpha beta");
+        lex.mode = Some("lexical".into());
+        lex.limit = 3;
+        assert_eq!(
+            paths(&e.search(&dw).await.unwrap()),
+            paths(&e.search(&lex).await.unwrap()),
+            "dense_weight=0 must equal lexical-mode order"
+        );
+
+        // both weights 0 → loud error, not an empty result
+        let mut none = req.clone();
+        none.dense_weight = Some(0.0);
+        none.bm25_weight = Some(0.0);
+        let err = e.search(&none).await.expect_err("must fail");
+        assert!(err.to_string().contains("weights are 0"), "{err}");
+    }
+
+    /// R1.4: request-level weight overrides demonstrably change the fused
+    /// scores — same candidate set, different fusion math.
+    #[tokio::test]
+    async fn weight_override_changes_fused_scores() {
+        let (_t, _pg, _col, e) = engine().await;
+        index(&e, "/a.txt", "alpha beta gamma shared terms").await;
+        index(&e, "/b.txt", "alpha delta epsilon zeta terms").await;
+
+        let mut req = SearchRequest::new("alpha beta");
+        req.limit = 5;
+        let base = e.raw_candidates(&req).await.unwrap();
+        let mut boosted = req.clone();
+        boosted.bm25_weight = Some(8.0);
+        boosted.dense_weight = Some(0.25);
+        let over = e.raw_candidates(&boosted).await.unwrap();
+
+        assert_eq!(base.len(), over.len());
+        let changed = base
+            .iter()
+            .zip(over.iter())
+            .any(|(a, b)| (a.score - b.score).abs() > 1e-6);
+        assert!(changed, "weight override must change fused scores");
+    }
+
+    /// R1.4 fault injection: deleting the `bm25` named vector kills the
+    /// lexical channel — the search must degrade to dense-only results
+    /// instead of failing (same fallback philosophy as rerank).
+    #[tokio::test]
+    async fn bm25_channel_failure_degrades() {
+        let (_t, _pg, col, e) = engine().await;
+        index(&e, "/a.txt", "alpha beta gamma shared terms").await;
+        index(&e, "/b.txt", "alpha delta epsilon zeta terms").await;
+        index(&e, "/c.txt", "xbc-2049 rare token document").await;
+
+        let mut req = SearchRequest::new("alpha beta");
+        req.limit = 3;
+        req.exact_boost = 0.0;
+        // expected post-failure result: dense-only fusion
+        let mut dense_only = req.clone();
+        dense_only.fts_candidates = Some(0);
+        let expected = paths(&e.search(&dense_only).await.unwrap());
+        assert!(!expected.is_empty());
+
+        // kill the channel: delete the bm25 named vector server-side
+        let resp = reqwest::Client::new()
+            .delete(format!(
+                "{}/collections/{}/vectors/bm25",
+                col.rest_url(),
+                col.name()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success(),
+            "delete vector: {}",
+            resp.status()
+        );
+
+        let after = e.search(&req).await.unwrap();
+        assert_eq!(
+            paths(&after),
+            expected,
+            "degraded search must equal dense-only results"
+        );
     }
 }

@@ -88,10 +88,25 @@ pub fn maxsim(query: &[Vec<f32>], doc: &[Vec<f32>]) -> f32 {
 /// `score(id) = Σ_lists 1 / (k + rank)` with ranks starting at 1.
 /// Output is sorted by fused score, descending.
 pub fn reciprocal_rank_fusion(lists: &[&[ScoredPoint]], k: f32) -> Vec<ScoredPoint> {
+    reciprocal_rank_fusion_weighted(&lists.iter().map(|l| (1.0, *l)).collect::<Vec<_>>(), k)
+}
+
+/// Weighted RRF (R1.4): `score(id) = Σ_c weight_c / (k + rank_c)` —
+/// each list is `(channel_weight, ranked_candidates)`. Non-positive
+/// weights are skipped entirely; empty lists simply add no terms.
+pub fn reciprocal_rank_fusion_weighted(
+    lists: &[(f32, &[ScoredPoint])],
+    k: f32,
+) -> Vec<ScoredPoint> {
     let mut fused: std::collections::HashMap<ChunkId, f32> = std::collections::HashMap::new();
-    for list in lists {
+    for (weight, list) in lists {
+        // non-positive weights contribute nothing — skip the list
+        // entirely so its ids never materialize with score 0
+        if *weight <= 0.0 {
+            continue;
+        }
         for (rank, p) in list.iter().enumerate() {
-            *fused.entry(p.id).or_insert(0.0) += 1.0 / (k + rank as f32 + 1.0);
+            *fused.entry(p.id).or_insert(0.0) += weight / (k + rank as f32 + 1.0);
         }
     }
     let mut out: Vec<ScoredPoint> = fused
@@ -815,6 +830,54 @@ mod tests {
         let fused = reciprocal_rank_fusion(&[&[a, b], &[b, a]], 60.0);
         assert!(fused.iter().all(|p| p.score > 0.0));
         assert_eq!(fused.len(), 2);
+    }
+
+    #[test]
+    fn weighted_rrf_scales_channel_contribution() {
+        // hand-computed: k=60, ranks start at 1 → term = w/(60+rank)
+        // doc A: dense rank1 (w=1) + bm25 rank2 (w=3) → 1/61 + 3/62
+        // doc B: dense rank2 (w=1) only             → 1/62
+        // doc C: bm25 rank1 (w=3) only               → 3/61
+        let a = ScoredPoint {
+            id: ChunkId::new(),
+            score: 0.0,
+        };
+        let b = ScoredPoint {
+            id: ChunkId::new(),
+            score: 0.0,
+        };
+        let c = ScoredPoint {
+            id: ChunkId::new(),
+            score: 0.0,
+        };
+        let dense = [a, b];
+        let bm25 = [c, a];
+        let fused = reciprocal_rank_fusion_weighted(
+            &[(1.0, dense.as_slice()), (3.0, bm25.as_slice())],
+            60.0,
+        );
+        let score = |id| fused.iter().find(|p| p.id == id).unwrap().score;
+        let expected_a = 1.0 / 61.0 + 3.0 / 62.0;
+        let expected_b = 1.0 / 62.0;
+        let expected_c = 3.0 / 61.0;
+        assert!(
+            (score(a.id) - expected_a).abs() < 1e-6,
+            "{} vs {expected_a}",
+            score(a.id)
+        );
+        assert!((score(b.id) - expected_b).abs() < 1e-6);
+        assert!((score(c.id) - expected_c).abs() < 1e-6);
+        // A (≈0.0648) beats C (≈0.0492): appearing in BOTH lists at
+        // moderate weight outranks a single triple-weighted top rank —
+        // and B's lone dense rank-2 (≈0.0161) trails both.
+        assert_eq!(fused[0].id, a.id);
+        assert_eq!(fused[1].id, c.id);
+        // weight 0 contributes nothing — same as an empty list
+        let fused0 = reciprocal_rank_fusion_weighted(
+            &[(1.0, dense.as_slice()), (0.0, bm25.as_slice())],
+            60.0,
+        );
+        assert!(fused0.iter().all(|p| p.id != c.id));
     }
 
     #[test]

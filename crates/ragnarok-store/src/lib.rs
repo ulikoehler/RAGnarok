@@ -34,4 +34,7 @@ pub use pgmeta::MetadataDb as MetadataStore;
 pub use pgmeta::{MetadataDb, PgStorageStats, TableSize};
 pub use scope::{resolve_permitted, user_permitted};
 pub use spike::{SpikeFlavor, SpikeLexical};
-pub use vector::{maxsim, reciprocal_rank_fusion, CollectionStats, ScoredPoint, VectorEngine};
+pub use vector::{
+    maxsim, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted, CollectionStats, ScoredPoint,
+    VectorEngine,
+};

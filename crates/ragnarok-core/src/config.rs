@@ -356,13 +356,48 @@ impl Default for OcrConfig {
     }
 }
 
-/// Retrieval-channel settings (`[retrieval]`). Epic R1 owns the BM25
-/// lexical channel; the surface is flavor-agnostic by design so R1.3's
-/// `fulltext` flavor drops in without schema churn.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Retrieval-channel settings (`[retrieval]`). Channel composition and
+/// fusion weights are configuration (R1.4): the enum leaves room for
+/// R1.6's server-side fusion without schema churn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetrievalConfig {
+    /// Fusion strategy over per-channel candidate lists.
+    pub fusion: FusionMode,
+    /// Reciprocal-rank-fusion constant (`score += w / (k + rank)`).
+    pub rrf_k: f32,
+    /// Fusion weight of the dense ANN channel; `0` disables it.
+    pub dense_weight: f32,
+    /// Fusion weight of the BM25 lexical channel; `0` disables it.
+    pub bm25_weight: f32,
+    /// Per-channel candidate overfetch vs the final top-k — the
+    /// request's `dense_candidates`/`fts_candidates` override this
+    /// (floor: 64 candidates so small limits still fuse well).
+    pub prefetch_factor: usize,
     pub bm25: Bm25Config,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        RetrievalConfig {
+            fusion: FusionMode::default(),
+            rrf_k: 60.0,
+            dense_weight: 1.0,
+            bm25_weight: 1.0,
+            prefetch_factor: 4,
+            bm25: Bm25Config::default(),
+        }
+    }
+}
+
+/// Fusion strategy — strict-parsed; only `rrf` exists until R1.6's
+/// server-side (qdrant prefetch+RRF) evaluation lands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FusionMode {
+    /// Application-side weighted reciprocal rank fusion (R1.4).
+    #[default]
+    Rrf,
 }
 
 /// BM25 lexical-channel parameters (`[retrieval.bm25]`).
@@ -637,7 +672,31 @@ impl RagnarokConfig {
                 ));
             }
         }
-        let lang = self.retrieval.bm25.language.as_str();
+        let ret = &self.retrieval;
+        if !ret.rrf_k.is_finite() || ret.rrf_k <= 0.0 {
+            return Err(Error::Config("retrieval.rrf_k must be > 0".into()));
+        }
+        for (name, w) in [
+            ("dense_weight", ret.dense_weight),
+            ("bm25_weight", ret.bm25_weight),
+        ] {
+            if !w.is_finite() || w < 0.0 {
+                return Err(Error::Config(format!(
+                    "retrieval.{name} must be a finite number >= 0"
+                )));
+            }
+        }
+        if ret.dense_weight == 0.0 && ret.bm25_weight == 0.0 {
+            return Err(Error::Config(
+                "retrieval: at least one channel weight must be > 0".into(),
+            ));
+        }
+        if ret.prefetch_factor == 0 || ret.prefetch_factor > 1000 {
+            return Err(Error::Config(
+                "retrieval.prefetch_factor must be in 1..=1000".into(),
+            ));
+        }
+        let lang = ret.bm25.language.as_str();
         if !SNOWBALL_LANGUAGES.contains(&lang) {
             return Err(Error::Config(format!(
                 "retrieval.bm25.language '{lang}' is not a supported Snowball \

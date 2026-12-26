@@ -806,17 +806,27 @@ pub struct SearchRequest {
     #[serde(default = "default_limit")]
     pub limit: usize,
     /// Candidate count fetched per representation before fusion.
-    #[serde(default = "default_candidates")]
-    pub dense_candidates: usize,
+    /// `None` = engine default (`[retrieval] prefetch_factor` × limit,
+    /// floor 64). `Some(0)` disables that channel's fetch.
+    #[serde(default)]
+    pub dense_candidates: Option<usize>,
     #[serde(default = "default_candidates")]
     pub sparse_candidates: usize,
-    /// BM25 keyword candidates fused into RRF as a third list —
-    /// hardens exact-term retrieval against embedding drift. `0` disables.
-    #[serde(default = "default_candidates")]
-    pub fts_candidates: usize,
-    /// Reciprocal-rank-fusion constant.
-    #[serde(default = "default_rrf_k")]
-    pub rrf_k: f32,
+    /// BM25 keyword candidates fused into RRF — hardens exact-term
+    /// retrieval against embedding drift. `None` = engine default,
+    /// `Some(0)` disables the channel.
+    #[serde(default)]
+    pub fts_candidates: Option<usize>,
+    /// Reciprocal-rank-fusion constant. `None` = `[retrieval] rrf_k`.
+    #[serde(default)]
+    pub rrf_k: Option<f32>,
+    /// Per-request fusion weight overrides (R1.4) — `None` falls back
+    /// to `[retrieval] dense_weight`/`bm25_weight`; `0` disables the
+    /// channel for this request. Precedence: request > config > 1.0.
+    #[serde(default)]
+    pub dense_weight: Option<f32>,
+    #[serde(default)]
+    pub bm25_weight: Option<f32>,
     /// Weight of the ColBERT MaxSim rescore in the final score.
     #[serde(default = "default_colbert_weight")]
     pub colbert_weight: f32,
@@ -866,9 +876,6 @@ fn default_limit() -> usize {
 fn default_candidates() -> usize {
     64
 }
-fn default_rrf_k() -> f32 {
-    60.0
-}
 fn default_colbert_weight() -> f32 {
     0.5
 }
@@ -884,10 +891,12 @@ impl SearchRequest {
         SearchRequest {
             query: query.into(),
             limit: default_limit(),
-            dense_candidates: default_candidates(),
+            dense_candidates: None,
             sparse_candidates: default_candidates(),
-            fts_candidates: default_candidates(),
-            rrf_k: default_rrf_k(),
+            fts_candidates: None,
+            rrf_k: None,
+            dense_weight: None,
+            bm25_weight: None,
             mmr_lambda: 0.0,
             expand: None,
             hyde: false,
@@ -1010,10 +1019,20 @@ mod tests {
     fn search_request_defaults() {
         let r = SearchRequest::new("hello");
         assert_eq!(r.limit, 10);
-        assert_eq!(r.dense_candidates, 64);
-        assert_eq!(r.rrf_k, 60.0);
+        // candidate counts / rrf_k / weights are Option — None means
+        // "use the [retrieval] config default" (R1.4)
+        assert_eq!(r.dense_candidates, None);
+        assert_eq!(r.fts_candidates, None);
+        assert_eq!(r.rrf_k, None);
+        assert_eq!(r.dense_weight, None);
+        assert_eq!(r.bm25_weight, None);
         let r2: SearchRequest = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
         assert_eq!(r2.sparse_candidates, 64);
+        // legacy serialized values still parse into Some(...)
+        let r3: SearchRequest =
+            serde_json::from_str(r#"{"query":"x","dense_candidates":32,"rrf_k":42.0}"#).unwrap();
+        assert_eq!(r3.dense_candidates, Some(32));
+        assert_eq!(r3.rrf_k, Some(42.0));
     }
 
     #[test]

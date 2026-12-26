@@ -11,7 +11,7 @@
 //! regresses beyond the configured thresholds — the CI gate.
 
 use clap::{Parser, ValueEnum};
-use ragnarok_core::config::{Bm25Config, Bm25Flavor};
+use ragnarok_core::config::{Bm25Config, Bm25Flavor, RetrievalConfig};
 use ragnarok_eval::daemon::{self, DaemonAuth, DaemonRun};
 use ragnarok_eval::inprocess::{self, InprocessRun};
 use ragnarok_eval::{RunArtifact, SearchTuning};
@@ -168,8 +168,11 @@ async fn main() -> anyhow::Result<()> {
                 golden_path: cli.golden.clone(),
                 label: cli.label.clone(),
                 tuning,
-                bm25: Bm25Config {
-                    flavor: cli.bm25_flavor.map(Into::into).unwrap_or_default(),
+                retrieval: RetrievalConfig {
+                    bm25: Bm25Config {
+                        flavor: cli.bm25_flavor.map(Into::into).unwrap_or_default(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             })
