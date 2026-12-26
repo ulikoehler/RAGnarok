@@ -26,11 +26,12 @@ use qdrant_client::qdrant::{
     CreateFieldIndexCollectionBuilder, CreateVectorNameRequestBuilder, Datatype,
     DenseVectorCreationConfigBuilder, Distance, FieldType, Filter, GetPointsBuilder,
     HnswConfigDiffBuilder, Memory, MultiDenseVector, MultiVectorComparator, MultiVectorConfig,
-    PointId, PointStruct, PointVectors, Query, QueryPointsBuilder, ScalarQuantizationBuilder,
-    SparseVectorConfig, SparseVectorCreationConfigBuilder, SparseVectorParams,
-    TextIndexParamsBuilder, TextQueryBuilder, TokenizerType, UpdateCollectionBuilder,
-    UpdatePointVectorsBuilder, UpsertPointsBuilder, Vector, VectorParamsBuilder,
-    VectorParamsDiffBuilder, VectorParamsDiffMap, Vectors, VectorsConfigBuilder, VectorsConfigDiff,
+    PointId, PointStruct, PointVectors, PrefetchQueryBuilder, Query, QueryPointsBuilder,
+    ScalarQuantizationBuilder, SparseVectorConfig, SparseVectorCreationConfigBuilder,
+    SparseVectorParams, TextIndexParamsBuilder, TextQueryBuilder, TokenizerType,
+    UpdateCollectionBuilder, UpdatePointVectorsBuilder, UpsertPointsBuilder, Vector,
+    VectorParamsBuilder, VectorParamsDiffBuilder, VectorParamsDiffMap, Vectors,
+    VectorsConfigBuilder, VectorsConfigDiff,
 };
 use qdrant_client::{Qdrant, QdrantError};
 use ragnarok_core::config::{Bm25Config, Bm25Flavor, MultivecConfig};
@@ -946,6 +947,60 @@ impl VectorEngine {
             )];
         }
         (!filter.must.is_empty() || !filter.must_not.is_empty()).then_some(filter)
+    }
+
+    /// MaxSim rescore over an explicit candidate set (R2.5), in the
+    /// R2.1-verified composed shape: a dense `prefetch` restricted to
+    /// `ids` via `has_id` (+ the scope `filter` merged into `must` —
+    /// defense-in-depth, rescore must never see out-of-scope points)
+    /// feeds the multivec main query, so MaxSim runs over exactly the
+    /// fused window instead of scanning the whole collection's token
+    /// rows. `dense_query` only steers the prefetch traversal — the
+    /// `has_id` filter bound makes its scores irrelevant. Points
+    /// without stored rows are absent from the result. Returns
+    /// `Ok(vec![])` when multivec is disabled or inputs are empty.
+    pub async fn colbert_search(
+        &self,
+        dense_query: &[f32],
+        query_rows: &[Vec<f32>],
+        ids: &[ChunkId],
+        filter: Option<Filter>,
+    ) -> Result<Vec<ScoredPoint>> {
+        if !self.multivec.enabled || query_rows.is_empty() || ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut f = filter.unwrap_or_default();
+        f.must.push(Condition::has_id(
+            ids.iter().map(|id| point_id(*id)).collect::<Vec<_>>(),
+        ));
+        let prefetch = PrefetchQueryBuilder::default()
+            .query(dense_query.to_vec())
+            .using(VEC_DENSE)
+            .limit(ids.len() as u64)
+            .filter(f.clone())
+            .build();
+        let resp = self
+            .client
+            .query(
+                QueryPointsBuilder::new(self.collection.as_str())
+                    .prefetch(vec![prefetch])
+                    .query(Query::new_nearest(query_rows.to_vec()))
+                    .using(VEC_COLBERT)
+                    .limit(ids.len() as u64)
+                    .filter(f)
+                    .with_payload(false),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(resp
+            .result
+            .iter()
+            .filter_map(|p| {
+                p.id.as_ref()
+                    .and_then(chunk_id)
+                    .map(|id| ScoredPoint { id, score: p.score })
+            })
+            .collect())
     }
 
     /// Fetch the dense vectors of the given chunks — used by the MMR

@@ -275,7 +275,7 @@ impl SearchTuning {
             req.bm25_weight = Some(v);
         }
         if let Some(v) = self.colbert_weight {
-            req.colbert_weight = v;
+            req.colbert_weight = Some(v);
         }
         if let Some(v) = self.rerank_top {
             req.rerank_top = v;

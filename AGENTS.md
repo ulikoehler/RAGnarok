@@ -75,9 +75,10 @@ metadata; serves a REST
   (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
   quant pinned, `doc_id` keyword payload index; `colbert` 128d
   multivector — turbo4/max_sim/m=0/cold — written when
-  `[multivec] enabled` (R2.4); query-side rescore lands in R2.5) +
+  `[multivec] enabled` (R2.4); query-side MaxSim rescore in R2.5) +
   `MetadataDb` (postgres — the only metadata backend since S9) +
-  `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2).
+  `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore over the
+  `colbert` multivec when `[multivec] enabled`, R2.5).
   BM25 lexical channel (R1.2, ADR-1 flavor `sparse`): app-side BM25 —
   `bm25.rs` tokenizer (alnum, lower, len≥2) + FNV-1a `term_index` → u32;
   doc sparse vectors `idf·(k1+1)·tf/(tf+k1(1−b+b·dl/avgdl))` with
@@ -477,9 +478,14 @@ weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
 R1-bm25-hybrid.md`). **In progress:** R2 configurable multitoken
 representation — embedder contract v2 `EmbeddingOutput{dense,
 tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
-`colbert` multivec storage at turbo4/max_sim (R2.4) all gated by
-`[multivec] enabled` (default off; remote backend + enabled is
-refused at boot); query-side MaxSim rescore remains (R2.5).
+`colbert` multivec storage at turbo4/max_sim (R2.4) and query-side
+MaxSim rescore (R2.5) all gated by `[multivec] enabled` (default off;
+remote backend + enabled is refused at boot). Rescore: one filtered
+`colbert` query over the fused window (`has_id` + scope filter,
+window = `limit*rescore_factor` floor `rescore_min`), blended as
+`(1-w)·rrf_norm + w·maxsim_norm` — `weight` is the config default,
+`colbert_weight` on the search request overrides it per request
+(`0` = off, skips the extra query).
 Ratified
 decisions in `docs/redesign/PG0-storage-architecture-decision.md`
 (owner locked: compose-first deployment, qdrant server, user-selectable

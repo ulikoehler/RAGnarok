@@ -830,9 +830,13 @@ pub struct SearchRequest {
     pub dense_weight: Option<f32>,
     #[serde(default)]
     pub bm25_weight: Option<f32>,
-    /// Weight of the ColBERT MaxSim rescore in the final score.
-    #[serde(default = "default_colbert_weight")]
-    pub colbert_weight: f32,
+    /// Weight of the ColBERT MaxSim rescore in the final blended score
+    /// (R2.5): `final = (1-w)·rrf_norm + w·maxsim_norm` over the rescore
+    /// window. `None` = `[multivec] weight`; `0` disables the rescore
+    /// stage (and its extra query); only active when `[multivec]`
+    /// is enabled and the embedder returns token rows.
+    #[serde(default)]
+    pub colbert_weight: Option<f32>,
     /// How many fused candidates the cross-encoder reranker re-orders
     /// (0 disables the stage even when a reranker is attached).
     #[serde(default = "default_rerank_top")]
@@ -876,9 +880,6 @@ pub struct SearchRequest {
 fn default_limit() -> usize {
     10
 }
-fn default_colbert_weight() -> f32 {
-    0.5
-}
 fn default_rerank_top() -> usize {
     20
 }
@@ -899,7 +900,7 @@ impl SearchRequest {
             mmr_lambda: 0.0,
             expand: None,
             hyde: false,
-            colbert_weight: default_colbert_weight(),
+            colbert_weight: None,
             rerank_top: default_rerank_top(),
             scope: None,
             filter_id: None,

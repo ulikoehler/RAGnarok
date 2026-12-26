@@ -51,6 +51,17 @@ pub struct MultivecConfig {
     /// Rows kept per document after selection. Minimum 8 — below that
     /// late interaction degenerates toward a single-vector model.
     pub row_budget: usize,
+    /// Default blend weight of the MaxSim rescore in the final score
+    /// (R2.5): `final = (1 - w) * rrf_norm + w * maxsim_norm`, both
+    /// signals top-anchored normalized to [0,1] over the rescore window.
+    /// `0` disables the rescore stage (the extra multivec query is
+    /// skipped); a request's `colbert_weight` overrides this.
+    pub weight: f32,
+    /// Fused candidates rescored per final hit — the window is
+    /// `limit * rescore_factor`, floored at `rescore_min`.
+    pub rescore_factor: usize,
+    /// Minimum rescore window regardless of `limit * rescore_factor`.
+    pub rescore_min: usize,
 }
 
 impl Default for MultivecConfig {
@@ -59,6 +70,9 @@ impl Default for MultivecConfig {
             enabled: false,
             selection: TokenSelection::default(),
             row_budget: 64,
+            weight: 0.5,
+            rescore_factor: 4,
+            rescore_min: 32,
         }
     }
 }
@@ -752,15 +766,32 @@ impl RagnarokConfig {
                 SNOWBALL_LANGUAGES.join(", ")
             )));
         }
-        if self.multivec.enabled
-            && (self.multivec.row_budget > self.inference.max_colbert_tokens
-                || self.multivec.row_budget < 8)
-        {
-            return Err(Error::Config(format!(
-                "multivec.row_budget {} outside 8..={} \
-                 (>= 8 sane minimum; <= inference.max_colbert_tokens candidate pool)",
-                self.multivec.row_budget, self.inference.max_colbert_tokens
-            )));
+        if self.multivec.enabled {
+            if self.multivec.row_budget > self.inference.max_colbert_tokens
+                || self.multivec.row_budget < 8
+            {
+                return Err(Error::Config(format!(
+                    "multivec.row_budget {} outside 8..={} \
+                     (>= 8 sane minimum; <= inference.max_colbert_tokens candidate pool)",
+                    self.multivec.row_budget, self.inference.max_colbert_tokens
+                )));
+            }
+            if !(0.0..=1.0).contains(&self.multivec.weight) {
+                return Err(Error::Config(format!(
+                    "multivec.weight {} outside 0.0..=1.0",
+                    self.multivec.weight
+                )));
+            }
+            if self.multivec.rescore_factor == 0 || self.multivec.rescore_factor > 1000 {
+                return Err(Error::Config(
+                    "multivec.rescore_factor must be in 1..=1000".into(),
+                ));
+            }
+            if self.multivec.rescore_min == 0 || self.multivec.rescore_min > 100_000 {
+                return Err(Error::Config(
+                    "multivec.rescore_min must be in 1..=100000".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -911,6 +942,32 @@ mod tests {
         let mut cfg = RagnarokConfig::default();
         cfg.multivec.enabled = true;
         cfg.multivec.row_budget = 64;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn multivec_rescore_bounds() {
+        // disabled: rescore knobs are irrelevant
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.weight = 2.0;
+        cfg.multivec.rescore_factor = 0;
+        assert!(cfg.validate().is_ok());
+
+        // enabled: weight outside [0,1] fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.weight = 1.5;
+        assert!(cfg.validate().is_err());
+
+        // enabled: zero rescore_factor fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.rescore_factor = 0;
+        assert!(cfg.validate().is_err());
+
+        // enabled: defaults pass
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
         assert!(cfg.validate().is_ok());
     }
 

@@ -50,6 +50,10 @@ pub struct SearchEngine {
     /// mode, RRF constant, per-channel weights and the candidate
     /// overfetch factor. Request fields override per query.
     retrieval: RetrievalConfig,
+    /// `[multivec]` settings (R2.4/R2.5): storage flag plus the
+    /// rescore window (`rescore_factor`/`rescore_min`) and default
+    /// blend `weight` — a request's `colbert_weight` overrides it.
+    multivec: MultivecConfig,
 }
 
 /// Minimum fused candidates forwarded to the rescore/rerank window —
@@ -120,6 +124,7 @@ impl SearchEngine {
             reranker: None,
             spike: None,
             retrieval: RetrievalConfig::default(),
+            multivec: MultivecConfig::default(),
         }
     }
 
@@ -225,6 +230,7 @@ impl SearchEngine {
         meta.bm25_ensure_stats().await?;
         let mut engine = Self::new(vectors, meta, embedder);
         engine.retrieval = retrieval;
+        engine.multivec = multivec;
         if let Some(flavor) = SpikeFlavor::from_env() {
             engine.spike = Some(
                 SpikeLexical::open(
@@ -712,7 +718,9 @@ impl SearchEngine {
         // channel lists (R1.4). R1.6 evaluated qdrant's server-side
         // prefetch+RRF and kept this path — see
         // docs/redesign/spikes/R1.6-fusion-location.md.
-        let lists = self.fetch_channels(req, &params, &q.dense, filter).await;
+        let lists = self
+            .fetch_channels(req, &params, &q.dense, filter.clone())
+            .await;
         let fused = reciprocal_rank_fusion_weighted(
             &lists
                 .iter()
@@ -720,34 +728,83 @@ impl SearchEngine {
                 .collect::<Vec<_>>(),
             params.rrf_k,
         );
-        let rescore_n = req
-            .limit
-            .saturating_mul(self.retrieval.prefetch_factor)
-            .max(RESCORE_MIN);
+        // Rescore window (R2.5): with `[multivec] enabled` the window is
+        // `limit * multivec.rescore_factor` floored at `rescore_min`;
+        // otherwise the retrieval overfetch sizing applies as before.
+        let rescore_n = if self.multivec.enabled {
+            req.limit
+                .saturating_mul(self.multivec.rescore_factor)
+                .max(self.multivec.rescore_min)
+        } else {
+            req.limit
+                .saturating_mul(self.retrieval.prefetch_factor)
+                .max(RESCORE_MIN)
+        };
         let fused_max = fused.first().map(|p| p.score).unwrap_or(1.0);
 
-        // stage 3: ColBERT MaxSim rescoring — DISABLED in the S5
-        // dense-only bridge (the multivector channel returns in R2).
-        // The stage structure is kept so R2 re-enables it cleanly: an
-        // empty score map makes every candidate score 0, i.e. the fused
-        // RRF order passes through scaled by (1 - colbert_weight).
-        // TODO(R2): restore `colbert_scores` retrieval here.
-        let _ = &q.tokens;
-        let colbert_map: std::collections::HashMap<ChunkId, f32> = std::collections::HashMap::new();
+        // Effective MaxSim blend weight: request `colbert_weight`
+        // overrides `[multivec] weight`; the stage is inert (weight 0)
+        // whenever the multivec channel is disabled — there is no
+        // late-interaction signal to blend.
+        let colbert_w = if self.multivec.enabled {
+            req.colbert_weight.unwrap_or(self.multivec.weight)
+        } else {
+            0.0
+        };
+
+        // stage 3: ColBERT MaxSim rescoring (R2.5) — one server-side
+        // query on the `colbert` multivector restricted to the fused
+        // candidate window via `has_id` (+ the scope filter again,
+        // defense-in-depth). Skipped entirely when the resolved weight
+        // is 0, `[multivec]` is disabled, or the query embedder produced
+        // no token rows. A failed rescore degrades to the fused order
+        // (same philosophy as a failed channel).
+        let rescore_rows: &[Vec<f32>] = q.tokens.as_ref().map(|t| t.rows.as_slice()).unwrap_or(&[]);
+        let colbert_map: std::collections::HashMap<ChunkId, f32> =
+            if colbert_w > 0.0 && !rescore_rows.is_empty() {
+                let ids: Vec<ChunkId> = fused.iter().take(rescore_n).map(|p| p.id).collect();
+                match self
+                    .vectors
+                    .colbert_search(&q.dense, rescore_rows, &ids, filter.clone())
+                    .await
+                {
+                    Ok(hits) => hits.into_iter().map(|p| (p.id, p.score)).collect(),
+                    Err(e) => {
+                        tracing::warn!("colbert rescore failed ({e}) — keeping fused order");
+                        std::collections::HashMap::new()
+                    }
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
         let mut rescored: Vec<(ScoredPoint, f32)> = fused
             .iter()
             .take(rescore_n)
             .map(|p| (*p, colbert_map.get(&p.id).copied().unwrap_or(0.0)))
             .collect();
 
-        // final score: normalized RRF + weighted MaxSim
+        // Blend formula (explicit, per R2.5): both signals are
+        // top-anchored normalized to [0,1] over the rescore window —
+        //   rrf_norm  = fused_rrf / max(fused_rrf)
+        //   ms_norm   = maxsim   / max(maxsim)   (0 when rescore off
+        //               or the point has no stored rows)
+        //   final     = (1 - colbert_w) * rrf_norm
+        //             + colbert_w       * ms_norm
+        // Raw MaxSim is NOT blended directly: it sums over query rows
+        // (unbounded, query-length-dependent) while RRF is ~1/(k+rank)
+        // — max-anchoring puts both on the same scale. Candidates
+        // without colbert rows get ms_norm = 0 (no late-interaction
+        // evidence → no rescore bonus; a strong fused rank can still
+        // surface them through the rrf_norm term).
+        let ms_max = rescored.iter().map(|(_, c)| *c).fold(0.0f32, f32::max);
         for (p, c) in rescored.iter_mut() {
             let rrf_norm = if fused_max > 0.0 {
                 p.score / fused_max
             } else {
                 0.0
             };
-            p.score = rrf_norm * (1.0 - req.colbert_weight) + *c * req.colbert_weight;
+            let ms_norm = if ms_max > 0.0 { *c / ms_max } else { 0.0 };
+            p.score = rrf_norm * (1.0 - colbert_w) + ms_norm * colbert_w;
         }
         rescored.sort_by(|a, b| {
             b.0.score
@@ -2280,6 +2337,20 @@ mod multivec_storage_tests {
         ragnarok_testsupport::QdrantTestCollection,
         Arc<SearchEngine>,
     ) {
+        engine_mv_embedder(Arc::new(ragnarok_inference::HashingEmbedder::default())).await
+    }
+
+    /// [`engine_mv`] with an explicit embedder — the late-token
+    /// adversarial fixture needs position-independent token rows that
+    /// the hashing embedder's position salt cannot express.
+    async fn engine_mv_embedder(
+        embedder: Arc<dyn Embedder>,
+    ) -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let pg = ragnarok_testsupport::postgres()
             .await
@@ -2292,7 +2363,7 @@ mod multivec_storage_tests {
         let e = SearchEngine::open(
             dir.path(),
             meta,
-            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            embedder,
             1024,
             &qdrant_config(&col),
             RetrievalConfig::default(),
@@ -2335,5 +2406,271 @@ mod multivec_storage_tests {
             .await
             .unwrap();
         assert!(hits.iter().any(|h| h.path == "/mv-off.txt"));
+    }
+    // ---- R2.5: MaxSim rescore ---------------------------------------------
+
+    /// Adversarial fixture: `q` is 10 distinctive tokens. `/ordered`
+    /// carries them as a prefix (positions 0..9 — the hashing embedder's
+    /// rows are position-salted, so only the aligned prefix produces
+    /// exact MaxSim matches) followed by filler that dilutes its dense
+    /// vector; `/shuffled` carries the same token multiset scrambled —
+    /// identical dense/bm25 profile to the query but no aligned rows.
+    /// Fused ranking prefers `/shuffled`; MaxSim prefers `/ordered`.
+    const RESCORE_QUERY: &str = "zxq1 zxq2 zxq3 zxq4 zxq5 zxq6 zxq7 zxq8 zxq9 zxq10";
+    const ORDERED_TEXT: &str = "zxq1 zxq2 zxq3 zxq4 zxq5 zxq6 zxq7 zxq8 zxq9 zxq10 zxqf1 zxqf2 zxqf3 zxqf4 zxqf5 zxqf6 zxqf7 zxqf8 zxqf9 zxqf10 zxqf11 zxqf12 zxqf13 zxqf14 zxqf15 zxqf16 zxqf17 zxqf18 zxqf19 zxqf20 zxqf21 zxqf22 zxqf23 zxqf24 zxqf25 zxqf26 zxqf27 zxqf28 zxqf29 zxqf30 zxqf31 zxqf32 zxqf33 zxqf34 zxqf35 zxqf36 zxqf37 zxqf38 zxqf39 zxqf40 zxqf41 zxqf42 zxqf43 zxqf44 zxqf45 zxqf46 zxqf47 zxqf48 zxqf49 zxqf50 zxqf51 zxqf52 zxqf53 zxqf54 zxqf55 zxqf56 zxqf57 zxqf58 zxqf59 zxqf60 zxqf61 zxqf62 zxqf63 zxqf64 zxqf65 zxqf66 zxqf67 zxqf68 zxqf69 zxqf70 zxqf71 zxqf72 zxqf73 zxqf74 zxqf75 zxqf76 zxqf77 zxqf78 zxqf79 zxqf80 zxqf81 zxqf82 zxqf83 zxqf84 zxqf85 zxqf86 zxqf87 zxqf88 zxqf89 zxqf90";
+    const SHUFFLED_TEXT: &str = "zxq7 zxq3 zxq10 zxq1 zxq8 zxq2 zxq9 zxq4 zxq6 zxq5";
+
+    async fn rescore_fixture() -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
+        let (_t, pg, col, e) = engine_mv().await;
+        index(&e, "/ordered.txt", ORDERED_TEXT).await;
+        index(&e, "/shuffled.txt", SHUFFLED_TEXT).await;
+        index(
+            &e,
+            "/unrelated.txt",
+            "completely different filler words here",
+        )
+        .await;
+        (_t, pg, col, e)
+    }
+
+    fn rescore_req(weight: f32) -> SearchRequest {
+        let mut req = SearchRequest::new(RESCORE_QUERY.to_string());
+        req.limit = 3;
+        req.colbert_weight = Some(weight);
+        req.exact_boost = 0.0; // isolate the rescore signal from phrase boost
+        req
+    }
+
+    /// With `colbert_weight = 1.0` the final score IS the normalized
+    /// MaxSim — `/ordered` (aligned token rows) must outrank
+    /// `/shuffled` (same tokens, scrambled positions) even though the
+    /// fused channels prefer `/shuffled`.
+    #[tokio::test]
+    async fn rescore_reorders_by_maxsim() {
+        let (_t, _pg, _col, e) = rescore_fixture().await;
+
+        // control: weight 0 → pure fused order, `/shuffled` first
+        let hits = e.search(&rescore_req(0.0)).await.unwrap();
+        assert_eq!(hits[0].path, "/shuffled.txt", "fused order: {hits:?}");
+
+        // treatment: weight 1.0 → MaxSim order, `/ordered` first
+        let hits = e.search(&rescore_req(1.0)).await.unwrap();
+        assert_eq!(hits[0].path, "/ordered.txt", "rescore order: {hits:?}");
+    }
+
+    /// The rescore candidate window is restricted by `has_id` + the
+    /// scope filter — an out-of-scope doc cannot leak MaxSim evidence
+    /// into the ranking.
+    #[tokio::test]
+    async fn rescore_respects_scope_deny() {
+        let (_t, _pg, _col, e) = rescore_fixture().await;
+        let doc_id =
+            ragnarok_core::document_id(&ragnarok_core::SourceId::from("s1"), "/ordered.txt")
+                .to_string();
+        let perm = Permitted {
+            allow: None,
+            deny: std::collections::HashSet::from([doc_id]),
+        };
+        let hits = e.search_scoped(&rescore_req(1.0), &perm).await.unwrap();
+        assert!(
+            hits.iter().all(|h| h.path != "/ordered.txt"),
+            "denied doc resurfaced: {hits:?}"
+        );
+        // both surviving docs still surface — the deny narrowed, not
+        // broke, the result set
+        assert!(hits.iter().any(|h| h.path == "/shuffled.txt"));
+    }
+
+    /// `colbert_weight = 0` is the per-request off switch: identical
+    /// order to a multivec-disabled engine.
+    #[tokio::test]
+    async fn rescore_weight_zero_disables() {
+        let (_t, _pg, _col, e) = rescore_fixture().await;
+        let on = e.search(&rescore_req(0.0)).await.unwrap();
+        // multivec-disabled engine over the same corpus shape
+        let (_t2, _pg2, _col2, e2) = engine().await;
+        index(&e2, "/ordered.txt", ORDERED_TEXT).await;
+        index(&e2, "/shuffled.txt", SHUFFLED_TEXT).await;
+        index(
+            &e2,
+            "/unrelated.txt",
+            "completely different filler words here",
+        )
+        .await;
+        let off = e2.search(&rescore_req(0.5)).await.unwrap();
+        let paths = |v: &[SearchHit]| v.iter().map(|h| h.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&on), paths(&off));
+    }
+
+    // ---- R2.5: late-token adversarial fixture --------------------------
+    //
+    // `LateTokenEmbedder` exists because the hashing embedder salts
+    // every token row by position — a token can only MaxSim-match at
+    // the same index, so "key tokens appear late" is unconstructible
+    // there. Here token rows are POSITION-INDEPENDENT (one basis vector
+    // per token type, so a query token matches a stored row wherever it
+    // appears) while the dense vector is a position-DECAYED bag of
+    // words (early tokens dominate). Consequence: fused dense ranking
+    // prefers the doc carrying query terms early; MaxSim prefers the
+    // doc carrying ALL of them — including past the old 64-row
+    // truncation point (the late doc stores >90 rows).
+
+    /// splitmix64 finalizer — same PRNG family as the hashing embedder.
+    fn mix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn token_seed(token: &str, domain: u64) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in token.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^ domain
+    }
+
+    /// Deterministic pseudo-gaussian vector for one token — NO position
+    /// salt, so identical tokens produce identical rows at any offset.
+    fn basis(token: &str, dim: usize, domain: u64) -> Vec<f32> {
+        let mut state = token_seed(token, domain);
+        (0..dim)
+            .map(|_| {
+                state = mix64(state);
+                let a = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+                state = mix64(state);
+                let b = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+                a + b - 1.0
+            })
+            .collect()
+    }
+
+    fn l2_normalize(v: &mut [f32]) {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            v.iter_mut().for_each(|x| *x /= norm);
+        }
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+
+    struct LateTokenEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for LateTokenEmbedder {
+        fn name(&self) -> &'static str {
+            "late-token-test"
+        }
+
+        async fn embed(&self, text: &str) -> Result<EmbeddingOutput> {
+            let toks = words(text);
+            // dense: position-decayed bag of words — early tokens
+            // dominate, so a doc carrying query terms late scores low
+            // here even though every term is present.
+            let mut dense = vec![0.0f32; ragnarok_inference::DENSE_DIM];
+            for (i, t) in toks.iter().enumerate() {
+                let w = 0.9f32.powi(i as i32);
+                for (d, b) in dense
+                    .iter_mut()
+                    .zip(basis(t, ragnarok_inference::DENSE_DIM, 1))
+                {
+                    *d += b * w;
+                }
+            }
+            l2_normalize(&mut dense);
+            // token rows: one position-independent basis vector per
+            // token, ALL rows kept (no selection/budget) — the late
+            // doc's >64 rows prove the old truncation is dead.
+            let rows = toks
+                .iter()
+                .map(|t| {
+                    let mut v = basis(t, ragnarok_inference::COLBERT_DIM, 2);
+                    l2_normalize(&mut v);
+                    v
+                })
+                .collect();
+            Ok(EmbeddingOutput {
+                dense,
+                tokens: Some(ragnarok_core::TokenEmbeddings { rows }),
+            })
+        }
+    }
+
+    const LATE_FILLER: &str = "filler0 filler1 filler2 filler3 filler4 filler5 filler6 filler7 filler8 filler9 filler10 filler11 filler12 filler13 filler14 filler15 filler16 filler17 filler18 filler19 filler20 filler21 filler22 filler23 filler24 filler25 filler26 filler27 filler28 filler29 filler30 filler31 filler32 filler33 filler34 filler35 filler36 filler37 filler38 filler39 filler40 filler41 filler42 filler43 filler44 filler45 filler46 filler47 filler48 filler49 filler50 filler51 filler52 filler53 filler54 filler55 filler56 filler57 filler58 filler59 filler60 filler61 filler62 filler63 filler64 filler65 filler66 filler67 filler68 filler69 filler70 filler71 filler72 filler73 filler74 filler75 filler76 filler77 filler78 filler79 filler80 filler81 filler82 filler83 filler84";
+
+    /// The R2.5 acceptance case: query terms that only match deep in
+    /// the document — beyond the old 64-row window — must still be
+    /// found by MaxSim and able to overturn the fused ranking.
+    #[tokio::test]
+    async fn rescore_late_tokens_beyond_old_truncation() {
+        let embedder: Arc<dyn Embedder> = Arc::new(LateTokenEmbedder);
+        let (_t, _pg, _col, e) = engine_mv_embedder(embedder).await;
+
+        // `/late`: 85 filler tokens THEN all ten query tokens — the
+        // matches sit at token positions 85..94, past the old 64-row
+        // truncation. `/early`: the first five query tokens as a
+        // prefix, then the same filler.
+        let late_doc = index(
+            &e,
+            "/late.txt",
+            &format!("{LATE_FILLER} zxq1 zxq2 zxq3 zxq4 zxq5 zxq6 zxq7 zxq8 zxq9 zxq10"),
+        )
+        .await;
+        index(
+            &e,
+            "/early.txt",
+            &format!("zxq1 zxq2 zxq3 zxq4 zxq5 {LATE_FILLER}"),
+        )
+        .await;
+        index(
+            &e,
+            "/noise.txt",
+            "completely unrelated words about nothing in particular",
+        )
+        .await;
+
+        // proof the late rows are actually stored: >64 multivec rows
+        // on the chunk (the old design truncated at 64).
+        let rows = e
+            .vectors
+            .colbert_rows_of(chunk_id(late_doc, 0))
+            .await
+            .expect("late doc missing colbert rows");
+        assert!(
+            rows.len() > 64,
+            "expected >64 stored rows, got {}",
+            rows.len()
+        );
+
+        let mut req =
+            SearchRequest::new("zxq1 zxq2 zxq3 zxq4 zxq5 zxq6 zxq7 zxq8 zxq9 zxq10".to_string());
+        req.limit = 3;
+        req.bm25_weight = Some(0.0); // isolate the dense-vs-MaxSim contest
+        req.exact_boost = 0.0;
+
+        // control: rescore off → fused (dense) order, `/early` first —
+        // its query terms sit in the high-weight prefix positions.
+        req.colbert_weight = Some(0.0);
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits[0].path, "/early.txt", "fused order: {hits:?}");
+
+        // treatment: weight 1.0 → final score IS normalized MaxSim;
+        // `/late` matches all ten query rows deep in the document.
+        req.colbert_weight = Some(1.0);
+        let hits = e.search(&req).await.unwrap();
+        assert_eq!(hits[0].path, "/late.txt", "rescore order: {hits:?}");
     }
 }

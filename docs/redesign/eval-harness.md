@@ -71,7 +71,13 @@ exact_boost = 0.6
 
 `--bm25-flavor sparse|fulltext` (in-process target only) selects the
 BM25 backend flavor — R1.3's per-flavor comparison runs are CLI
-invocations of the same corpus + golden set.
+invocations of the same corpus + golden set. `--multivec` (in-process
+only, R2.4+) enables the `colbert` multivector storage + MaxSim
+rescore; pair it with `[search] colbert_weight` to A/B the rescore
+blend (`0` = storage on, rescore off — isolates the rescore query's
+cost from the multivec footprint). `--repeat N --concurrency C` adds
+latency-only passes whose raw millisecond samples land in the
+artifact's `latency_samples` for p50/p95/p99 analysis (R1.6/R2.5).
 
 `--baseline FILE` diffs against a previous artifact; any recall@10 or
 nDCG@10 drop beyond `--max-recall10-drop`/`--max-ndcg10-drop`

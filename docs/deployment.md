@@ -160,11 +160,15 @@ philosophy as the rerank stage).
 
 ```toml
 [multivec]
-enabled = false          # default: off — storage landed (R2.4),
-                         # query-side rescore still pending (R2.5)
+enabled = false          # default: off — storage (R2.4) + query-side
+                         # MaxSim rescore (R2.5) both gated by this
 selection = "uniform"    # first | uniform | attention (R2.3)
 row_budget = 64          # rows kept per document after selection (>= 8,
                          # must be <= inference.max_colbert_tokens)
+weight = 0.5             # MaxSim share of the final blended score;
+                         # 0 disables the rescore stage entirely
+rescore_factor = 4       # fused candidates rescored per final hit
+rescore_min = 32         # minimum rescore window (floor)
 ```
 
 When enabled, embedders produce per-token embedding rows
@@ -200,9 +204,26 @@ vector — verified to score zero rather than error in max_sim
 queries. Measured cost at 64 rows/chunk: ~4.5 KB/chunk steady-state
 segment storage (turbo4 ≈ 64 B/row + overhead, within ~11% of the
 R2.1 prediction) and ~1.4 ms/chunk extra on the vector upsert path
-(payload-bound; embedding dominates end-to-end ingest). Query-side
-MaxSim rescore is not wired yet — that is R2.5 (see
-`docs/redesign/spikes/R2.1-multivec-platform.md`).
+(payload-bound; embedding dominates end-to-end ingest). Query-side MaxSim rescore (R2.5) re-orders the top of the fused
+candidate window: one server-side query on the `colbert` vector
+restricted to the fused ids (`has_id`) plus the scope filter again.
+The final score blends the two top-anchored normalized signals —
+
+```
+final = (1 - colbert_weight) * (fused_rrf / max fused_rrf)
+      + colbert_weight       * (maxsim   / max maxsim)
+```
+
+Raw MaxSim is never blended directly (it sums over query rows —
+unbounded and query-length dependent); both terms are normalized to
+[0,1] over the rescore window first. Candidates without stored rows
+get `maxsim = 0` — no late-interaction bonus, but a strong fused rank
+still surfaces them through the RRF term. The rescore window is
+`limit * rescore_factor` floored at `rescore_min` (the retrieval
+`prefetch_factor` sizing applies only while multivec is disabled).
+Per-request control is the `colbert_weight` search field — `null`/absent
+uses `[multivec] weight`, `0` disables the stage and skips the extra
+query entirely.
 
 ## Boot validation
 
