@@ -107,9 +107,15 @@ async fn collection_stats_reports_shape_and_counts() {
     assert!(engine.collection_stats().await.unwrap().is_none());
 
     // create + one point → counts and vector shape visible
-    let engine = VectorEngine::open(q.grpc_url(), col.name(), 8, &Default::default())
-        .await
-        .unwrap();
+    let engine = VectorEngine::open(
+        q.grpc_url(),
+        col.name(),
+        8,
+        &Default::default(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     let triple = ragnarok_core::EmbeddingOutput {
         dense: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         tokens: None,

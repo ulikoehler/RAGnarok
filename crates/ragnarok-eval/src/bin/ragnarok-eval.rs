@@ -11,7 +11,7 @@
 //! regresses beyond the configured thresholds — the CI gate.
 
 use clap::{Parser, ValueEnum};
-use ragnarok_core::config::{Bm25Config, Bm25Flavor, RetrievalConfig};
+use ragnarok_core::config::{Bm25Config, Bm25Flavor, MultivecConfig, RetrievalConfig};
 use ragnarok_eval::daemon::{self, DaemonAuth, DaemonRun};
 use ragnarok_eval::inprocess::{self, InprocessRun};
 use ragnarok_eval::{RunArtifact, SearchTuning};
@@ -66,6 +66,9 @@ struct Cli {
     /// ignored by --target http, which uses the daemon's own config).
     #[arg(long, value_enum)]
     bm25_flavor: Option<Bm25FlavorArg>,
+    /// Enable the colbert multivector channel (in-process only; R2.4).
+    #[arg(long)]
+    multivec: bool,
     /// Extra latency-only query passes (in-process only; R1.6 spike).
     #[arg(long, default_value_t = 1)]
     repeat: usize,
@@ -179,6 +182,10 @@ async fn main() -> anyhow::Result<()> {
                         flavor: cli.bm25_flavor.map(Into::into).unwrap_or_default(),
                         ..Default::default()
                     },
+                    ..Default::default()
+                },
+                multivec: MultivecConfig {
+                    enabled: cli.multivec,
                     ..Default::default()
                 },
                 repeat: cli.repeat,

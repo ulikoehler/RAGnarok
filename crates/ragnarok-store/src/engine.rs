@@ -5,7 +5,7 @@ use crate::vector::{
 };
 use crate::MetadataStore;
 use qdrant_client::qdrant::Filter;
-use ragnarok_core::config::{Bm25Flavor, QdrantConfig, RetrievalConfig};
+use ragnarok_core::config::{Bm25Flavor, MultivecConfig, QdrantConfig, RetrievalConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
     Chunk, ChunkId, DocumentId, DocumentRecord, EmbeddingOutput, Result, SearchHit, SearchRequest,
@@ -167,6 +167,7 @@ impl SearchEngine {
         dense_dim: usize,
         qdrant: &QdrantConfig,
         retrieval: RetrievalConfig,
+        multivec: MultivecConfig,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         // the store's dense dimension is model-bound — refuse to open a
@@ -213,6 +214,7 @@ impl SearchEngine {
             &qdrant.resolved_collection(),
             dense_dim,
             &retrieval.bm25,
+            &multivec,
         )
         .await?;
         // BM25 corpus stats must agree with the chunks table before any
@@ -952,6 +954,7 @@ mod tests {
             1024,
             &qdrant_config(&col),
             retrieval,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1045,6 +1048,7 @@ mod tests {
             Arc::new(HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
+            Default::default(),
             Default::default(),
         )
         .await
@@ -1617,6 +1621,7 @@ mod bm25_channel_tests {
             1024,
             &qdrant_config(&col),
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1715,6 +1720,7 @@ mod bm25_channel_tests {
             1024,
             &qdrant_config(&col),
             fulltext_retrieval(),
+            Default::default(),
         )
         .await
         .err()
@@ -1731,6 +1737,7 @@ mod bm25_channel_tests {
             Arc::new(ragnarok_inference::HashingEmbedder::default()),
             1024,
             &qdrant_config(&col),
+            Default::default(),
             Default::default(),
         )
         .await
@@ -1922,6 +1929,7 @@ mod bm25_refresh_tests {
             1024,
             &qdrant_config(&col),
             retrieval,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -2255,5 +2263,77 @@ mod bm25_refresh_tests {
         let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
         assert!(!outcome.applicable);
         assert_eq!(outcome.chunks_processed, 0);
+    }
+}
+
+#[cfg(test)]
+mod multivec_storage_tests {
+    use super::tests::{engine, index, qdrant_config};
+    use super::*;
+    use ragnarok_core::config::MultivecConfig;
+    use ragnarok_core::{chunk_id, SearchRequest};
+    use std::sync::Arc;
+
+    async fn engine_mv() -> (
+        tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
+        ragnarok_testsupport::QdrantTestCollection,
+        Arc<SearchEngine>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_mv")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_mv");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            RetrievalConfig::default(),
+            MultivecConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (dir, pg, col, e)
+    }
+
+    /// R2.4 write path: indexing a document with `[multivec] enabled`
+    /// lands the embedder's token rows on the chunk's qdrant point.
+    #[tokio::test]
+    async fn index_writes_colbert_rows() {
+        let (_t, _pg, _col, e) = engine_mv().await;
+        let doc = index(&e, "/mv.txt", "alpha beta gamma delta epsilon zeta").await;
+        let rows = e
+            .vectors
+            .colbert_rows_of(chunk_id(doc, 0))
+            .await
+            .expect("colbert rows missing on indexed chunk");
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r.len() == 128));
+    }
+
+    /// Same document through a multivec-disabled engine: the embedder
+    /// still produces rows (HashingEmbedder default) but the store
+    /// must not write them — zero footprint.
+    #[tokio::test]
+    async fn index_skips_colbert_when_disabled() {
+        let (_t, _pg, _col, e) = engine().await;
+        let doc = index(&e, "/mv-off.txt", "alpha beta gamma delta epsilon zeta").await;
+        assert!(e.vectors.colbert_rows_of(chunk_id(doc, 0)).await.is_none());
+        // dense search still works
+        let hits = e
+            .search(&SearchRequest::new("alpha".to_string()))
+            .await
+            .unwrap();
+        assert!(hits.iter().any(|h| h.path == "/mv-off.txt"));
     }
 }

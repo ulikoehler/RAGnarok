@@ -8,7 +8,7 @@ use crate::score;
 use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use ragnarok_core::config::RetrievalConfig;
+use ragnarok_core::config::{MultivecConfig, RetrievalConfig};
 use ragnarok_core::ResourceConfig;
 use ragnarok_core::{CrawlerConfig, QdrantConfig, SearchHit, Source, SourceConfig};
 use ragnarok_crawler::IngestPipeline;
@@ -31,6 +31,8 @@ pub struct InprocessRun {
     /// sparse BM25 + uniform channel weights. `--bm25-flavor` and
     /// `[search]` weight overrides cover the A/B surface (R1.3/R1.4).
     pub retrieval: RetrievalConfig,
+    /// `[multivec]` config for the throwaway engine (R2.4+ A/B runs).
+    pub multivec: MultivecConfig,
     /// Total query passes. Pass 0 always scores every golden query
     /// (sequential); passes 1..repeat are latency-only timed loops
     /// (R1.6 fusion spike).
@@ -127,6 +129,7 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
         dense_dim,
         &qcfg,
         opts.retrieval.clone(),
+        opts.multivec.clone(),
     )
     .await?;
 

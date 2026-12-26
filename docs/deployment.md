@@ -160,7 +160,8 @@ philosophy as the rerank stage).
 
 ```toml
 [multivec]
-enabled = false          # default: off — opt-in until R2.4/R2.5 land storage+rescore
+enabled = false          # default: off — storage landed (R2.4),
+                         # query-side rescore still pending (R2.5)
 selection = "uniform"    # first | uniform | attention (R2.3)
 row_budget = 64          # rows kept per document after selection (>= 8,
                          # must be <= inference.max_colbert_tokens)
@@ -186,8 +187,22 @@ selection draws from (default 512).
 `enabled = true` + `inference.backend = "remote"` is **refused at
 boot**: remote embedding APIs return dense vectors only, so token
 rows cannot be produced. Dense+BM25 hybrid retrieval is unaffected
-either way. Token rows are not yet stored or scored — that lands in
-R2.4/R2.5 (see `docs/redesign/spikes/R2.1-multivec-platform.md`).
+either way.
+
+With `enabled = true` the store adds a named `colbert` multivector to
+the chunks collection (128d rows, `Dot` distance, `max_sim`
+comparator, turbo4 on-disk, `m=0`/`memory=Cold` per the R2.1 spike)
+and writes the selected rows on every chunk upsert; collections
+created before the flag existed get the vector added at boot
+(idempotent, same pattern as the R1.2 sparse vector). Chunks with no
+rows (whitespace text, remote backend) simply carry no `colbert`
+vector — verified to score zero rather than error in max_sim
+queries. Measured cost at 64 rows/chunk: ~4.5 KB/chunk steady-state
+segment storage (turbo4 ≈ 64 B/row + overhead, within ~11% of the
+R2.1 prediction) and ~1.4 ms/chunk extra on the vector upsert path
+(payload-bound; embedding dominates end-to-end ingest). Query-side
+MaxSim rescore is not wired yet — that is R2.5 (see
+`docs/redesign/spikes/R2.1-multivec-platform.md`).
 
 ## Boot validation
 

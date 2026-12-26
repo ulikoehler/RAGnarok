@@ -22,16 +22,18 @@
 
 use qdrant_client::qdrant::{
     payload_index_params, quantization_config, r#match::MatchValue, vector_output, vectors_config,
-    vectors_output, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-    CreateVectorNameRequestBuilder, Distance, FieldType, Filter, GetPointsBuilder,
-    HnswConfigDiffBuilder, PointId, PointStruct, PointVectors, Query, QueryPointsBuilder,
-    ScalarQuantizationBuilder, SparseVectorConfig, SparseVectorCreationConfigBuilder,
-    SparseVectorParams, TextIndexParamsBuilder, TextQueryBuilder, TokenizerType,
-    UpdatePointVectorsBuilder, UpsertPointsBuilder, Vector, VectorParamsBuilder, Vectors,
-    VectorsConfigBuilder,
+    vectors_config_diff, vectors_output, Condition, CreateCollectionBuilder,
+    CreateFieldIndexCollectionBuilder, CreateVectorNameRequestBuilder, Datatype,
+    DenseVectorCreationConfigBuilder, Distance, FieldType, Filter, GetPointsBuilder,
+    HnswConfigDiffBuilder, Memory, MultiDenseVector, MultiVectorComparator, MultiVectorConfig,
+    PointId, PointStruct, PointVectors, Query, QueryPointsBuilder, ScalarQuantizationBuilder,
+    SparseVectorConfig, SparseVectorCreationConfigBuilder, SparseVectorParams,
+    TextIndexParamsBuilder, TextQueryBuilder, TokenizerType, UpdateCollectionBuilder,
+    UpdatePointVectorsBuilder, UpsertPointsBuilder, Vector, VectorParamsBuilder,
+    VectorParamsDiffBuilder, VectorParamsDiffMap, Vectors, VectorsConfigBuilder, VectorsConfigDiff,
 };
 use qdrant_client::{Qdrant, QdrantError};
-use ragnarok_core::config::{Bm25Config, Bm25Flavor};
+use ragnarok_core::config::{Bm25Config, Bm25Flavor, MultivecConfig};
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{ChunkId, EmbeddingOutput, Error, Result};
 use std::collections::HashMap;
@@ -39,6 +41,10 @@ use std::str::FromStr;
 
 /// Named-vector identifier inside the collection.
 const VEC_DENSE: &str = "dense";
+/// Named multivector carrying selected ColBERT token rows (R2.4) —
+/// turbo4-quantized, `max_sim` comparator, on-disk (`m=0`, `memory=Cold`)
+/// per the R2.1 spike's verified config vocabulary.
+const VEC_COLBERT: &str = "colbert";
 /// Named sparse vector carrying application-side BM25 weights (R1.2).
 /// Defined once in [`crate::bm25`]; re-exported here for the engine.
 pub(crate) use crate::bm25::VEC_BM25;
@@ -237,6 +243,10 @@ pub struct VectorEngine {
     /// BM25 flavor + params — selects which lexical index is ensured at
     /// open and how [`bm25_search`](Self::bm25_search) dispatches.
     bm25: Bm25Config,
+    /// `[multivec]` settings — `enabled` adds the `colbert` named
+    /// multivector to the schema and the write path (R2.4); selection
+    /// already happened embedder-side, the store only persists rows.
+    multivec: MultivecConfig,
 }
 
 impl VectorEngine {
@@ -253,6 +263,7 @@ impl VectorEngine {
         collection: &str,
         dense_dim: usize,
         bm25: &Bm25Config,
+        multivec: &MultivecConfig,
     ) -> Result<Self> {
         let client = Qdrant::from_url(url).build().map_err(|e| {
             Error::VectorStore(format!(
@@ -266,6 +277,7 @@ impl VectorEngine {
             client,
             collection: collection.to_string(),
             bm25: bm25.clone(),
+            multivec: multivec.clone(),
         };
         if !engine
             .client
@@ -279,6 +291,7 @@ impl VectorEngine {
         }
         engine.ensure_doc_id_index().await?;
         engine.ensure_bm25_sparse().await?;
+        engine.ensure_multivec().await?;
         if bm25.flavor == Bm25Flavor::Fulltext {
             engine.ensure_text_index(&bm25.language).await?;
         }
@@ -291,8 +304,9 @@ impl VectorEngine {
         collection: &str,
         dense_dim: usize,
         bm25: &Bm25Config,
+        multivec: &MultivecConfig,
     ) -> Result<Self> {
-        Self::open(url, collection, dense_dim, bm25).await
+        Self::open(url, collection, dense_dim, bm25, multivec).await
     }
 
     /// Connect for READ-ONLY inspection (`storage-report`): builds the
@@ -311,6 +325,7 @@ impl VectorEngine {
             client,
             collection: collection.to_string(),
             bm25: Bm25Config::default(),
+            multivec: MultivecConfig::default(),
         })
     }
 
@@ -364,6 +379,21 @@ impl VectorEngine {
         self.client.health_check().await.is_ok()
     }
 
+    /// Named-vector params for the `colbert` multivector (R2.4) — the
+    /// R2.1 spike's verified shape: 128d rows, `Dot` distance (rows are
+    /// L2-normalized so dot == cosine), `max_sim` comparator, turbo4
+    /// on-disk storage, no HNSW graph (`m=0` — exact scan while
+    /// multivec is rescore-only), `memory=Cold`.
+    fn colbert_vector_params() -> VectorParamsBuilder {
+        VectorParamsBuilder::new(ragnarok_inference::COLBERT_DIM as u64, Distance::Dot)
+            .datatype(Datatype::Turbo4)
+            .multivector_config(MultiVectorConfig {
+                comparator: MultiVectorComparator::MaxSim as i32,
+            })
+            .hnsw_config(HnswConfigDiffBuilder::default().m(0))
+            .memory(Memory::Cold)
+    }
+
     async fn create_collection(&self, dense_dim: usize) -> Result<()> {
         let mut vectors = VectorsConfigBuilder::default();
         vectors.add_named_vector_params(
@@ -384,6 +414,9 @@ impl VectorEngine {
                         .into(),
                 )),
         );
+        if self.multivec.enabled {
+            vectors.add_named_vector_params(VEC_COLBERT, Self::colbert_vector_params());
+        }
         self.client
             .create_collection(
                 CreateCollectionBuilder::new(&self.collection)
@@ -427,6 +460,81 @@ impl VectorEngine {
                     SparseVectorCreationConfigBuilder::new(),
                 )
                 .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    /// Multivec upgrade path (R2.4): collections created before the
+    /// `colbert` vector existed get it added via `create_vector_name`
+    /// (immutable props: size/distance/comparator/datatype) followed by
+    /// an `update_collection` params diff for the mutable ones
+    /// (`hnsw m=0`, `memory=Cold`) — `create_vector_name`'s creation
+    /// config carries no index/memory fields. Points written before
+    /// the vector existed simply carry no `colbert` rows until
+    /// reindexed; missing multivec on a point scores zero in rescore
+    /// (verified in tests).
+    async fn ensure_multivec(&self) -> Result<()> {
+        if !self.multivec.enabled {
+            return Ok(());
+        }
+        let info = self
+            .client
+            .collection_info(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+            .result
+            .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
+        let has_colbert = info
+            .config
+            .and_then(|c| c.params)
+            .and_then(|p| p.vectors_config)
+            .and_then(|v| v.config)
+            .map(|c| match c {
+                vectors_config::Config::ParamsMap(map) => map.map.contains_key(VEC_COLBERT),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if has_colbert {
+            return Ok(());
+        }
+        self.client
+            .create_vector_name(
+                CreateVectorNameRequestBuilder::new(
+                    self.collection.as_str(),
+                    VEC_COLBERT,
+                    DenseVectorCreationConfigBuilder::new(
+                        ragnarok_inference::COLBERT_DIM as u64,
+                        Distance::Dot,
+                    )
+                    .multivector_config(MultiVectorConfig {
+                        comparator: MultiVectorComparator::MaxSim as i32,
+                    })
+                    .datatype(Datatype::Turbo4),
+                )
+                .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        // mutable params the creation config cannot carry
+        let mut map = HashMap::new();
+        map.insert(
+            VEC_COLBERT.to_string(),
+            VectorParamsDiffBuilder::default()
+                .hnsw_config(HnswConfigDiffBuilder::default().m(0))
+                .memory(Memory::Cold)
+                .build(),
+        );
+        self.client
+            .update_collection(
+                UpdateCollectionBuilder::new(self.collection.as_str()).vectors_config(
+                    VectorsConfigDiff {
+                        config: Some(vectors_config_diff::Config::ParamsMap(
+                            VectorParamsDiffMap { map },
+                        )),
+                    },
+                ),
             )
             .await
             .map_err(qdrant_err)?;
@@ -532,16 +640,14 @@ impl VectorEngine {
     /// Insert or replace the dense vector of one chunk. `doc_id` goes
     /// into the point payload so scoped searches can push a `match_any`
     /// filter into the traversal. The signature still receives the full
-    /// [`EmbeddingOutput`] during the transition — only `.dense` is
-    /// stored.
-    // TODO(R2): store the multivector representation once epic R2 lands.
+    /// [`EmbeddingOutput`] — `.dense` always, `.tokens` rows when
+    /// `[multivec] enabled` (R2.4).
     pub async fn upsert(&self, id: ChunkId, doc_id: &str, triple: &EmbeddingOutput) -> Result<()> {
         self.upsert_batch(&[(id, doc_id, triple)]).await
     }
 
     /// Batched [`upsert`](Self::upsert) — one `upsert_points` call per
     /// invocation (chunked server-side for large docs).
-    // TODO(R2): store the multivector representation once epic R2 lands.
     pub async fn upsert_batch(&self, items: &[(ChunkId, &str, &EmbeddingOutput)]) -> Result<()> {
         let owned: Vec<ChunkVector<'_>> = items
             .iter()
@@ -571,6 +677,25 @@ impl VectorEngine {
                 named.insert(VEC_DENSE.to_string(), item.triple.dense.as_slice().into());
                 if !item.bm25.is_empty() {
                     named.insert(VEC_BM25.to_string(), item.bm25.into());
+                }
+                // R2.4: selected token rows ride the point as the
+                // `colbert` multivector. Empty row sets (whitespace
+                // chunks, multivec disabled, remote backend) omit the
+                // vector — the point keeps dense+bm25 and simply has
+                // no late-interaction representation.
+                if self.multivec.enabled {
+                    if let Some(rows) = item
+                        .triple
+                        .tokens
+                        .as_ref()
+                        .map(|t| &t.rows)
+                        .filter(|r| !r.is_empty())
+                    {
+                        named.insert(
+                            VEC_COLBERT.to_string(),
+                            MultiDenseVector::from(rows.clone()).into(),
+                        );
+                    }
                 }
                 let mut payload = serde_json::Map::new();
                 payload.insert(PAYLOAD_DOC_ID.into(), (*item.doc_id).into());
@@ -663,6 +788,41 @@ impl VectorEngine {
         Ok(out)
     }
 
+    /// Test-only read-back of a point's `colbert` rows (R2.4 tests).
+    #[cfg(test)]
+    pub(crate) async fn colbert_rows_of(&self, id: ChunkId) -> Option<Vec<Vec<f32>>> {
+        let resp = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(self.collection.as_str(), vec![point_id(id)])
+                    .with_vectors(true)
+                    .with_payload(false),
+            )
+            .await
+            .ok()?;
+        resp.result
+            .into_iter()
+            .next()
+            .and_then(|r| r.vectors)
+            .and_then(|v| v.vectors_options)
+            .and_then(|o| match o {
+                vectors_output::VectorsOptions::Vectors(named) => {
+                    named.vectors.get(VEC_COLBERT).cloned()
+                }
+                _ => None,
+            })
+            .and_then(|v| v.vector)
+            .and_then(|o| match o {
+                vector_output::Vector::MultiDense(m) => Some(
+                    m.vectors
+                        .into_iter()
+                        .map(|d| d.data)
+                        .collect::<Vec<Vec<f32>>>(),
+                ),
+                _ => None,
+            })
+    }
+
     /// Delete one chunk's point.
     pub async fn remove(&self, id: ChunkId) -> Result<()> {
         self.remove_many(&[id]).await
@@ -682,6 +842,12 @@ impl VectorEngine {
             .await
             .map_err(qdrant_err)?;
         Ok(())
+    }
+
+    /// Whether the `colbert` multivector channel is enabled (R2.4) —
+    /// query-side rescore (R2.5) gates on this.
+    pub fn multivec_enabled(&self) -> bool {
+        self.multivec.enabled
     }
 
     /// Top-k nearest neighbours on the dense vector, optionally
@@ -973,9 +1139,15 @@ mod tests {
     async fn engine(prefix: &str) -> (ragnarok_testsupport::QdrantTestCollection, VectorEngine) {
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve(prefix);
-        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
-            .await
-            .unwrap();
+        let e = VectorEngine::open(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         (col, e)
     }
 
@@ -999,9 +1171,15 @@ mod tests {
         let col = q.reserve("vec_persist");
         let a = ChunkId::new();
         {
-            let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
-                .await
-                .unwrap();
+            let e = VectorEngine::open(
+                q.grpc_url(),
+                col.name(),
+                1024,
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
             e.upsert(a, "doc-a", &triple(1.0)).await.unwrap();
             e.upsert(ChunkId::new(), "doc-b", &triple(2.0))
                 .await
@@ -1009,9 +1187,15 @@ mod tests {
             e.snapshot().await.unwrap();
         }
         // reopen against the same server collection — no rebuild needed
-        let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
-            .await
-            .unwrap();
+        let e = VectorEngine::open(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(e.len().await, 2);
         e.remove(a).await.unwrap();
         assert_eq!(e.len().await, 1);
@@ -1072,5 +1256,240 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, a);
         assert_eq!(got[0].1, t.dense);
+    }
+    // ---- R2.4: colbert multivector storage --------------------------------
+
+    fn multivec_on() -> MultivecConfig {
+        MultivecConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    async fn engine_mv(prefix: &str) -> (ragnarok_testsupport::QdrantTestCollection, VectorEngine) {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve(prefix);
+        let e = VectorEngine::open(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            &Default::default(),
+            &multivec_on(),
+        )
+        .await
+        .unwrap();
+        (col, e)
+    }
+
+    /// Read back the `colbert` multivector of one point as dense rows.
+    async fn colbert_rows(e: &VectorEngine, id: ChunkId) -> Option<Vec<Vec<f32>>> {
+        e.colbert_rows_of(id).await
+    }
+
+    #[tokio::test]
+    async fn multivec_roundtrip() {
+        let (_col, e) = engine_mv("vec_mv_rt").await;
+        let a = ChunkId::new();
+        let t = triple(4.0);
+        let expected = t.tokens.as_ref().unwrap().rows.clone();
+        e.upsert(a, "doc-a", &t).await.unwrap();
+
+        let rows = colbert_rows(&e, a).await.expect("colbert vector missing");
+        assert_eq!(rows.len(), expected.len());
+        for (got, want) in rows.iter().zip(expected.iter()) {
+            assert_eq!(got.len(), 128);
+            // turbo4 is a 4-bit quantization — rows round-trip
+            // approximately, not bit-exact
+            let dot: f32 = got.iter().zip(want.iter()).map(|(x, y)| x * y).sum();
+            let gn: f32 = got.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let wn: f32 = want.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(
+                dot / (gn * wn) > 0.98,
+                "quantized row diverged: cos={}",
+                dot / (gn * wn)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multivec_disabled_by_default() {
+        let (_col, e) = engine("vec_mv_off").await;
+        let a = ChunkId::new();
+        e.upsert(a, "doc-a", &triple(1.0)).await.unwrap();
+        assert!(colbert_rows(&e, a).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn multivec_empty_rows_omitted() {
+        let (_col, e) = engine_mv("vec_mv_empty").await;
+        let a = ChunkId::new();
+        let b = ChunkId::new();
+        let mut no_tokens = triple(2.0);
+        no_tokens.tokens = None;
+        let mut empty = triple(3.0);
+        empty.tokens = Some(ragnarok_core::TokenEmbeddings { rows: vec![] });
+        e.upsert(a, "doc-a", &no_tokens).await.unwrap();
+        e.upsert(b, "doc-b", &empty).await.unwrap();
+        assert!(colbert_rows(&e, a).await.is_none());
+        assert!(colbert_rows(&e, b).await.is_none());
+        // dense still round-trips — the point is not malformed
+        let hits = e.dense_search(&no_tokens.dense, 5, None).await.unwrap();
+        assert!(hits.iter().any(|h| h.id == a));
+
+        // query-side tolerance: a max_sim query on `colbert` must not
+        // fail on points lacking the vector — they score 0 / drop out
+        // of the top-k rather than erroring (R2.5 relies on this).
+        let c = ChunkId::new();
+        let with_rows = triple(5.0);
+        let qrows = with_rows.tokens.as_ref().unwrap().rows.clone();
+        e.upsert(c, "doc-c", &with_rows).await.unwrap();
+        let resp = e
+            .client
+            .query(
+                QueryPointsBuilder::new(e.collection.as_str())
+                    .query(Query::new_nearest(qrows))
+                    .using(VEC_COLBERT)
+                    .limit(10)
+                    .with_payload(false),
+            )
+            .await
+            .unwrap();
+        let scored: Vec<(ChunkId, f32)> = resp
+            .result
+            .iter()
+            .filter_map(|p| p.id.as_ref().and_then(chunk_id).map(|id| (id, p.score)))
+            .collect();
+        assert!(scored.iter().any(|(id, s)| *id == c && *s > 0.0));
+        assert!(scored
+            .iter()
+            .all(|(id, s)| !(*id == a || *id == b) || *s <= 0.0));
+    }
+
+    #[tokio::test]
+    async fn multivec_delete_removes_rows() {
+        let (_col, e) = engine_mv("vec_mv_del").await;
+        let a = ChunkId::new();
+        let b = ChunkId::new();
+        e.upsert(a, "doc-a", &triple(1.0)).await.unwrap();
+        e.upsert(b, "doc-b", &triple(2.0)).await.unwrap();
+        assert!(colbert_rows(&e, a).await.is_some());
+        e.remove(a).await.unwrap();
+        assert_eq!(e.len().await, 1);
+        assert!(colbert_rows(&e, a).await.is_none());
+        assert!(colbert_rows(&e, b).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn multivec_upgrade_adds_vector() {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("vec_mv_upg");
+        {
+            // collection created BEFORE multivec was enabled
+            let e = VectorEngine::open(
+                q.grpc_url(),
+                col.name(),
+                1024,
+                &Default::default(),
+                &MultivecConfig::default(),
+            )
+            .await
+            .unwrap();
+            e.upsert(ChunkId::new(), "doc-old", &triple(1.0))
+                .await
+                .unwrap();
+        }
+        // reopen with multivec on — ensure_multivec must add the vector
+        let e = VectorEngine::open(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            &Default::default(),
+            &multivec_on(),
+        )
+        .await
+        .unwrap();
+        let a = ChunkId::new();
+        e.upsert(a, "doc-new", &triple(2.0)).await.unwrap();
+        let rows = colbert_rows(&e, a)
+            .await
+            .expect("colbert vector missing after upgrade");
+        assert_eq!(rows.len(), 1);
+    }
+    /// R2.4 measurement harness (ignored in CI): upserts `N` chunks
+    /// with and without the colbert multivector against whatever
+    /// qdrant testsupport resolves (set RAGNAROK_TEST_QDRANT_URL /
+    /// _GRPC_URL to point at a persistent instance for `du` ground
+    /// truth). Prints ingest timings; disk numbers come from the
+    /// qdrant storage dir afterwards.
+    #[tokio::test]
+    #[ignore = "measurement harness — run explicitly"]
+    async fn bench_multivec_storage() {
+        const N: usize = 2000;
+        const ROWS: usize = 64;
+
+        fn fixture(seed: f32, rows: usize) -> EmbeddingOutput {
+            let mut dense = vec![0.0f32; 1024];
+            for (i, d) in dense.iter_mut().enumerate() {
+                *d = ((i as f32 * 0.37) + seed).sin();
+            }
+            let n: f32 = dense.iter().map(|x| x * x).sum::<f32>().sqrt();
+            dense.iter_mut().for_each(|x| *x /= n);
+            let token_rows = (0..rows)
+                .map(|r| {
+                    let mut row = vec![0.0f32; 128];
+                    for (j, v) in row.iter_mut().enumerate() {
+                        *v = ((j as f32 * 0.13) + seed + r as f32 * 0.01).sin();
+                    }
+                    let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    row.iter_mut().for_each(|x| *x /= n);
+                    row
+                })
+                .collect();
+            EmbeddingOutput {
+                dense,
+                tokens: Some(ragnarok_core::TokenEmbeddings { rows: token_rows }),
+            }
+        }
+
+        for enabled in [false, true] {
+            let q = ragnarok_testsupport::qdrant().await;
+            let col = q.reserve(if enabled {
+                "bench_mv_on"
+            } else {
+                "bench_mv_off"
+            });
+            let cfg = MultivecConfig {
+                enabled,
+                ..Default::default()
+            };
+            let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default(), &cfg)
+                .await
+                .unwrap();
+            let items: Vec<(ChunkId, String, EmbeddingOutput)> = (0..N)
+                .map(|i| {
+                    (
+                        ChunkId::new(),
+                        format!("doc-{}", i % 100),
+                        fixture(i as f32, ROWS),
+                    )
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            for chunk in items.chunks(100) {
+                let refs: Vec<(ChunkId, &str, &EmbeddingOutput)> = chunk
+                    .iter()
+                    .map(|(id, d, t)| (*id, d.as_str(), t))
+                    .collect();
+                e.upsert_batch(&refs).await.unwrap();
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "multivec={enabled}: {N} chunks x {ROWS} rows upserted in {elapsed:?}                  ({:.0} chunks/s, {:.1} MB payload)",
+                N as f64 / elapsed.as_secs_f64(),
+                (N * (1024 * 4 + ROWS * 128 * 4)) as f64 / 1e6,
+            );
+            // keep the collection for post-hoc `du` measurement
+            std::mem::forget(col);
+        }
     }
 }

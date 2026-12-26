@@ -34,6 +34,7 @@ async fn inprocess_eval_on_ci_corpus() {
         label: "test-ci".into(),
         tuning: SearchTuning::default(),
         retrieval: Default::default(),
+        multivec: Default::default(),
         repeat: 1,
         concurrency: 1,
     })

@@ -89,6 +89,7 @@ mod tests {
             1024,
             &qcfg,
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();

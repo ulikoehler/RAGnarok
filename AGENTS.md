@@ -73,8 +73,9 @@ metadata; serves a REST
   embeddings on-device.
 - `crates/ragnarok-store` — `VectorEngine` over a **Qdrant server**
   (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
-  quant pinned, `doc_id` keyword payload index; dense-only bridge —
-  colbert multivector returns in R2) +
+  quant pinned, `doc_id` keyword payload index; `colbert` 128d
+  multivector — turbo4/max_sim/m=0/cold — written when
+  `[multivec] enabled` (R2.4); query-side rescore lands in R2.5) +
   `MetadataDb` (postgres — the only metadata backend since S9) +
   `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2).
   BM25 lexical channel (R1.2, ADR-1 flavor `sparse`): app-side BM25 —
@@ -474,9 +475,11 @@ with tickets #1–#48. **Done:** epic S (postgres+qdrant storage),
 R0 (measurement harness), R1 (BM25 hybrid — sparse+fulltext flavors,
 weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
 R1-bm25-hybrid.md`). **In progress:** R2 configurable multitoken
-representation — embedder contract v2 is `EmbeddingOutput{dense,
-tokens: Option<TokenEmbeddings>}` gated by `[multivec] enabled`
-(default off; remote backend + enabled is refused at boot).
+representation — embedder contract v2 `EmbeddingOutput{dense,
+tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
+`colbert` multivec storage at turbo4/max_sim (R2.4) all gated by
+`[multivec] enabled` (default off; remote backend + enabled is
+refused at boot); query-side MaxSim rescore remains (R2.5).
 Ratified
 decisions in `docs/redesign/PG0-storage-architecture-decision.md`
 (owner locked: compose-first deployment, qdrant server, user-selectable

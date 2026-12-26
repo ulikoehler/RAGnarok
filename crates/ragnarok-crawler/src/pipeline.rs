@@ -1127,10 +1127,17 @@ mod tests {
         };
         std::mem::forget(col);
         let embedder = Arc::new(HashingEmbedder::default());
-        let engine =
-            SearchEngine::open(dir, meta, embedder.clone(), 1024, &qcfg, Default::default())
-                .await
-                .unwrap();
+        let engine = SearchEngine::open(
+            dir,
+            meta,
+            embedder.clone(),
+            1024,
+            &qcfg,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp.clone());
         let (tx, _rx) = broadcast::channel(16);
