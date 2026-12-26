@@ -1,0 +1,220 @@
+//! R3.3 measurement: embedding-input reduction from cross-document
+//! quote dedup over the ci-profile mail corpus. Simulates the registry
+//! in memory (first writer wins, like `dedup_paragraphs`) and ingests
+//! parents-first via the R3.1 threading headers — the realistic case.
+//!
+//! Metrics are at CHUNK level (what the embedder actually sees). The
+//! masked `embed_text` is byte-length-preserving (deduped spans become
+//! spaces so the chunker can slice at identical offsets), so the honest
+//! unit is the whitespace-token estimate [`token_count`] — embedding
+//! cost and ColBERT row budgets scale with tokens, not bytes.
+//! `embed_tokens` = sum over chunks of `token_count(embed_source())`;
+//! fully-deduped chunks (`embed_source() == None`) contribute zero —
+//! no dense/sparse/colbert vectors at all.
+
+use ragnarok_core::config::EmailDedupConfig;
+use ragnarok_core::{DocumentId, ParsedDocument};
+use ragnarok_corpusgen::{generate, CorpusConfig, Profile};
+use ragnarok_crawler::chunker::{chunk_document, token_count, ChunkerConfig};
+use ragnarok_crawler::dedup;
+use ragnarok_crawler::parsers::{EmailParser, Parser};
+use ragnarok_crawler::preprocess;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn mail_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Default)]
+struct Totals {
+    docs: usize,
+    chunks: usize,
+    text_tokens: usize,
+    embed_tokens: usize,
+    fully_deduped_chunks: usize,
+    paragraphs: usize,
+    deduped_paragraphs: usize,
+    claims: usize,
+    unique_hashes: usize,
+}
+
+/// Run the dedup plan + chunker over every mail doc in `order`,
+/// merging claims into `registry` exactly like the pg registry
+/// (INSERT ... ON CONFLICT DO NOTHING — first writer wins).
+fn measure(
+    parsed: &[(String, ParsedDocument)],
+    order: &[usize],
+    cfg: &EmailDedupConfig,
+    chunker: &ChunkerConfig,
+) -> Totals {
+    let mut registry: HashMap<String, String> = HashMap::new();
+    let mut t = Totals::default();
+    for &i in order {
+        let (path, doc) = &parsed[i];
+        let mut doc = doc.clone();
+        for b in &mut doc.blocks {
+            b.text = preprocess::clean(&b.text);
+        }
+        let plan = if cfg.enabled {
+            dedup::apply(&mut doc.blocks, &registry, path, cfg)
+        } else {
+            dedup::DedupPlan::default()
+        };
+        t.paragraphs += plan.paragraphs;
+        t.deduped_paragraphs += plan.deduped;
+        t.claims += plan.claims.len();
+        for h in &plan.claims {
+            registry.entry(h.clone()).or_insert_with(|| path.clone());
+        }
+        let chunks = chunk_document(DocumentId::new(), &doc, *chunker).unwrap();
+        t.docs += 1;
+        for c in &chunks {
+            t.chunks += 1;
+            t.text_tokens += token_count(&c.text);
+            match c.embed_source() {
+                Some(s) => t.embed_tokens += token_count(s),
+                None => t.fully_deduped_chunks += 1,
+            }
+        }
+    }
+    t.unique_hashes = registry.len();
+    t
+}
+
+#[test]
+fn dedup_embedding_token_reduction_ci_corpus() {
+    let dir = tempfile::tempdir().unwrap();
+    generate(&CorpusConfig {
+        profile: Profile::Ci,
+        seed: 0x52A0_3C0E,
+        out_dir: dir.path().to_path_buf(),
+    })
+    .unwrap();
+
+    let parser = EmailParser;
+    let mut docs: Vec<(String, ParsedDocument)> = Vec::new();
+    let mut by_msg_id: HashMap<String, usize> = HashMap::new();
+    for fp in mail_files(&dir.path().join("maildir")) {
+        let Ok(bytes) = std::fs::read(&fp) else {
+            continue;
+        };
+        let Ok(doc) = parser.parse(&fp, &bytes) else {
+            continue;
+        };
+        if doc.doc_type != ragnarok_core::DocType::Email {
+            continue;
+        }
+        if let Some(id) = doc.metadata.get("message_id") {
+            by_msg_id.insert(id.clone(), docs.len());
+        }
+        docs.push((
+            fp.strip_prefix(dir.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            doc,
+        ));
+    }
+    assert!(docs.len() >= 500, "ci corpus should have ≥500 emails");
+
+    // parents-first topological order via references/in-reply-to
+    let parent_of = |doc: &ParsedDocument| -> Option<usize> {
+        let ids = doc
+            .metadata
+            .get("references")
+            .or_else(|| doc.metadata.get("in_reply_to"))?;
+        let arr: Vec<String> = serde_json::from_str(ids).ok()?;
+        arr.last().and_then(|id| by_msg_id.get(id).copied())
+    };
+    let n = docs.len();
+    let mut state = vec![0u8; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    fn visit(
+        i: usize,
+        parent_of: &dyn Fn(&ParsedDocument) -> Option<usize>,
+        docs: &[(String, ParsedDocument)],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) {
+        if state[i] != 0 {
+            return;
+        }
+        state[i] = 1;
+        if let Some(p) = parent_of(&docs[i].1) {
+            if state[p] == 0 {
+                visit(p, parent_of, docs, state, order);
+            }
+        }
+        state[i] = 2;
+        order.push(i);
+    }
+    for i in 0..n {
+        visit(i, &parent_of, &docs, &mut state, &mut order);
+    }
+
+    let on = EmailDedupConfig::default();
+    let off = EmailDedupConfig {
+        enabled: false,
+        ..EmailDedupConfig::default()
+    };
+    let chunker = ChunkerConfig::default();
+
+    let a = measure(&docs, &order, &on, &chunker);
+    let b = measure(&docs, &order, &off, &chunker);
+
+    let pct = |num: usize, den: usize| {
+        if den == 0 {
+            0.0
+        } else {
+            100.0 * num as f64 / den as f64
+        }
+    };
+    eprintln!(
+        "R3.3 dedup measurement (ci corpus, {} emails, parents-first order):\n\
+         \x20 ON : {} chunks | {} text tokens → {} embed tokens ({:.1}% less) | \
+         {} fully-deduped chunks ({:.1}% of chunks → zero vector points) | \
+         {} paragraphs, {} deduped, {} registry claims\n\
+         \x20 OFF: {} chunks | {} embed tokens (identical chunking)\n\
+         \x20 registry size: {} unique hashes",
+        a.docs,
+        a.chunks,
+        a.text_tokens,
+        a.embed_tokens,
+        100.0 - pct(a.embed_tokens, a.text_tokens),
+        a.fully_deduped_chunks,
+        pct(a.fully_deduped_chunks, a.chunks),
+        a.paragraphs,
+        a.deduped_paragraphs,
+        a.claims,
+        b.chunks,
+        b.embed_tokens,
+        a.unique_hashes,
+    );
+
+    // disabled dedup embeds every chunk's full text — sanity
+    assert_eq!(
+        b.embed_tokens, b.text_tokens,
+        "disabled dedup must embed everything"
+    );
+    // dedup must actually fire on a threaded mail corpus
+    assert!(
+        a.deduped_paragraphs > 0 && a.embed_tokens < b.embed_tokens,
+        "dedup had no effect: on={} off={}",
+        a.embed_tokens,
+        b.embed_tokens
+    );
+}

@@ -450,6 +450,7 @@ impl SearchEngine {
         record: &DocumentRecord,
         chunks: &[Chunk],
         triples: &[EmbeddingOutput],
+        dedup: Option<&crate::pgmeta::DedupWrite>,
     ) -> Result<()> {
         if chunks.len() != triples.len() {
             return Err(ragnarok_core::Error::Internal(format!(
@@ -491,6 +492,20 @@ impl SearchEngine {
                 spike.remove_many(&stale_ids).await?;
             }
         }
+        // R3.3: chunks whose embed_source is None (fully deduplicated
+        // email paragraphs) keep their stored text but get NO vector
+        // points — drop any points a previous index left behind.
+        let deduped_ids: Vec<ChunkId> = chunks
+            .iter()
+            .filter(|c| c.embed_source().is_none())
+            .map(|c| c.id)
+            .collect();
+        if !deduped_ids.is_empty() {
+            vectors.remove_many(&deduped_ids).await?;
+            if let Some(spike) = &self.spike {
+                spike.remove_many(&deduped_ids).await?;
+            }
+        }
         // BM25 lexical vectors (R1.2/R1.3), selected by flavor:
         // * `sparse` — tokenise once, snapshot corpus stats for the term
         //   set, then bake `idf · tf_sat` weights (point-in-time IDF;
@@ -502,8 +517,12 @@ impl SearchEngine {
         //   duplicated into the point's `text` payload field and scored
         //   by qdrant's BM25 text index server-side.
         let sparse: Vec<Vec<(u32, f32)>> = if self.retrieval.bm25.flavor == Bm25Flavor::Sparse {
-            let tokenized: Vec<Vec<String>> =
-                chunks.iter().map(|c| bm25::tokenize(&c.text)).collect();
+            // embed_source: masked text under dedup — skipped
+            // paragraphs contribute no lexical terms either
+            let tokenized: Vec<Vec<String>> = chunks
+                .iter()
+                .map(|c| bm25::tokenize(c.embed_source().unwrap_or("")))
+                .collect();
             let mut terms: Vec<String> = tokenized
                 .iter()
                 .flatten()
@@ -521,23 +540,26 @@ impl SearchEngine {
             vec![Vec::new(); chunks.len()]
         };
         let fulltext = self.retrieval.bm25.flavor == Bm25Flavor::Fulltext;
+        // fully-deduped chunks (embed_source None) produce no vector
+        // points on any channel — dense, sparse, fulltext, colbert
         let items: Vec<ChunkVector<'_>> = chunks
             .iter()
             .zip(triples.iter())
             .zip(sparse.iter())
+            .filter(|((c, _), _)| c.embed_source().is_some())
             .map(|((c, t), bm)| ChunkVector {
                 id: c.id,
                 doc_id: doc_id.as_str(),
                 triple: t,
                 bm25: bm,
-                text: fulltext.then_some(c.text.as_str()),
+                text: fulltext.then(|| c.embed_source()).flatten(),
             })
             .collect();
         vectors.upsert_chunks(&items).await?;
         if let Some(spike) = &self.spike {
             let sitems: Vec<(ChunkId, &str, &str)> = chunks
                 .iter()
-                .map(|c| (c.id, doc_id.as_str(), c.text.as_str()))
+                .filter_map(|c| c.embed_source().map(|s| (c.id, doc_id.as_str(), s)))
                 .collect();
             spike.upsert(&sitems).await?;
         }
@@ -545,16 +567,26 @@ impl SearchEngine {
         // R2.6: persist per-chunk multivec row counts alongside the
         // chunk rows (same transaction) for the storage-report
         // distribution — `None` where no token rows were produced.
-        let colbert_rows: Vec<Option<u32>> = triples
+        let colbert_rows: Vec<Option<u32>> = chunks
             .iter()
-            .map(|t| {
+            .zip(triples.iter())
+            .map(|(c, t)| {
+                c.embed_source()?;
                 t.tokens
                     .as_ref()
                     .map(|te| te.rows.len().min(u32::MAX as usize) as u32)
             })
             .collect();
-        meta.replace_chunks_colbert(record.id, &chunks, &colbert_rows)
-            .await?;
+        match dedup {
+            Some(d) => {
+                meta.replace_chunks_dedup(record.id, &chunks, &colbert_rows, d)
+                    .await?
+            }
+            None => {
+                meta.replace_chunks_colbert(record.id, &chunks, &colbert_rows)
+                    .await?
+            }
+        }
         self.note_multivec_fingerprint().await;
         Ok(())
     }
@@ -1131,6 +1163,7 @@ mod tests {
             line_range: None,
             text: text.into(),
             token_count: text.split_whitespace().count(),
+            embed_text: None,
         }
     }
 
@@ -1151,7 +1184,9 @@ mod tests {
         };
         let chunks = vec![chunk(doc, 0, text)];
         let triples = e.embedder.embed_batch(&[text.to_string()]).await.unwrap();
-        e.index_document(&rec, &chunks, &triples).await.unwrap();
+        e.index_document(&rec, &chunks, &triples, None)
+            .await
+            .unwrap();
         doc
     }
 
@@ -1226,7 +1261,7 @@ mod tests {
             metadata: Default::default(),
         };
         let r = e
-            .index_document(&rec, &[chunk(doc, 0, "a")], &[]) // 1 chunk, 0 triples
+            .index_document(&rec, &[chunk(doc, 0, "a")], &[], None) // 1 chunk, 0 triples
             .await;
         assert!(r.is_err());
     }
@@ -2803,13 +2838,16 @@ mod multivec_storage_tests {
             line_range: None,
             text: text.into(),
             token_count: text.split_whitespace().count(),
+            embed_text: None,
         }];
         let triples = e
             .embedder
             .embed_batch_typed(&[(text.to_string(), Some(doc_type))])
             .await
             .unwrap();
-        e.index_document(&rec, &chunks, &triples).await.unwrap();
+        e.index_document(&rec, &chunks, &triples, None)
+            .await
+            .unwrap();
         doc
     }
 

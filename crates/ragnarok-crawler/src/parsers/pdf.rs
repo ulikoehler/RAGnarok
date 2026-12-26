@@ -544,6 +544,7 @@ fn make_line_block(page: u32, mut runs: Vec<TextRun>, _line_y: f32, mb: [f32; 4]
         bbox: Some(BoundingBox::new(nx0, ny0, nx1, ny1)),
         line_range: None,
         text,
+        embed_text: None,
     }
 }
 

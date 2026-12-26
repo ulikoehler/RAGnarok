@@ -80,6 +80,7 @@ fn parse_docx<R: Read + std::io::Seek>(
                 bbox: None,
                 line_range: None,
                 text,
+                embed_text: None,
             });
         }
     }
@@ -182,6 +183,7 @@ fn parse_xlsx<R: Read + std::io::Seek>(
                 bbox: None,
                 line_range: None,
                 text,
+                embed_text: None,
             });
         }
     }
@@ -224,6 +226,7 @@ fn parse_pptx<R: Read + std::io::Seek>(
                 bbox: None,
                 line_range: None,
                 text,
+                embed_text: None,
             });
         }
     }

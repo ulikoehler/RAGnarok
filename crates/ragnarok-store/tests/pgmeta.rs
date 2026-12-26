@@ -50,6 +50,7 @@ fn chunk(doc_id: ragnarok_core::DocumentId, idx: u32) -> Chunk {
         line_range: Some((idx * 10, idx * 10 + 9)),
         text: format!("chunk {idx} text"),
         token_count: 42,
+        embed_text: None,
     }
 }
 

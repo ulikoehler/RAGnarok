@@ -69,6 +69,8 @@ const TABLES: &[(&str, i64)] = &[
     ("chat_threads", 1),
     ("chat_tool_calls", 1),
     ("chunks", 1),
+    ("dedup_paragraphs", 0),
+    ("dedup_refs", 0),
     ("documents", 2),
     ("filters", 1),
     ("grants", 1),

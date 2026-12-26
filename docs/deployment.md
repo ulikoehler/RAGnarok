@@ -301,6 +301,44 @@ always exact).
 Boot prints one warn line with the per-dimension counts whenever
 `staleDocs > 0`; it never refuses for staleness (only `vector_dim` and
 `bm25_flavor` mismatches are boot-fatal).
+### Email quote dedup (`[crawler.email_dedup]`, R3.3)
+
+Email replies quote their parents; without dedup every reply
+re-embeds the same paragraphs. With dedup enabled (the default), the
+ingest pipeline segments each email body (`>`/`»`/Outlook/forward
+styles, EN+DE), normalizes each paragraph conservatively, and hashes
+it (`dedup_v1` sha-256). A quoted paragraph whose hash is already
+registered to a **different** document is masked out of the embedding
+input — the chunk text stays stored for display and context, but the
+chunk produces no vector points on any channel (dense, BM25 sparse,
+fulltext, ColBERT).
+
+The safety invariant: **only exact-duplicate normalized paragraphs are
+ever skipped** — unregistered ("orphan") content, the sender's own
+text, and anything the classifier is unsure about is always indexed.
+Registry claims/refs commit in the same transaction as the chunk rows,
+so a crash can't leave the registry claiming content that isn't
+indexed. On document deletion the doc's owned hashes are released
+(unregistered content is re-indexed by the orphan rule — the safe
+direction); refs other docs hold feed the R3.4 owner-deletion healing
+queue.
+
+```toml
+[crawler.email_dedup]
+enabled = true          # false reproduces pre-R3 indexing exactly
+min_quote_depth = 1     # dedup applies to quotes at this depth and
+                        # deeper; signature/list-footer boilerplate
+                        # (depth 0) is always eligible
+max_paragraph_chars = 0 # quoted paragraphs longer than this bypass
+                        # dedup entirely; 0 = no cap
+```
+
+Per-document stats (`dedup.paragraphs`/`dedup.deduped`/
+`dedup.bytes_saved`) ride `documents.metadata`. Scope: `DocType::Email`
+only — `#att:` attachment children and all other doc types are
+untouched. Reindexing a document re-embeds its own registered content
+(ownership is sticky per doc), and registry rows for content a doc no
+longer embeds are released on reindex.
 
 ## Boot validation
 

@@ -173,6 +173,7 @@ fn push_body(doc: &mut ParsedDocument, body: &str, kind: &str) {
         bbox: None,
         line_range: None,
         text: body.to_string(),
+        embed_text: None,
     });
 }
 

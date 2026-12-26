@@ -100,6 +100,7 @@ impl Parser for TabularParser {
                     bbox: None,
                     line_range: Some((i as u32, i as u32)),
                     text: block,
+                    embed_text: None,
                 });
             }
             return Ok(doc);
@@ -131,6 +132,7 @@ impl Parser for TabularParser {
                 bbox: None,
                 line_range: Some(((i + 1) as u32, (i + 1) as u32)),
                 text: block,
+                embed_text: None,
             });
         }
         Ok(doc)

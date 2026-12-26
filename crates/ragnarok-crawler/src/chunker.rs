@@ -39,7 +39,7 @@ struct Unit<'a> {
 }
 
 /// Geometry + text of a chunk tail carried into the next chunk (overlap).
-type Tail = (u32, Option<BoundingBox>, Option<(u32, u32)>, String);
+type Tail = (u32, Option<BoundingBox>, Option<(u32, u32)>, String, String);
 
 /// Split a text at a token boundary, returning `(head, tail)` where head has
 /// exactly `n` tokens (or all of them if fewer exist).
@@ -102,6 +102,11 @@ pub fn chunk_document(
     let max_chars = cfg.max_tokens * CHARS_PER_APPROX_TOKEN;
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut cur_text = String::new();
+    // R3.3: masked embedding text accumulated in parallel — identical
+    // offsets because `TextBlock::embed_text` is same-length masked
+    // text. Only populated when a block carries `embed_text`.
+    let mut cur_embed = String::new();
+    let mut embed_active = false;
     let mut cur_tokens = 0usize;
     let mut cur_chars = 0usize;
     let mut cur_page = units[0].block.page;
@@ -111,6 +116,8 @@ pub fn chunk_document(
 
     let flush = |chunks: &mut Vec<Chunk>,
                  cur_text: &mut String,
+                 cur_embed: &mut String,
+                 embed_active: &mut bool,
                  cur_tokens: &mut usize,
                  cur_chars: &mut usize,
                  cur_page: &mut u32,
@@ -130,6 +137,7 @@ pub fn chunk_document(
             line_range: *cur_lines,
             text: cur_text.clone(),
             token_count: *cur_tokens,
+            embed_text: (*embed_active).then(|| cur_embed.clone()),
         });
         // compute overlap carry: trailing `overlap_tokens` of this chunk
         if overlap_tokens > 0 {
@@ -138,11 +146,25 @@ pub fn chunk_document(
             } else {
                 (String::new(), cur_text.clone())
             };
+            // embed-side overlap: trailing words of the masked text —
+            // sized independently since masked text has fewer words
+            let embed_tail = if *embed_active {
+                let et = token_count(cur_embed);
+                if et > overlap_tokens {
+                    split_at_tokens(cur_embed, et - overlap_tokens).1
+                } else {
+                    cur_embed.clone()
+                }
+            } else {
+                String::new()
+            };
             if !tail.is_empty() {
-                *last_tail = Some((*cur_page, *cur_bbox, *cur_lines, tail));
+                *last_tail = Some((*cur_page, *cur_bbox, *cur_lines, tail, embed_tail));
             }
         }
         cur_text.clear();
+        cur_embed.clear();
+        *embed_active = false;
         *cur_tokens = 0;
         *cur_chars = 0;
         *cur_bbox = None;
@@ -153,21 +175,25 @@ pub fn chunk_document(
     for unit in &units {
         // hard-split oversized blocks — bounded by whitespace tokens AND
         // chars so whitespace-poor text can't slip one giant chunk through
-        let mut segments: Vec<String> = Vec::new();
+        // (offset_in_block, piece) — offset lets the masked embed text
+        // be sliced at identical boundaries (R3.3)
+        let mut segments: Vec<(usize, String)> = Vec::new();
         let mut rest = unit.block.text.clone();
+        let mut base = 0usize;
         while token_count(&rest) > cfg.max_tokens || rest.len() > max_chars {
             let (head, tail) = split_block(&rest, cfg.max_tokens, max_chars);
             if head.is_empty() {
                 break;
             }
-            segments.push(head);
+            base += head.len();
+            segments.push((base - head.len(), head));
             rest = tail;
         }
         if !rest.trim().is_empty() {
-            segments.push(rest);
+            segments.push((base, rest));
         }
 
-        for seg in segments {
+        for (off, seg) in segments {
             let seg_tokens = token_count(&seg);
             // flush when minimally satisfied and adding would overflow,
             // when the hard cap is hit, or when the page changes
@@ -179,6 +205,8 @@ pub fn chunk_document(
                 flush(
                     &mut chunks,
                     &mut cur_text,
+                    &mut cur_embed,
+                    &mut embed_active,
                     &mut cur_tokens,
                     &mut cur_chars,
                     &mut cur_page,
@@ -188,7 +216,7 @@ pub fn chunk_document(
                     idx,
                 );
                 idx += 1;
-                if let Some((page, bbox, lines, text)) = last_tail.take() {
+                if let Some((page, bbox, lines, text, embed_tail)) = last_tail.take() {
                     // overlap is only carried WITHIN a page: a tail from the
                     // previous page would seed this chunk with the wrong
                     // page number and bounding box — chunks stay
@@ -199,6 +227,10 @@ pub fn chunk_document(
                         cur_lines = lines;
                         cur_tokens = token_count(&text);
                         cur_text = text;
+                        if embed_active || !embed_tail.trim().is_empty() {
+                            embed_active = true;
+                            cur_embed = embed_tail;
+                        }
                     }
                 }
             }
@@ -216,8 +248,18 @@ pub fn chunk_document(
                 };
                 cur_lines = merge_lines(cur_lines, unit.block.line_range);
                 cur_text.push_str("\n\n");
+                if embed_active {
+                    cur_embed.push_str("\n\n");
+                }
             }
             cur_text.push_str(&seg);
+            // masked embed piece at identical offsets (R3.3)
+            if let Some(e) = &unit.block.embed_text {
+                embed_active = true;
+                cur_embed.push_str(&e[off..off + seg.len()]);
+            } else if embed_active {
+                cur_embed.push_str(&seg);
+            }
             cur_tokens += seg_tokens;
             cur_chars = cur_text.len();
         }
@@ -225,6 +267,8 @@ pub fn chunk_document(
     flush(
         &mut chunks,
         &mut cur_text,
+        &mut cur_embed,
+        &mut embed_active,
         &mut cur_tokens,
         &mut cur_chars,
         &mut cur_page,
@@ -268,6 +312,7 @@ mod tests {
                 bbox: Some(BoundingBox::new(0.1, 0.1, 0.9, 0.2)),
                 line_range: None,
                 text,
+                embed_text: None,
             });
         }
         d

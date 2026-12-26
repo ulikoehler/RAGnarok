@@ -10,6 +10,7 @@
 //! * [`pipeline`] — orchestration: hash-dedupe → parse → chunk → embed → store
 
 pub mod chunker;
+pub mod dedup;
 pub mod imap;
 pub mod parsers;
 pub mod pipeline;

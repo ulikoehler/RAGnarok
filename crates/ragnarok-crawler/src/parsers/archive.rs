@@ -68,6 +68,7 @@ impl Parser for ArchiveParser {
             bbox: None,
             line_range: None,
             text: listing,
+            embed_text: None,
         });
         doc.metadata
             .insert("member_count".into(), zip.len().to_string());

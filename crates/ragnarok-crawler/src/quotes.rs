@@ -83,6 +83,11 @@ pub struct Paragraph {
     pub normalized: String,
     /// `dedup_v1` hex sha-256 of `normalized` — see [`para_hash`].
     pub hash: String,
+    /// `(start, end)` inclusive line indices into the SEGMENTED text
+    /// the paragraphs were built from (i.e. the email block's `text`).
+    /// R3.3 uses this to mask deduplicated paragraphs out of the
+    /// embedding input while keeping them in stored chunk text.
+    pub line_range: (u32, u32),
 }
 
 // ------------------------------------------------------------------
@@ -92,7 +97,7 @@ pub struct Paragraph {
 /// Quote-marker charset (design doc §R3.2): `>`, `»`, `│`, `|`, `}`.
 /// Each marker may be followed by one space/tab; markers repeat for
 /// depth. Leading whitespace before the first marker is allowed.
-fn strip_prefix(line: &str) -> (u8, &str) {
+pub(crate) fn strip_prefix(line: &str) -> (u8, &str) {
     let b = line.as_bytes();
     let mut i = 0;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
@@ -524,14 +529,21 @@ pub fn paragraphs(segments: &[Segment]) -> Vec<Paragraph> {
             SegmentKind::Signature | SegmentKind::ListFooter => (false, 0, true),
             _ => continue,
         };
+        // (first_pushed_line, last_pushed_line) within seg.text —
+        // absolute line = seg.line_range.0 + local index (R3.3 masking)
+        let base = seg.line_range.0 as usize;
+        let mut span: Option<(usize, usize)> = None;
         let mut lines: Vec<String> = Vec::new();
-        let flush = |lines: &mut Vec<String>, out: &mut Vec<Paragraph>| {
+        let flush = |lines: &mut Vec<String>,
+                     span: &mut Option<(usize, usize)>,
+                     out: &mut Vec<Paragraph>| {
             if lines.is_empty() {
                 return;
             }
             let raw = lines.join(" ");
             lines.clear();
             let normalized = normalize_para(&raw);
+            let Some((s, e)) = span.take() else { return };
             if normalized.is_empty() {
                 return;
             }
@@ -541,9 +553,10 @@ pub fn paragraphs(segments: &[Segment]) -> Vec<Paragraph> {
                 hash: para_hash(&normalized),
                 raw,
                 normalized,
+                line_range: ((s + base) as u32, (e + base) as u32),
             });
         };
-        for line in seg.text.lines() {
+        for (j, line) in seg.text.lines().enumerate() {
             // delimiter/marker lines are markers, not content
             if skip_delim
                 && (line.trim() == "--"
@@ -555,12 +568,17 @@ pub fn paragraphs(segments: &[Segment]) -> Vec<Paragraph> {
             // depth — normalization is depth-independent by design
             let (_, rest) = strip_prefix(line);
             if rest.trim().is_empty() {
-                flush(&mut lines, &mut out);
+                flush(&mut lines, &mut span, &mut out);
             } else {
+                if lines.is_empty() {
+                    span = Some((j, j));
+                } else if let Some((_, e)) = span.as_mut() {
+                    *e = j;
+                }
                 lines.push(rest.trim().to_string());
             }
         }
-        flush(&mut lines, &mut out);
+        flush(&mut lines, &mut span, &mut out);
     }
     out
 }

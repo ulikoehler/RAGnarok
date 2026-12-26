@@ -39,6 +39,7 @@ impl Parser for TextParser {
                         bbox: None,
                         line_range: Some((start, i as u32)),
                         text: buf.trim_end().to_string(),
+                        embed_text: None,
                     });
                     buf.clear();
                 }
@@ -56,6 +57,7 @@ impl Parser for TextParser {
                 bbox: None,
                 line_range: Some((start, text.lines().count() as u32)),
                 text: buf.trim_end().to_string(),
+                embed_text: None,
             });
         }
         doc.metadata

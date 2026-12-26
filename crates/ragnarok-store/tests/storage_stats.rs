@@ -47,6 +47,7 @@ fn chunk(doc_id: ragnarok_core::DocumentId, text: &str) -> ragnarok_core::Chunk 
         line_range: None,
         text: text.into(),
         token_count: 7,
+        embed_text: None,
     }
 }
 

@@ -30,6 +30,22 @@ pub struct MetadataDb {
     pg: Pg,
 }
 
+/// Registry writes for one document's email dedup plan (R3.3),
+/// committed inside `replace_chunks_inner`'s transaction so claims
+/// and refs can never diverge from the chunk rows they describe.
+#[derive(Debug, Default)]
+pub struct DedupWrite {
+    /// para_hash values this document embeds — claimed via
+    /// `INSERT ... ON CONFLICT DO NOTHING` (first owner wins; a lost
+    /// race just means both docs carry the content).
+    pub claims: Vec<String>,
+    /// para_hash values this document skipped — recorded in
+    /// `dedup_refs` for owner-deletion healing (R3.4).
+    pub refs: Vec<String>,
+    /// Hash-scheme tag stored on claimed rows (e.g. `dedup_v1`).
+    pub scheme: String,
+}
+
 fn pg_err(e: tokio_postgres::Error) -> Error {
     if let Some(db) = e.as_db_error() {
         return Error::Metadata(format!(
@@ -197,6 +213,7 @@ fn row_to_chunk(r: &Row) -> Result<Chunk> {
         },
         text: col(&r, 9)?,
         token_count: col::<i32, _>(&r, 11)? as usize,
+        embed_text: None,
     })
 }
 
@@ -558,6 +575,20 @@ impl MetadataDb {
         tx.execute("DELETE FROM documents WHERE id=$1", &[&id_s])
             .await
             .map_err(pg_err)?;
+        // R3.3 dedup registry: this doc's skip-records die with it, and
+        // hashes it owned become unregistered — the safe direction,
+        // since unregistered content is always re-indexed (orphan
+        // rule) rather than silently lost. Refs other docs hold to
+        // those hashes stay for R3.4 healing.
+        tx.execute("DELETE FROM dedup_refs WHERE doc_id=$1", &[&id_s])
+            .await
+            .map_err(pg_err)?;
+        tx.execute(
+            "DELETE FROM dedup_paragraphs WHERE owner_doc_id=$1",
+            &[&id_s],
+        )
+        .await
+        .map_err(pg_err)?;
         bm25_apply_delta(&tx, &negate(df), -(ids.len() as i64), -tokens).await?;
         tx.commit().await.map_err(pg_err)?;
         Ok(ids)
@@ -571,7 +602,8 @@ impl MetadataDb {
     /// deleted chunk removes one count per unique term it held) and the
     /// new chunks contribute theirs — an unchanged re-index is net-zero.
     pub async fn replace_chunks(&self, document_id: DocumentId, chunks: &[Chunk]) -> Result<()> {
-        self.replace_chunks_inner(document_id, chunks, &[]).await
+        self.replace_chunks_inner(document_id, chunks, &[], None)
+            .await
     }
 
     /// [`replace_chunks`] plus per-chunk multivec row counts (R2.6):
@@ -584,7 +616,20 @@ impl MetadataDb {
         chunks: &[Chunk],
         colbert_rows: &[Option<u32>],
     ) -> Result<()> {
-        self.replace_chunks_inner(document_id, chunks, colbert_rows)
+        self.replace_chunks_inner(document_id, chunks, colbert_rows, None)
+            .await
+    }
+
+    /// [`replace_chunks_colbert`] plus the R3.3 dedup registry writes —
+    /// claims/refs commit in the same transaction as the chunk rows.
+    pub async fn replace_chunks_dedup(
+        &self,
+        document_id: DocumentId,
+        chunks: &[Chunk],
+        colbert_rows: &[Option<u32>],
+        dedup: &DedupWrite,
+    ) -> Result<()> {
+        self.replace_chunks_inner(document_id, chunks, colbert_rows, Some(dedup))
             .await
     }
 
@@ -593,6 +638,7 @@ impl MetadataDb {
         document_id: DocumentId,
         chunks: &[Chunk],
         colbert_rows: &[Option<u32>],
+        dedup: Option<&DedupWrite>,
     ) -> Result<()> {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
@@ -656,7 +702,85 @@ impl MetadataDb {
             .map_err(pg_err)?;
         }
         bm25_apply_delta(&tx, &delta, d_chunks, d_tokens).await?;
+        if let Some(d) = dedup {
+            // refresh this doc's registry state: drop refs it no
+            // longer holds and ownership rows for hashes it no longer
+            // embeds, then write the new plan. Claims use ON CONFLICT
+            // DO NOTHING — a hash another doc won stays theirs.
+            tx.execute("DELETE FROM dedup_refs WHERE doc_id=$1", &[&doc_s])
+                .await
+                .map_err(pg_err)?;
+            tx.execute(
+                "DELETE FROM dedup_paragraphs
+                 WHERE owner_doc_id=$1 AND NOT (para_hash = ANY($2::text[]))",
+                &[&doc_s, &d.claims],
+            )
+            .await
+            .map_err(pg_err)?;
+            for h in &d.claims {
+                tx.execute(
+                    "INSERT INTO dedup_paragraphs(para_hash, scheme, owner_doc_id)
+                     VALUES($1,$2,$3) ON CONFLICT (para_hash) DO NOTHING",
+                    &[h, &d.scheme, &doc_s],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+            for h in &d.refs {
+                tx.execute(
+                    "INSERT INTO dedup_refs(doc_id, para_hash) VALUES($1,$2)
+                     ON CONFLICT DO NOTHING",
+                    &[&doc_s, h],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+        }
         tx.commit().await.map_err(pg_err)
+    }
+
+    /// R3.3 dedup registry lookup: which of `hashes` are already
+    /// registered, and who owns them. Returns `hash -> owner_doc_id`.
+    pub async fn dedup_lookup(&self, hashes: &[String]) -> Result<HashMap<String, String>> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = self.conn().await?;
+        let hvec = hashes.to_vec();
+        let rows = client
+            .query(
+                "SELECT para_hash, owner_doc_id FROM dedup_paragraphs
+                 WHERE para_hash = ANY($1::text[])",
+                &[&hvec],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<usize, String>(0usize),
+                    r.get::<usize, String>(1usize),
+                )
+            })
+            .collect())
+    }
+
+    /// R3.3: hashes `doc_id` skipped (dedup_refs rows) — the healing
+    /// map R3.4 walks when a registry owner is deleted.
+    pub async fn dedup_refs_for(&self, doc_id: &str) -> Result<Vec<String>> {
+        let client = self.conn().await?;
+        let rows = client
+            .query(
+                "SELECT para_hash FROM dedup_refs WHERE doc_id=$1 ORDER BY para_hash",
+                &[&doc_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| r.get::<usize, String>(0usize))
+            .collect())
     }
 
     /// BM25 corpus-statistics snapshot for a set of terms: the

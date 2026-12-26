@@ -47,6 +47,8 @@ pub struct IngestPipeline {
     /// Boot OCR config — `ocr_enabled`/`lang` are runtime-overridable,
     /// the rest (binaries, dpi, timeouts) is restart-only.
     ocr_base: parking_lot::RwLock<ragnarok_core::OcrConfig>,
+    /// R3.3 email quote dedup — fixed at construction (restart-only).
+    email_dedup: ragnarok_core::config::EmailDedupConfig,
     ocr_enabled: std::sync::atomic::AtomicBool,
     /// Runtime poll-interval overrides (secs) — beats the stored source
     /// config until restart. Persisted via `POST /sources/{id}/poll`.
@@ -84,6 +86,7 @@ impl IngestPipeline {
                 crawler.ocr.enabled.then(|| crawler.ocr.clone()),
             )),
             ocr_base: parking_lot::RwLock::new(crawler.ocr.clone()),
+            email_dedup: crawler.email_dedup.clone(),
             ocr_enabled: std::sync::atomic::AtomicBool::new(crawler.ocr.enabled),
             poll_overrides: DashMap::new(),
             event_tx,
@@ -440,6 +443,19 @@ impl IngestPipeline {
         for b in &mut parsed.blocks {
             b.text = crate::preprocess::clean(&b.text);
         }
+        // R3.3: email quote dedup — registered duplicate paragraphs are
+        // masked out of the embedding input (chunk text stays intact
+        // for display). Registry writes ride the chunk transaction.
+        // `#att:` children never dedup — quoted text inside an
+        // attachment is a different content type (R3.3.5).
+        let dedup_write = if parsed.doc_type == ragnarok_core::DocType::Email
+            && self.email_dedup.enabled
+            && !path_str.contains("#att:")
+        {
+            self.plan_email_dedup(&mut parsed, doc_id).await?
+        } else {
+            None
+        };
         let chunks = chunk_document(doc_id, &parsed, *self.cfg.read())?;
         if chunks.is_empty() {
             // nothing indexable — and if a previous version WAS indexed,
@@ -457,7 +473,13 @@ impl IngestPipeline {
             return Ok(IngestOutcome::Unsupported);
         }
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
-        let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+        // embed_source: masked embed text when dedup ran; "" for a
+        // fully-deduped chunk keeps triples 1:1 with chunks — the
+        // engine skips its vector upsert entirely.
+        let texts: Vec<String> = chunks
+            .iter()
+            .map(|c| c.embed_source().unwrap_or_default().to_string())
+            .collect();
         // embed + index under the depth counter — the decrement MUST run on
         // the error path too or the gauge leaks permanently
         let result = async {
@@ -476,7 +498,9 @@ impl IngestPipeline {
                 chunk_count: chunks.len() as u32,
                 metadata: parsed.metadata.clone(),
             };
-            self.engine.index_document(&record, &chunks, &triples).await
+            self.engine
+                .index_document(&record, &chunks, &triples, dedup_write.as_ref())
+                .await
         }
         .await;
         self.queue_depth.fetch_sub(1, Ordering::Relaxed);
@@ -496,6 +520,46 @@ impl IngestPipeline {
                 .await;
         }
         Ok(IngestOutcome::Indexed)
+    }
+
+    /// R3.3: plan email quote dedup for one parsed document — registry
+    /// lookup, embed-text masking, and the claim/ref sets that commit
+    /// with the chunk rows. Returns `None` when the doc has no
+    /// dedup-relevant paragraphs.
+    async fn plan_email_dedup(
+        &self,
+        parsed: &mut ParsedDocument,
+        doc_id: ragnarok_core::DocumentId,
+    ) -> Result<Option<ragnarok_store::pgmeta::DedupWrite>> {
+        let hashes = crate::dedup::hashes(&parsed.blocks);
+        if hashes.is_empty() {
+            return Ok(None);
+        }
+        let existing = self.engine.meta.dedup_lookup(&hashes).await?;
+        let plan = crate::dedup::apply(
+            &mut parsed.blocks,
+            &existing,
+            &doc_id.to_string(),
+            &self.email_dedup,
+        );
+        // observability: per-doc dedup stats ride document metadata
+        parsed
+            .metadata
+            .insert("dedup.paragraphs".into(), plan.paragraphs.to_string());
+        parsed
+            .metadata
+            .insert("dedup.deduped".into(), plan.deduped.to_string());
+        parsed
+            .metadata
+            .insert("dedup.bytes_saved".into(), plan.deduped_bytes.to_string());
+        if plan.claims.is_empty() && plan.refs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ragnarok_store::pgmeta::DedupWrite {
+            claims: plan.claims,
+            refs: plan.refs,
+            scheme: crate::dedup::SCHEME.to_string(),
+        }))
     }
 
     /// Ingest one attachment as a child document. Per-member failures
@@ -1194,6 +1258,10 @@ mod tests {
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
+        pipeline_cfg(dir, &CrawlerConfig::default()).await
+    }
+
+    pub(super) async fn pipeline_cfg(dir: &Path, crawler: &CrawlerConfig) -> Arc<IngestPipeline> {
         let pg = ragnarok_testsupport::postgres()
             .await
             .database("pipeline")
@@ -1224,7 +1292,7 @@ mod tests {
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp.clone());
         let (tx, _rx) = broadcast::channel(16);
-        IngestPipeline::new(engine, pool, bp, &CrawlerConfig::default(), tx)
+        IngestPipeline::new(engine, pool, bp, crawler, tx)
     }
 
     #[tokio::test]
@@ -1754,8 +1822,10 @@ References: <m0@host> <m1@host>\r\n\r\nmail body text\r\n";
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::tests::pipeline;
-    use ragnarok_core::SourceId;
+    use super::tests::{pipeline, pipeline_cfg};
+    use super::{IngestOutcome, IngestPipeline};
+    use ragnarok_core::{CrawlerConfig, DocumentRecord, SourceId};
+    use std::fs;
     use std::io::Write;
 
     fn eml_with_txt_attachment() -> Vec<u8> {
@@ -1935,5 +2005,205 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .await
             .unwrap()
             .is_none());
+    }
+
+    // --------------------------------------------------------------
+    // R3.3 email quote dedup
+    // --------------------------------------------------------------
+
+    fn dedup_cfg(enabled: bool) -> CrawlerConfig {
+        CrawlerConfig {
+            email_dedup: ragnarok_core::EmailDedupConfig {
+                enabled,
+                min_quote_depth: 1,
+                max_paragraph_chars: 0,
+            },
+            ..CrawlerConfig::default()
+        }
+    }
+
+    const DEDUP_PARENT: &[u8] = b"From: a@x\r\nSubject: project update\r\n\r\n\
+        Parent alpha paragraph one with several words here.\r\n\r\n\
+        Parent bravo paragraph two also has words.\r\n";
+    const DEDUP_QUOTE_ONLY: &[u8] = b"From: b@x\r\nSubject: re: project update\r\n\r\n\
+        > Parent alpha paragraph one with several words here.\r\n>\r\n\
+        > Parent bravo paragraph two also has words.\r\n";
+    const DEDUP_MIXED: &[u8] = b"From: b@x\r\nSubject: re: project update\r\n\r\n\
+        Ack, thanks for the update.\r\n\r\n\
+        > Parent alpha paragraph one with several words here.\r\n>\r\n\
+        > Parent bravo paragraph two also has words.\r\n";
+
+    async fn dense_points(p: &IngestPipeline) -> usize {
+        p.engine.stats().await.unwrap().dense_points
+    }
+
+    async fn doc_rec(p: &IngestPipeline, src: &SourceId, path: &str) -> DocumentRecord {
+        p.engine
+            .meta
+            .get_document_by_path(src, path)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Quote-only reply after its parent: every chunk is fully
+    /// deduplicated → stored text but ZERO new vector points, plus
+    /// dedup_refs rows for healing.
+    #[tokio::test]
+    async fn email_dedup_skips_registered_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        assert_eq!(
+            p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        let before = dense_points(&p).await;
+        assert!(before > 0);
+
+        assert_eq!(
+            p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        // all reply chunks fully deduped → no new vector points
+        assert_eq!(dense_points(&p).await, before);
+
+        let rec = doc_rec(&p, &src, "imap://INBOX/r1.eml").await;
+        assert!(rec.chunk_count > 0, "chunk text must stay stored");
+        assert_eq!(
+            rec.metadata.get("dedup.deduped").map(String::as_str),
+            Some("2")
+        );
+        let refs = p
+            .engine
+            .meta
+            .dedup_refs_for(&rec.id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs.len(), 2, "both quoted paragraphs registered as refs");
+
+        // quoted content still answers via the OWNER's vectors
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+    }
+
+    /// Mixed reply: new text keeps its vectors, quoted paragraphs are
+    /// masked out of the embedding input.
+    #[tokio::test]
+    async fn email_dedup_mixed_keeps_new_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        let before = dense_points(&p).await;
+        p.ingest_virtual(&src, "imap://INBOX/r2.eml", DEDUP_MIXED)
+            .await
+            .unwrap();
+        let after = dense_points(&p).await;
+        assert!(after > before, "new reply text must be embedded");
+        let rec = doc_rec(&p, &src, "imap://INBOX/r2.eml").await;
+        assert_eq!(
+            rec.metadata.get("dedup.deduped").map(String::as_str),
+            Some("2")
+        );
+    }
+
+    /// `enabled = false` reproduces pre-R3 indexing exactly.
+    #[tokio::test]
+    async fn email_dedup_disabled_indexes_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(false)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        let before = dense_points(&p).await;
+        p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+            .await
+            .unwrap();
+        assert!(dense_points(&p).await > before);
+        let rec = doc_rec(&p, &src, "imap://INBOX/r1.eml").await;
+        assert!(!rec.metadata.contains_key("dedup.deduped"));
+    }
+
+    /// Orphan rule: quoted text with no registered owner is embedded —
+    /// completeness beats purity.
+    #[tokio::test]
+    async fn email_dedup_orphan_quote_is_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        let orphan = b"From: c@x\r\nSubject: fwd\r\n\r\n\
+            > Quote nobody ever indexed alpha.\r\n>\r\n\
+            > Orphaned second paragraph beta.\r\n";
+        let before = dense_points(&p).await;
+        p.ingest_virtual(&src, "imap://INBOX/o1.eml", orphan)
+            .await
+            .unwrap();
+        assert!(dense_points(&p).await > before);
+        let rec = doc_rec(&p, &src, "imap://INBOX/o1.eml").await;
+        assert_eq!(
+            rec.metadata.get("dedup.deduped").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    /// Non-email docs are untouched even when their text looks quoted.
+    #[tokio::test]
+    async fn non_email_quote_lookalike_not_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let src = SourceId::from("fs");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        let before = dense_points(&p).await;
+        let f = dir.path().join("notes.txt");
+        fs::write(
+            &f,
+            "> Parent alpha paragraph one with several words here.\n>\n> Parent bravo paragraph two also has words.\n",
+        )
+        .unwrap();
+        p.ingest_path(&src, &f).await.unwrap();
+        assert!(dense_points(&p).await > before);
+        let rec = doc_rec(&p, &src, f.to_str().unwrap()).await;
+        assert!(!rec.metadata.contains_key("dedup.deduped"));
+    }
+
+    /// Concurrent parent+reply ingest: whichever order the registry
+    /// resolves, every unique paragraph ends up embedded at least
+    /// once (order affects ownership, never completeness).
+    #[tokio::test]
+    async fn email_dedup_concurrent_ingest_completeness() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        let (a, b) = tokio::join!(
+            p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT),
+            p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY),
+        );
+        assert_eq!(a.unwrap(), IngestOutcome::Indexed);
+        assert_eq!(b.unwrap(), IngestOutcome::Indexed);
+        // quoted content must be searchable — embedded by whichever
+        // doc won ownership
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(
+            !hits.is_empty(),
+            "quoted content lost — completeness violated"
+        );
     }
 }

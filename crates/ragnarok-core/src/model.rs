@@ -127,6 +127,13 @@ pub struct TextBlock {
     /// 0-indexed `[start, end)` line range for plain-text style documents.
     pub line_range: Option<(u32, u32)>,
     pub text: String,
+    /// R3.3 dedup: masked embedding text — SAME byte length as `text`
+    /// with deduplicated paragraph spans blanked to spaces. `None`
+    /// means "embed `text`" (every non-email doc). Only the email dedup
+    /// transform sets this; the chunker propagates it to
+    /// [`Chunk::embed_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_text: Option<String>,
 }
 
 impl TextBlock {
@@ -136,6 +143,7 @@ impl TextBlock {
             bbox: None,
             line_range: None,
             text: text.into(),
+            embed_text: None,
         }
     }
 }
@@ -195,6 +203,26 @@ pub struct Chunk {
     pub line_range: Option<(u32, u32)>,
     pub text: String,
     pub token_count: usize,
+    /// R3.3 dedup: masked embedding text propagated from the blocks.
+    /// `None` → embed `text`. `Some` → embed this instead; a blank
+    /// value means the chunk is entirely deduplicated content and gets
+    /// NO vector points (its text stays stored for display).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_text: Option<String>,
+}
+
+impl Chunk {
+    /// The text this chunk should be embedded/indexed lexically under
+    /// (R3.3): `embed_text` when the dedup transform masked it,
+    /// `text` otherwise. `None` = fully deduplicated chunk — store the
+    /// text but skip every vector channel.
+    pub fn embed_source(&self) -> Option<&str> {
+        match &self.embed_text {
+            None => Some(self.text.as_str()),
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(s.as_str()),
+        }
+    }
 }
 
 /// Token-level embedding rows for late-interaction (MaxSim) retrieval.

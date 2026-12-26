@@ -144,6 +144,7 @@ fn tsv_to_blocks(tsv: &str, page: u32) -> Vec<TextBlock> {
                 }),
                 line_range: None,
                 text,
+                embed_text: None,
             }
         })
         .collect()

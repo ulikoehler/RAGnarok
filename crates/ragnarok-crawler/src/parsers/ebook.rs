@@ -114,6 +114,7 @@ fn parse_epub(path: &Path, bytes: &[u8]) -> Result<ParsedDocument> {
             bbox: None,
             line_range: None,
             text,
+            embed_text: None,
         });
         page += 1;
     }
@@ -147,6 +148,7 @@ fn parse_odf(path: &Path, bytes: &[u8]) -> Result<ParsedDocument> {
                     bbox: None,
                     line_range: None,
                     text: t,
+                    embed_text: None,
                 });
             }
         }

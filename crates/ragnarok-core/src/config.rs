@@ -20,6 +20,44 @@ pub struct RagnarokConfig {
     pub sources: Vec<Source>,
 }
 
+/// Cross-document email quote dedup (`[crawler.email_dedup]`, epic
+/// R3 / R3.3).
+/// When enabled, quoted paragraphs of `DocType::Email` documents that
+/// are byte-identical (after conservative normalization) to content
+/// already registered corpus-wide are excluded from the embedding
+/// input — they stay in stored chunk text for display but produce no
+/// vector points. The safety invariant: only exact duplicates are ever
+/// skipped; unregistered or uncertain content is always indexed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmailDedupConfig {
+    /// Master switch — `false` reproduces pre-R3 indexing exactly.
+    /// Default ON per the R3 design doc's rollout section
+    /// (`quote_mode = "dedup"` is the documented default).
+    pub enabled: bool,
+    /// Quote depth at which registry dedup applies. Depth-0 quoted
+    /// material (signatures, list footers) is always registry-checked —
+    /// boilerplate dedup is the point — this bound only gates real
+    /// `>`-style quote regions.
+    pub min_quote_depth: u8,
+    /// Quoted paragraphs longer than this many chars bypass dedup
+    /// entirely (always embedded, never registered). `0` = no cap.
+    /// The design doc does not specify a value; the cap exists so a
+    /// pathological single-paragraph paste can't dominate registry
+    /// decisions — default off until measured otherwise.
+    pub max_paragraph_chars: usize,
+}
+
+impl Default for EmailDedupConfig {
+    fn default() -> Self {
+        EmailDedupConfig {
+            enabled: true,
+            min_quote_depth: 1,
+            max_paragraph_chars: 0,
+        }
+    }
+}
+
 /// Which token rows survive the row budget (R2.3). See
 /// `ragnarok_inference::tokenselect` for semantics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +340,8 @@ pub struct CrawlerConfig {
     pub max_file_bytes: u64,
     /// Tesseract OCR for scans and images.
     pub ocr: OcrConfig,
+    /// Cross-document email quote dedup (R3.3).
+    pub email_dedup: EmailDedupConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +512,7 @@ impl Default for CrawlerConfig {
             chunk_overlap: 0.15,
             max_file_bytes: 512 * 1024 * 1024,
             ocr: OcrConfig::default(),
+            email_dedup: EmailDedupConfig::default(),
         }
     }
 }
