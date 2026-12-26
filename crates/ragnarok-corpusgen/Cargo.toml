@@ -15,6 +15,7 @@ chrono.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+ragnarok-core = { workspace = true }
 ragnarok-crawler = { workspace = true }
 sha2.workspace = true
 tempfile = "3"

@@ -15,6 +15,7 @@ pub mod parsers;
 pub mod pipeline;
 pub mod preprocess;
 pub mod probe;
+pub mod quotes;
 pub mod remote;
 pub mod remote_dav;
 pub mod remote_git;
