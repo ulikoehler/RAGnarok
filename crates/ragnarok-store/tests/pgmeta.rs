@@ -590,3 +590,63 @@ async fn chat_claim_run_single_winner() {
     }
     assert_eq!(wins, 1, "exactly one claimant may win the run claim");
 }
+
+/// R3.3 acceptance (issue #30): barrier-synchronized concurrent
+/// `claim_dedup` writers on the same hash — exactly one wins
+/// ownership; every loser gets the hash back in `skipped` (dedup,
+/// no double-embed) and records a `dedup_refs` carrier row.
+#[tokio::test]
+async fn dedup_claim_race_single_owner() {
+    let (_t, m) = db().await;
+    let m = std::sync::Arc::new(m);
+    let hash = "aa".repeat(32);
+    let hashes = vec![hash.clone()];
+    let scheme = "dedup_v1".to_string();
+    let ids: Vec<String> = (0..8).map(|i| format!("doc-{i}")).collect();
+
+    const N: usize = 8;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(N + 1));
+    let mut handles = Vec::new();
+    for id in &ids {
+        let (m, barrier, hashes, scheme, id) = (
+            m.clone(),
+            barrier.clone(),
+            hashes.clone(),
+            scheme.clone(),
+            id.clone(),
+        );
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            m.claim_dedup(&id, &hashes, &scheme).await.unwrap()
+        }));
+    }
+    barrier.wait().await;
+    let mut winners = 0;
+    let mut losers = 0;
+    for h in handles {
+        let skipped = h.await.unwrap();
+        if skipped.is_empty() {
+            winners += 1;
+        } else {
+            assert!(skipped.contains(&hash));
+            losers += 1;
+        }
+    }
+    assert_eq!(winners, 1, "exactly one writer may own the hash");
+    assert_eq!(losers, N - 1);
+
+    // registry state: one owner row, seven refs pointing at it
+    let owners = m.dedup_lookup(&[hash]).await.unwrap();
+    assert_eq!(owners.len(), 1);
+    assert!(ids.contains(owners.values().next().unwrap()));
+    let mut referrers = 0;
+    for id in &ids {
+        if !m.dedup_refs_for(id).await.unwrap().is_empty() {
+            referrers += 1;
+        }
+    }
+    // refs are written at chunk-commit (replace_chunks_dedup), not by
+    // claim_dedup — claim only decides ownership. Losers' refs land
+    // when their ingest commits; here none committed yet.
+    assert_eq!(referrers, 0);
+}

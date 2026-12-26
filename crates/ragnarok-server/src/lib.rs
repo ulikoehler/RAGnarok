@@ -266,6 +266,7 @@ mod tests {
             pool,
             monitor.controller(),
             &CrawlerConfig::default(),
+            &ragnarok_core::EmailDedupConfig::default(),
             tx.clone(),
         );
         let cancel = CancellationToken::new();

@@ -69,17 +69,29 @@ fn measure(
         for b in &mut doc.blocks {
             b.text = preprocess::clean(&b.text);
         }
-        let plan = if cfg.enabled {
-            dedup::apply(&mut doc.blocks, &registry, path, cfg)
+        // simulate claim_dedup: every candidate hash is claimed
+        // first-writer-wins; hashes already owned by another doc come
+        // back `skipped` and are masked by apply()
+        let (plan, all) = if cfg.enabled {
+            let all = dedup::hashes(&doc.blocks);
+            let mut skipped = std::collections::HashSet::new();
+            for h in &all {
+                match registry.get(h) {
+                    Some(owner) if owner != path => {
+                        skipped.insert(h.clone());
+                    }
+                    _ => {
+                        registry.entry(h.clone()).or_insert_with(|| path.clone());
+                    }
+                }
+            }
+            (dedup::apply(&mut doc.blocks, &skipped, cfg), all)
         } else {
-            dedup::DedupPlan::default()
+            (dedup::DedupPlan::default(), Vec::new())
         };
         t.paragraphs += plan.paragraphs;
         t.deduped_paragraphs += plan.deduped;
-        t.claims += plan.claims.len();
-        for h in &plan.claims {
-            registry.entry(h.clone()).or_insert_with(|| path.clone());
-        }
+        t.claims += all.len();
         let chunks = chunk_document(DocumentId::new(), &doc, *chunker).unwrap();
         t.docs += 1;
         for c in &chunks {

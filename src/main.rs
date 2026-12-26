@@ -744,6 +744,7 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         pool.clone(),
         monitor.controller(),
         &cfg.crawler,
+        &cfg.email_dedup,
         tx.clone(),
     );
     // persisted runtime overrides (PUT /settings/runtime) beat config.toml

@@ -144,7 +144,14 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     let bp = monitor.controller();
     let pool = InferencePool::new(embedder, 2, 8, bp.clone());
     let (tx, _rx) = broadcast::channel(256);
-    let pipeline = IngestPipeline::new(engine.clone(), pool, bp, &CrawlerConfig::default(), tx);
+    let pipeline = IngestPipeline::new(
+        engine.clone(),
+        pool,
+        bp,
+        &CrawlerConfig::default(),
+        &ragnarok_core::EmailDedupConfig::default(),
+        tx,
+    );
     let cancel = CancellationToken::new();
 
     let mail_src = Source::new(

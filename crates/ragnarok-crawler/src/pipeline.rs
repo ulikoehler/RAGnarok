@@ -70,6 +70,7 @@ impl IngestPipeline {
         pool: Arc<InferencePool>,
         backpressure: Arc<BackpressureController>,
         crawler: &ragnarok_core::CrawlerConfig,
+        email_dedup: &ragnarok_core::EmailDedupConfig,
         event_tx: broadcast::Sender<TelemetryEvent>,
     ) -> Arc<Self> {
         Arc::new(IngestPipeline {
@@ -86,7 +87,7 @@ impl IngestPipeline {
                 crawler.ocr.enabled.then(|| crawler.ocr.clone()),
             )),
             ocr_base: parking_lot::RwLock::new(crawler.ocr.clone()),
-            email_dedup: crawler.email_dedup.clone(),
+            email_dedup: email_dedup.clone(),
             ocr_enabled: std::sync::atomic::AtomicBool::new(crawler.ocr.enabled),
             poll_overrides: DashMap::new(),
             event_tx,
@@ -522,10 +523,11 @@ impl IngestPipeline {
         Ok(IngestOutcome::Indexed)
     }
 
-    /// R3.3: plan email quote dedup for one parsed document — registry
-    /// lookup, embed-text masking, and the claim/ref sets that commit
-    /// with the chunk rows. Returns `None` when the doc has no
-    /// dedup-relevant paragraphs.
+    /// R3.3: plan email quote dedup for one parsed document — atomic
+    /// registry claim (before embedding, so claim losers dedup),
+    /// embed-text masking, and the ref set that commits with the
+    /// chunk rows. Returns `None` when the doc has no dedup-relevant
+    /// paragraphs.
     async fn plan_email_dedup(
         &self,
         parsed: &mut ParsedDocument,
@@ -535,13 +537,16 @@ impl IngestPipeline {
         if hashes.is_empty() {
             return Ok(None);
         }
-        let existing = self.engine.meta.dedup_lookup(&hashes).await?;
-        let plan = crate::dedup::apply(
-            &mut parsed.blocks,
-            &existing,
-            &doc_id.to_string(),
-            &self.email_dedup,
-        );
+        // Atomic first-writer-wins claim BEFORE embedding (issue #30):
+        // hashes owned by other docs come back as `skipped` and are
+        // masked out of embed_text; this doc's claims commit now so a
+        // concurrent loser dedups instead of double-embedding.
+        let skipped = self
+            .engine
+            .meta
+            .claim_dedup(&doc_id.to_string(), &hashes, crate::dedup::SCHEME)
+            .await?;
+        let plan = crate::dedup::apply(&mut parsed.blocks, &skipped, &self.email_dedup);
         // observability: per-doc dedup stats ride document metadata
         parsed
             .metadata
@@ -1258,10 +1263,19 @@ mod tests {
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
-        pipeline_cfg(dir, &CrawlerConfig::default()).await
+        pipeline_cfg(
+            dir,
+            &CrawlerConfig::default(),
+            &ragnarok_core::EmailDedupConfig::default(),
+        )
+        .await
     }
 
-    pub(super) async fn pipeline_cfg(dir: &Path, crawler: &CrawlerConfig) -> Arc<IngestPipeline> {
+    pub(super) async fn pipeline_cfg(
+        dir: &Path,
+        crawler: &CrawlerConfig,
+        email_dedup: &ragnarok_core::EmailDedupConfig,
+    ) -> Arc<IngestPipeline> {
         let pg = ragnarok_testsupport::postgres()
             .await
             .database("pipeline")
@@ -1292,7 +1306,7 @@ mod tests {
         let bp = BackpressureController::new(ResourceConfig::default());
         let pool = InferencePool::new(embedder, 2, 4, bp.clone());
         let (tx, _rx) = broadcast::channel(16);
-        IngestPipeline::new(engine, pool, bp, crawler, tx)
+        IngestPipeline::new(engine, pool, bp, crawler, email_dedup, tx)
     }
 
     #[tokio::test]
@@ -2011,14 +2025,11 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     // R3.3 email quote dedup
     // --------------------------------------------------------------
 
-    fn dedup_cfg(enabled: bool) -> CrawlerConfig {
-        CrawlerConfig {
-            email_dedup: ragnarok_core::EmailDedupConfig {
-                enabled,
-                min_quote_depth: 1,
-                max_paragraph_chars: 0,
-            },
-            ..CrawlerConfig::default()
+    fn dedup_cfg(enabled: bool) -> ragnarok_core::EmailDedupConfig {
+        ragnarok_core::EmailDedupConfig {
+            enabled,
+            min_quote_depth: 1,
+            max_paragraph_chars: 0,
         }
     }
 
@@ -2028,6 +2039,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     const DEDUP_QUOTE_ONLY: &[u8] = b"From: b@x\r\nSubject: re: project update\r\n\r\n\
         > Parent alpha paragraph one with several words here.\r\n>\r\n\
         > Parent bravo paragraph two also has words.\r\n";
+    const SHARED_NEW: &str = "a brand new paragraph both authors happened to write verbatim";
     const DEDUP_MIXED: &[u8] = b"From: b@x\r\nSubject: re: project update\r\n\r\n\
         Ack, thanks for the update.\r\n\r\n\
         > Parent alpha paragraph one with several words here.\r\n>\r\n\
@@ -2052,7 +2064,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn email_dedup_skips_registered_quote() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
         let src = SourceId::from("imap");
         assert_eq!(
             p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
@@ -2100,7 +2112,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn email_dedup_mixed_keeps_new_text() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
         let src = SourceId::from("imap");
         p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
             .await
@@ -2122,7 +2134,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn email_dedup_disabled_indexes_quotes() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(false)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(false)).await;
         let src = SourceId::from("imap");
         p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
             .await
@@ -2132,6 +2144,13 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .await
             .unwrap();
         assert!(dense_points(&p).await > before);
+        // quoted text embedded verbatim → searchable (pre-R3 behavior)
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("alpha paragraph"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "disabled mode must embed quotes");
         let rec = doc_rec(&p, &src, "imap://INBOX/r1.eml").await;
         assert!(!rec.metadata.contains_key("dedup.deduped"));
     }
@@ -2141,7 +2160,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn email_dedup_orphan_quote_is_indexed() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
         let src = SourceId::from("imap");
         let orphan = b"From: c@x\r\nSubject: fwd\r\n\r\n\
             > Quote nobody ever indexed alpha.\r\n>\r\n\
@@ -2162,7 +2181,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn non_email_quote_lookalike_not_deduped() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
         let src = SourceId::from("fs");
         p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
             .await
@@ -2186,7 +2205,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
     #[tokio::test]
     async fn email_dedup_concurrent_ingest_completeness() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pipeline_cfg(dir.path(), &dedup_cfg(true)).await;
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
         let src = SourceId::from("imap");
         let (a, b) = tokio::join!(
             p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT),
@@ -2204,6 +2223,43 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
         assert!(
             !hits.is_empty(),
             "quoted content lost — completeness violated"
+        );
+    }
+    /// Two emails that share identical *new* (unquoted) content must
+    /// both embed it — dedup only ever skips quoted repeats, never
+    /// first-seen paragraphs.
+    #[tokio::test]
+    async fn dedup_shared_new_paragraph_both_embed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        let e1 = format!(
+            "From: a@x\r\nSubject: one\r\n\r\n{}\r\n\r\nReply one line here.",
+            SHARED_NEW
+        );
+        let e2 = format!(
+            "From: b@x\r\nSubject: two\r\n\r\n{}\r\n\r\nReply two line here.",
+            SHARED_NEW
+        );
+        assert_eq!(
+            p.ingest_virtual(&src, "imap://INBOX/a.eml", e1.as_bytes())
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        let points1 = dense_points(&p).await;
+        assert_eq!(
+            p.ingest_virtual(&src, "imap://INBOX/b.eml", e2.as_bytes())
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        // shared new paragraph is first-seen for e2 → fully embedded
+        assert!(dense_points(&p).await > points1);
+        let rec = doc_rec(&p, &src, "imap://INBOX/b.eml").await;
+        assert_eq!(
+            rec.metadata.get("dedup.deduped").map(String::as_str),
+            Some("0")
         );
     }
 }

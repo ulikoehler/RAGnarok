@@ -16,12 +16,12 @@ pub struct RagnarokConfig {
     pub storage: StorageConfig,
     pub retrieval: RetrievalConfig,
     pub multivec: MultivecConfig,
+    pub email_dedup: EmailDedupConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
 }
 
-/// Cross-document email quote dedup (`[crawler.email_dedup]`, epic
-/// R3 / R3.3).
+/// Cross-document email quote dedup (`[email_dedup]`, epic R3 / R3.3).
 /// When enabled, quoted paragraphs of `DocType::Email` documents that
 /// are byte-identical (after conservative normalization) to content
 /// already registered corpus-wide are excluded from the embedding
@@ -340,8 +340,6 @@ pub struct CrawlerConfig {
     pub max_file_bytes: u64,
     /// Tesseract OCR for scans and images.
     pub ocr: OcrConfig,
-    /// Cross-document email quote dedup (R3.3).
-    pub email_dedup: EmailDedupConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +472,7 @@ impl Default for RagnarokConfig {
             storage: StorageConfig::default(),
             retrieval: RetrievalConfig::default(),
             multivec: MultivecConfig::default(),
+            email_dedup: EmailDedupConfig::default(),
             sources: Vec::new(),
         }
     }
@@ -512,7 +511,6 @@ impl Default for CrawlerConfig {
             chunk_overlap: 0.15,
             max_file_bytes: 512 * 1024 * 1024,
             ocr: OcrConfig::default(),
-            email_dedup: EmailDedupConfig::default(),
         }
     }
 }

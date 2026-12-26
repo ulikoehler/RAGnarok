@@ -301,7 +301,8 @@ always exact).
 Boot prints one warn line with the per-dimension counts whenever
 `staleDocs > 0`; it never refuses for staleness (only `vector_dim` and
 `bm25_flavor` mismatches are boot-fatal).
-### Email quote dedup (`[crawler.email_dedup]`, R3.3)
+
+### Email quote dedup (`[email_dedup]`, R3.3)
 
 Email replies quote their parents; without dedup every reply
 re-embeds the same paragraphs. With dedup enabled (the default), the
@@ -324,7 +325,7 @@ direction); refs other docs hold feed the R3.4 owner-deletion healing
 queue.
 
 ```toml
-[crawler.email_dedup]
+[email_dedup]
 enabled = true          # false reproduces pre-R3 indexing exactly
 min_quote_depth = 1     # dedup applies to quotes at this depth and
                         # deeper; signature/list-footer boilerplate

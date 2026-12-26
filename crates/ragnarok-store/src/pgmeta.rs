@@ -23,7 +23,7 @@ use ragnarok_core::{
     Chunk, ChunkId, DocType, DocumentId, DocumentRecord, Error, Result, Source, SourceConfig,
     SourceId,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::Row;
 
 pub struct MetadataDb {
@@ -712,15 +712,16 @@ impl MetadataDb {
                 .map_err(pg_err)?;
             tx.execute(
                 "DELETE FROM dedup_paragraphs
-                 WHERE owner_doc_id=$1 AND NOT (para_hash = ANY($2::text[]))",
+                 WHERE owner_doc_id=$1 AND NOT (hash = ANY($2::text[]))",
                 &[&doc_s, &d.claims],
             )
             .await
             .map_err(pg_err)?;
             for h in &d.claims {
                 tx.execute(
-                    "INSERT INTO dedup_paragraphs(para_hash, scheme, owner_doc_id)
-                     VALUES($1,$2,$3) ON CONFLICT (para_hash) DO NOTHING",
+                    "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id, first_seen_at)
+                     VALUES($1,$2,$3,(extract(epoch from now()))::bigint)
+                     ON CONFLICT (hash) DO NOTHING",
                     &[h, &d.scheme, &doc_s],
                 )
                 .await
@@ -739,6 +740,53 @@ impl MetadataDb {
         tx.commit().await.map_err(pg_err)
     }
 
+    /// R3.3 atomic first-writer-wins claim (issue #30 race semantics):
+    /// inserts `hashes` under `doc_id` ownership in one transaction and
+    /// returns the subset owned by OTHER documents — the caller must
+    /// mask those paragraphs out of the embedding input. The claim
+    /// commits BEFORE embedding so a concurrent loser dedups instead of
+    /// double-embedding; `owner == doc_id` (own earlier claim, e.g.
+    /// crash-retry) is never returned — own content always re-embeds.
+    pub async fn claim_dedup(
+        &self,
+        doc_id: &str,
+        hashes: &[String],
+        scheme: &str,
+    ) -> Result<HashSet<String>> {
+        let mut skipped = HashSet::new();
+        if hashes.is_empty() {
+            return Ok(skipped);
+        }
+        let mut client = self.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let hvec = hashes.to_vec();
+        tx.execute(
+            "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id, first_seen_at)
+             SELECT u.h, $2, $1, (extract(epoch from now()))::bigint
+             FROM unnest($3::text[]) AS u(h)
+             ON CONFLICT (hash) DO NOTHING",
+            &[&doc_id, &scheme, &hvec],
+        )
+        .await
+        .map_err(pg_err)?;
+        let rows = tx
+            .query(
+                "SELECT hash, owner_doc_id FROM dedup_paragraphs
+                 WHERE hash = ANY($1::text[])",
+                &[&hvec],
+            )
+            .await
+            .map_err(pg_err)?;
+        for r in &rows {
+            let owner: String = r.get(1);
+            if owner != doc_id {
+                skipped.insert(r.get::<_, String>(0));
+            }
+        }
+        tx.commit().await.map_err(pg_err)?;
+        Ok(skipped)
+    }
+
     /// R3.3 dedup registry lookup: which of `hashes` are already
     /// registered, and who owns them. Returns `hash -> owner_doc_id`.
     pub async fn dedup_lookup(&self, hashes: &[String]) -> Result<HashMap<String, String>> {
@@ -749,8 +797,8 @@ impl MetadataDb {
         let hvec = hashes.to_vec();
         let rows = client
             .query(
-                "SELECT para_hash, owner_doc_id FROM dedup_paragraphs
-                 WHERE para_hash = ANY($1::text[])",
+                "SELECT hash, owner_doc_id FROM dedup_paragraphs
+                 WHERE hash = ANY($1::text[])",
                 &[&hvec],
             )
             .await

@@ -1,8 +1,9 @@
 //! R3.3 cross-document email quote dedup — pure planning half.
 //!
 //! [`collect`] extracts every dedup-relevant paragraph from an email
-//! document's text blocks (via [`crate::quotes`]); the pipeline looks
-//! the hashes up in the `dedup_paragraphs` registry and [`apply`]
+//! document's text blocks (via [`crate::quotes`]); the pipeline claims
+//! the hashes in the `dedup_paragraphs` registry (atomic, before
+//! embedding) and [`apply`]
 //! applies the safety-invariant rules:
 //!
 //! * sender's own text (`is_new`) is ALWAYS embedded and claimed;
@@ -21,7 +22,7 @@
 use crate::quotes::{self, DEDUP_SCHEME};
 use ragnarok_core::config::EmailDedupConfig;
 use ragnarok_core::model::TextBlock;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Registry scheme tag stored on `dedup_paragraphs.scheme` rows.
 pub const SCHEME: &str = DEDUP_SCHEME;
@@ -107,15 +108,15 @@ fn eligible(hit: &Hit, cfg: &EmailDedupConfig) -> bool {
     hit.depth == 0 || hit.depth >= cfg.min_quote_depth
 }
 
-/// Full planning entry point. `existing` maps registered hash ->
-/// owning doc id; `doc_id` is THIS document — hashes it already owns
-/// are treated as unregistered (a re-index embeds its own content
-/// again). Mutates `blocks` in place: blocks that lost paragraphs get
-/// `embed_text` set to the byte-length-preserving masked text.
+/// Full planning entry point. `skipped` is the set of hashes owned by
+/// OTHER documents — produced by the atomic `claim_dedup` registry
+/// call BEFORE embedding (issue #30 race semantics: the loser of a
+/// concurrent claim dedups rather than double-embedding). Mutates
+/// `blocks` in place: blocks that lost paragraphs get `embed_text`
+/// set to the byte-length-preserving masked text.
 pub fn apply(
     blocks: &mut [TextBlock],
-    existing: &HashMap<String, String>,
-    doc_id: &str,
+    skipped: &HashSet<String>,
     cfg: &EmailDedupConfig,
 ) -> DedupPlan {
     let hits = collect(blocks);
@@ -130,7 +131,7 @@ pub fn apply(
     let mut spans: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
 
     for hit in &hits {
-        let owned_by_other = existing.get(&hit.hash).is_some_and(|owner| owner != doc_id);
+        let owned_by_other = skipped.contains(&hit.hash);
         if eligible(hit, cfg) && owned_by_other {
             plan.deduped += 1;
             plan.deduped_bytes += hit.chars;
@@ -259,7 +260,7 @@ mod tests {
     #[test]
     fn apply_new_text_always_claims() {
         let mut blocks = vec![blk("Brand new paragraph about quokkas.\n\nMore new words.")];
-        let plan = apply(&mut blocks, &HashMap::new(), "doc1", &cfg());
+        let plan = apply(&mut blocks, &HashSet::new(), &cfg());
         assert_eq!(plan.deduped, 0);
         assert_eq!(plan.refs.len(), 0);
         assert!(!plan.claims.is_empty());
@@ -272,12 +273,12 @@ mod tests {
         let parent = "The deployment finished at noon yesterday.";
         let parent_norm = quotes::normalize_para(parent);
         let h = quotes::para_hash(&parent_norm);
-        let mut existing = HashMap::new();
-        existing.insert(h.clone(), "parent-doc".to_string());
+        let mut existing = HashSet::new();
+        existing.insert(h.clone());
 
         let reply_body = format!("Ack.\n\n> {parent}\n>\n> trailing quote line here.");
         let mut blocks = vec![blk(&reply_body)];
-        let plan = apply(&mut blocks, &existing, "reply-doc", &cfg());
+        let plan = apply(&mut blocks, &existing, &cfg());
         assert!(plan.deduped >= 1);
         assert!(plan.refs.contains(&h));
         // masked embed text still has the same byte length
@@ -293,7 +294,7 @@ mod tests {
         let mut blocks = vec![blk(
             "> Some orphaned quote nobody owns.\n>\n> Second orphan line.",
         )];
-        let plan = apply(&mut blocks, &HashMap::new(), "doc1", &cfg());
+        let plan = apply(&mut blocks, &HashSet::new(), &cfg());
         assert_eq!(plan.deduped, 0);
         assert!(!plan.claims.is_empty());
         assert!(blocks[0].embed_text.is_none());
@@ -303,11 +304,12 @@ mod tests {
     fn apply_own_hash_is_reembedded() {
         // re-index: registry says WE own the hash → embed again
         let para = "Our own earlier paragraph text.";
-        let h = quotes::para_hash(&quotes::normalize_para(para));
-        let mut existing = HashMap::new();
-        existing.insert(h, "doc1".to_string());
+        let _h = quotes::para_hash(&quotes::normalize_para(para));
+        // self-owned hashes never appear in `skipped` — own content
+        // always re-embeds (crash-retry / re-index safety)
+        let existing = HashSet::new();
         let mut blocks = vec![blk(&format!("> {para}"))];
-        let plan = apply(&mut blocks, &existing, "doc1", &cfg());
+        let plan = apply(&mut blocks, &existing, &cfg());
         assert_eq!(plan.deduped, 0);
         assert!(blocks[0].embed_text.is_none());
     }
@@ -316,8 +318,8 @@ mod tests {
     fn min_quote_depth_gates_real_quotes() {
         let para = "Depth one quoted material for gating.";
         let h = quotes::para_hash(&quotes::normalize_para(para));
-        let mut existing = HashMap::new();
-        existing.insert(h, "other".to_string());
+        let mut existing = HashSet::new();
+        existing.insert(h);
         // min_quote_depth = 2 → depth-1 quotes are ineligible
         let c = EmailDedupConfig {
             enabled: true,
@@ -325,12 +327,12 @@ mod tests {
             max_paragraph_chars: 0,
         };
         let mut blocks = vec![blk(&format!("> {para}"))];
-        let plan = apply(&mut blocks, &existing, "doc1", &c);
+        let plan = apply(&mut blocks, &existing, &c);
         assert_eq!(plan.deduped, 0);
         assert!(blocks[0].embed_text.is_none());
         // depth-2 quote IS eligible
         let mut blocks = vec![blk(&format!(">> {para}"))];
-        let plan = apply(&mut blocks, &existing, "doc1", &c);
+        let plan = apply(&mut blocks, &existing, &c);
         assert_eq!(plan.deduped, 1);
     }
 
@@ -338,15 +340,15 @@ mod tests {
     fn max_paragraph_chars_bypasses_dedup() {
         let para = "x".repeat(500);
         let h = quotes::para_hash(&quotes::normalize_para(&para));
-        let mut existing = HashMap::new();
-        existing.insert(h, "other".to_string());
+        let mut existing = HashSet::new();
+        existing.insert(h);
         let c = EmailDedupConfig {
             enabled: true,
             min_quote_depth: 1,
             max_paragraph_chars: 100,
         };
         let mut blocks = vec![blk(&format!("> {para}"))];
-        let plan = apply(&mut blocks, &existing, "doc1", &c);
+        let plan = apply(&mut blocks, &existing, &c);
         assert_eq!(plan.deduped, 0);
     }
 }
