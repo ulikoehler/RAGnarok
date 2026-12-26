@@ -530,3 +530,62 @@ async fn chat_threads_messages_and_tool_calls() {
     drop(m);
     t.close().await.unwrap();
 }
+
+/// S3 acceptance: concurrent writers — many tasks upserting different
+/// documents at once must all succeed. This is the point of the
+/// postgres migration: no mutex serializes store writes anymore.
+#[tokio::test]
+async fn concurrent_document_writers() {
+    let (_t, m) = db().await;
+    let s = source();
+    m.upsert_source(&s).await.unwrap();
+    let m = std::sync::Arc::new(m);
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(9));
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let (m, s, barrier) = (m.clone(), s.clone(), barrier.clone());
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            // distinct paths → distinct document ids; upsert twice to
+            // also exercise ON CONFLICT under concurrency
+            let rec = record(&s, &format!("/conc/doc-{i}.txt"));
+            m.upsert_document(&rec).await.unwrap();
+            m.upsert_document(&rec).await.unwrap();
+        }));
+    }
+    barrier.wait().await;
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(m.doc_count().await.unwrap(), 8);
+}
+
+/// S4 acceptance: `chat_claim_run` is a single-statement atomic guard —
+/// N simultaneous claimants on the same thread produce exactly one
+/// winner. Barrier-synchronized so the race is real, not sequential.
+#[tokio::test]
+async fn chat_claim_run_single_winner() {
+    let (_t, m) = db().await;
+    m.chat_create_thread("th1", "race", "u1").await.unwrap();
+    let m = std::sync::Arc::new(m);
+
+    const N: usize = 8;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(N + 1));
+    let mut handles = Vec::new();
+    for _ in 0..N {
+        let (m, barrier) = (m.clone(), barrier.clone());
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            m.chat_claim_run("th1", "race", 900).await.unwrap()
+        }));
+    }
+    barrier.wait().await;
+    let mut wins = 0;
+    for h in handles {
+        if h.await.unwrap() {
+            wins += 1;
+        }
+    }
+    assert_eq!(wins, 1, "exactly one claimant may win the run claim");
+}
