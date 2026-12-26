@@ -1184,6 +1184,58 @@ mod tests {
         assert_eq!(hits[0].doc_type, DocType::Email);
     }
 
+    /// R3.1: threading headers survive parse → pipeline → documents row.
+    #[tokio::test]
+    async fn email_threading_headers_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let eml = b"From: a@x\r\nSubject: re: hi\r\n\
+Message-ID: <m3@host>\r\n\
+In-Reply-To: <m2@host>\r\n\
+References: <m0@host> <m1@host>\r\n\r\nmail body text\r\n";
+        let src = SourceId::from("imap");
+        let path = "imap://INBOX/thread.eml";
+        let out = p.ingest_virtual(&src, path, eml).await.unwrap();
+        assert_eq!(out, IngestOutcome::Indexed);
+        let rec = p
+            .engine
+            .meta
+            .get_document_by_path(&src, path)
+            .await
+            .unwrap()
+            .expect("document row");
+        assert_eq!(rec.metadata["message_id"], "m3@host");
+        assert_eq!(
+            rec.metadata["in_reply_to"],
+            serde_json::to_string(&["m2@host"]).unwrap()
+        );
+        assert_eq!(
+            rec.metadata["references"],
+            serde_json::to_string(&["m0@host", "m1@host"]).unwrap()
+        );
+    }
+
+    /// R3.1: non-email documents never gain the threading keys.
+    #[tokio::test]
+    async fn non_email_has_no_threading_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let f = dir.path().join("note.txt");
+        fs::write(&f, "plain text note").unwrap();
+        let src = SourceId::from("fs");
+        p.ingest_path(&src, &f).await.unwrap();
+        let rec = p
+            .engine
+            .meta
+            .get_document_by_path(&src, &f.display().to_string())
+            .await
+            .unwrap()
+            .expect("document row");
+        for k in ["message_id", "in_reply_to", "references"] {
+            assert!(!rec.metadata.contains_key(k), "unexpected key {k}");
+        }
+    }
+
     /// Full source lifecycle: initial scan indexes files, watch task picks
     /// up new files, deletion removes them from the index.
     #[tokio::test]

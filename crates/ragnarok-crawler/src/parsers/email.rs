@@ -53,6 +53,29 @@ impl Parser for EmailParser {
                 .insert("date".into(), d.to_timestamp().to_string());
         }
 
+        // Threading headers (R3.1): bare msg-ids without angle brackets,
+        // stored under the same bare-key convention as subject/from/to.
+        // `references` keeps RFC 5322 ancestry order (oldest first);
+        // list-valued headers serialize as a JSON array — the metadata
+        // map is HashMap<String,String>, so the array is a string.
+        if let Some(id) = msg.message_id().and_then(first_msg_id) {
+            doc.metadata.insert("message_id".into(), id);
+        }
+        let in_reply_to = msg_id_list(&header_texts(msg.in_reply_to()));
+        if !in_reply_to.is_empty() {
+            doc.metadata.insert(
+                "in_reply_to".into(),
+                serde_json::to_string(&in_reply_to).unwrap_or_default(),
+            );
+        }
+        let references = msg_id_list(&header_texts(msg.references()));
+        if !references.is_empty() {
+            doc.metadata.insert(
+                "references".into(),
+                serde_json::to_string(&references).unwrap_or_default(),
+            );
+        }
+
         // Prefer plain-text bodies; index HTML bodies too (the viewer renders
         // them sandboxed; the chunker strips nothing — matches are against
         // the raw part text).
@@ -94,6 +117,49 @@ impl Parser for EmailParser {
         }
         Ok(doc)
     }
+}
+
+/// All text pieces of a header value (folded headers arrive as one
+/// piece; repeated headers as a list). Empty when the header is absent.
+fn header_texts(hv: &mail_parser::HeaderValue<'_>) -> Vec<String> {
+    if let Some(list) = hv.as_text_list() {
+        return list.iter().map(|c| c.to_string()).collect();
+    }
+    hv.as_text()
+        .map(|t| vec![t.to_string()])
+        .unwrap_or_default()
+}
+
+/// Normalize one msg-id token: strip a single pair of angle brackets
+/// and surrounding whitespace/punctuation. Never fails — a malformed
+/// token degrades to its trimmed raw text (empty tokens drop out).
+fn clean_msg_id(tok: &str) -> String {
+    let t = tok.trim().trim_end_matches([',', ';']).trim();
+    let t = t
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(t)
+        .trim();
+    t.to_string()
+}
+
+/// Ordered msg-id list from header text pieces (References ancestry is
+/// oldest-first per RFC 5322 — order is preserved, not sorted).
+fn msg_id_list(texts: &[String]) -> Vec<String> {
+    texts
+        .iter()
+        .flat_map(|t| t.split_whitespace())
+        .map(clean_msg_id)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// `Message-ID` is single-valued; take the first well-formed token so a
+/// malformed multi-id header can't poison the key.
+fn first_msg_id(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .map(clean_msg_id)
+        .find(|t| !t.is_empty())
 }
 
 fn push_body(doc: &mut ParsedDocument, body: &str, kind: &str) {
@@ -167,6 +233,64 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
         assert_eq!(doc.blocks.len(), 1);
         assert!(doc.blocks[0].text.contains("only html here"));
         assert!(doc.metadata.contains_key("body_0"));
+    }
+
+    #[test]
+    fn threading_headers_extracted() {
+        let raw = b"From: a@x\r\nSubject: re: hi\r\n\
+Message-ID: <m3@host>\r\n\
+In-Reply-To: <m2@host>\r\n\
+References: <m0@host> <m1@host>\r\n\r\nbody\r\n";
+        let doc = EmailParser.parse(&PathBuf::from("/t.eml"), raw).unwrap();
+        assert_eq!(doc.metadata["message_id"], "m3@host");
+        assert_eq!(
+            doc.metadata["in_reply_to"],
+            serde_json::to_string(&["m2@host"]).unwrap()
+        );
+        assert_eq!(
+            doc.metadata["references"],
+            serde_json::to_string(&["m0@host", "m1@host"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn threading_headers_missing() {
+        let doc = EmailParser.parse(&PathBuf::from("/m.eml"), EML).unwrap();
+        assert!(!doc.metadata.contains_key("message_id"));
+        assert!(!doc.metadata.contains_key("in_reply_to"));
+        assert!(!doc.metadata.contains_key("references"));
+    }
+
+    #[test]
+    fn malformed_threading_headers_never_fail() {
+        // no brackets, stray punctuation, empty-ish values — must parse
+        let raw = b"From: a@x\r\n\
+Message-ID:   not-an-id-with-brackets  \r\n\
+In-Reply-To:\r\n\
+References: <a@x>, <b@x>;;; <> <> <c@x\r\n\r\nbody\r\n";
+        let doc = EmailParser.parse(&PathBuf::from("/t.eml"), raw).unwrap();
+        assert_eq!(doc.metadata["message_id"], "not-an-id-with-brackets");
+        assert!(!doc.metadata.contains_key("in_reply_to"));
+        let refs: Vec<String> = serde_json::from_str(&doc.metadata["references"]).unwrap();
+        // mail-parser may drop the unterminated `<c@x` token entirely —
+        // either way the well-formed ids survive in order and nothing
+        // empty leaks through
+        assert_eq!(&refs[..2], ["a@x", "b@x"]);
+        assert!(refs.iter().all(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn threading_headers_multipart_alternative() {
+        let raw = b"From: a@x\r\nSubject: s\r\n\
+Message-ID: <m@h>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"AB\"\r\n\r\n\
+--AB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain body\r\n\
+--AB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<html><body>html body</body></html>\r\n--AB--\r\n";
+        let doc = EmailParser.parse(&PathBuf::from("/t.eml"), raw).unwrap();
+        assert_eq!(doc.metadata["message_id"], "m@h");
+        assert!(doc.blocks.iter().any(|b| b.text.contains("plain body")));
     }
 
     #[test]
