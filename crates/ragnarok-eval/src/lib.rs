@@ -224,7 +224,6 @@ pub(crate) fn score_hit_paths(
 pub struct SearchTuning {
     pub limit: Option<usize>,
     pub dense_candidates: Option<usize>,
-    pub sparse_candidates: Option<usize>,
     pub fts_candidates: Option<usize>,
     pub rrf_k: Option<f32>,
     pub dense_weight: Option<f32>,
@@ -246,9 +245,6 @@ impl SearchTuning {
         }
         if let Some(v) = self.dense_candidates {
             req.dense_candidates = Some(v);
-        }
-        if let Some(v) = self.sparse_candidates {
-            req.sparse_candidates = v;
         }
         if let Some(v) = self.fts_candidates {
             req.fts_candidates = Some(v);

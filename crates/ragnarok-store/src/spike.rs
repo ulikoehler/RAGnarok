@@ -1,8 +1,10 @@
 //! R1.1 spike — BM25 flavor prototypes for the lexical retrieval channel.
 //!
 //! Selected by `RAGNAROK_SPIKE_BM25` (`app` | `qdrant` | `fulltext`); unset
-//! means the channel stays on the postgres `lexical_search` path (which the
-//! spike implements as flavor 4: `tsvector`/`ts_rank`). Each flavor writes to
+//! means the channel uses the production BM25 index (R1.2 `sparse` sparse
+//! vector / R1.3 `fulltext` payload index). The postgres tsvector flavor
+//! measured in the spike lives on only as `MetadataDb` history — R1.5
+//! retired `lexical_search`. Each flavor writes to
 //! a companion qdrant collection `<collection>-lexspike` so the spike never
 //! touches the dense collection:
 //!

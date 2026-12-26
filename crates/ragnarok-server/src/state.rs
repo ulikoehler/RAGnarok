@@ -186,8 +186,6 @@ impl AppState {
                 documents: 0,
                 chunks: 0,
                 dense_points: 0,
-                sparse_docs: 0,
-                colbert_docs: 0,
             });
         SystemStats {
             ram_total_bytes: t.total_ram,

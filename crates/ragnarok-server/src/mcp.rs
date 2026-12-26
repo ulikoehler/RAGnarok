@@ -53,7 +53,7 @@ fn tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "search",
-            "description": "Hybrid-Suche über den RAGnarök-Index (dense+sparse+ColBERT+RRF+rerank). Liefert Treffer mit documentId, path, page, score, Text-Snippet.",
+            "description": "Hybrid-Suche über den RAGnarök-Index (dense+BM25+ColBERT+RRF+rerank). Liefert Treffer mit documentId, path, page, score, Text-Snippet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

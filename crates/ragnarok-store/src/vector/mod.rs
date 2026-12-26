@@ -792,18 +792,13 @@ impl VectorEngine {
 mod tests {
     use super::*;
 
-    fn triple(seed: f32, tokens: &[&str]) -> EmbeddingTriple {
+    fn triple(seed: f32) -> EmbeddingTriple {
         let mut dense = vec![0.0f32; 1024];
         for (i, d) in dense.iter_mut().enumerate() {
             *d = ((i as f32 * 0.37) + seed).sin();
         }
         let n: f32 = dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         dense.iter_mut().for_each(|x| *x /= n);
-        let sparse: ragnarok_core::SparseVector = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.len() as u32 * 97 + i as u32, 1.0))
-            .collect();
         let mut row = vec![0.0f32; 128];
         for (j, v) in row.iter_mut().enumerate() {
             *v = ((j as f32 * 0.13) + seed).sin();
@@ -812,7 +807,6 @@ mod tests {
         row.iter_mut().for_each(|x| *x /= n);
         EmbeddingTriple {
             dense,
-            sparse,
             colbert: vec![row],
         }
     }
@@ -916,15 +910,11 @@ mod tests {
         let (_col, e) = engine("vec_roundtrip").await;
         let a = ChunkId::new();
         let b = ChunkId::new();
-        e.upsert(a, "doc-a", &triple(0.0, &["alpha", "beta"]))
-            .await
-            .unwrap();
-        e.upsert(b, "doc-b", &triple(9.0, &["gamma"]))
-            .await
-            .unwrap();
+        e.upsert(a, "doc-a", &triple(0.0)).await.unwrap();
+        e.upsert(b, "doc-b", &triple(9.0)).await.unwrap();
         assert_eq!(e.len().await, 2);
 
-        let q = triple(0.0, &["alpha"]);
+        let q = triple(0.0);
         let dense_hits = e.dense_search(&q.dense, 5, None).await.unwrap();
         assert_eq!(dense_hits.first().unwrap().id, a);
     }
@@ -938,8 +928,8 @@ mod tests {
             let e = VectorEngine::open(q.grpc_url(), col.name(), 1024, &Default::default())
                 .await
                 .unwrap();
-            e.upsert(a, "doc-a", &triple(1.0, &["x"])).await.unwrap();
-            e.upsert(ChunkId::new(), "doc-b", &triple(2.0, &["y"]))
+            e.upsert(a, "doc-a", &triple(1.0)).await.unwrap();
+            e.upsert(ChunkId::new(), "doc-b", &triple(2.0))
                 .await
                 .unwrap();
             e.snapshot().await.unwrap();
@@ -951,7 +941,7 @@ mod tests {
         assert_eq!(e.len().await, 2);
         e.remove(a).await.unwrap();
         assert_eq!(e.len().await, 1);
-        let qv = triple(1.0, &["x"]);
+        let qv = triple(1.0);
         assert!(e
             .dense_search(&qv.dense, 5, None)
             .await
@@ -968,14 +958,10 @@ mod tests {
         let (_col, e) = engine("vec_scope").await;
         let a = ChunkId::new();
         let b = ChunkId::new();
-        e.upsert(a, "doc-a", &triple(0.0, &["alpha"]))
-            .await
-            .unwrap();
-        e.upsert(b, "doc-b", &triple(0.05, &["alpha"]))
-            .await
-            .unwrap();
+        e.upsert(a, "doc-a", &triple(0.0)).await.unwrap();
+        e.upsert(b, "doc-b", &triple(0.05)).await.unwrap();
 
-        let q = triple(0.0, &["alpha"]);
+        let q = triple(0.0);
         // whitelist: only doc-b visible
         let perm = Permitted {
             allow: Some(HashSet::from(["doc-b".to_string()])),
@@ -1006,7 +992,7 @@ mod tests {
     async fn dense_vectors_roundtrip() {
         let (_col, e) = engine("vec_densevecs").await;
         let a = ChunkId::new();
-        let t = triple(3.0, &["v"]);
+        let t = triple(3.0);
         e.upsert(a, "doc-a", &t).await.unwrap();
         let got = e.dense_vectors(&[a]).await.unwrap();
         assert_eq!(got.len(), 1);

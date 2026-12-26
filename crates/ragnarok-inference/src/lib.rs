@@ -1,9 +1,12 @@
-//! ragnarok-inference — BGE-M3-style triple embedding pipeline.
+//! ragnarok-inference — embedding pipeline.
 //!
-//! Every text chunk is mapped to three representations:
-//! * **dense** — 1024-dim L2-normalized semantic vector
-//! * **sparse** — lexical token-id → weight mapping
+//! Every text chunk is mapped to two representations:
+//! * **dense** — model-dim L2-normalized semantic vector
 //! * **colbert** — N×128 token-level matrix for MaxSim late interaction
+//!
+//! The hashing-sparse lexical channel was retired in R1.5 — lexical
+//! retrieval is real BM25 in `ragnarok-store` (sparse-vector or
+//! fulltext flavor).
 //!
 //! [`HashingEmbedder`] is a deterministic, dependency-free implementation of
 //! the [`Embedder`] contract used for development and tests. [`OnnxBgeM3`]

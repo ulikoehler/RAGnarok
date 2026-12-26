@@ -137,7 +137,7 @@ interface LiveMessage extends ChatMessage {
         @if (messages().length === 0) {
           <div class="welcome">
             <h3>RAGnarök Chat</h3>
-            <p>Fragen an das lokale Archiv — der Agent sucht hybrid (dense + sparse + ColBERT),
+            <p>Fragen an das lokale Archiv — der Agent sucht hybrid (dense + BM25 + ColBERT),
             liest Dokumente nach und zitiert nummerierte Quellen.</p>
             @if (!settings()?.configured) {
               <p class="welcome-warn"><i class="ri ri-warn" aria-hidden="true"></i> Kein LLM-Provider konfiguriert — links über <i class="ri ri-gear" aria-hidden="true"></i> einrichten.</p>

@@ -62,7 +62,7 @@ fn openai_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "search",
-                "description": "Hybride Volltext-/Vektorsuche über das indexierte Archiv (dense + sparse + ColBERT-Rescoring). Liefert die besten Passagen mit Dokument-Pfad und Seitenzahl.",
+                "description": "Hybride Volltext-/Vektorsuche über das indexierte Archiv (dense + BM25 + ColBERT-Rescoring). Liefert die besten Passagen mit Dokument-Pfad und Seitenzahl.",
                 "parameters": {
                     "type": "object",
                     "properties": {

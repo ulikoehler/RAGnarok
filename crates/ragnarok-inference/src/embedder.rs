@@ -1,11 +1,10 @@
 use async_trait::async_trait;
 use ragnarok_core::{EmbeddingTriple, Result};
 
-/// Produces the BGE-M3-style triple representation for a text.
+/// Produces the embedding representation for a text.
 ///
 /// Contract for all implementations:
 /// * `dense` is exactly [`Embedder::dense_dim`] elements and L2-normalized.
-/// * `sparse` keys are `< crate::SPARSE_VOCAB`, weights in `(0, 1]`.
 /// * every `colbert` row has [`crate::COLBERT_DIM`] elements, L2-normalized.
 /// * embedding the same text twice yields identical output (deterministic),
 ///   so re-indexed documents stay comparable.

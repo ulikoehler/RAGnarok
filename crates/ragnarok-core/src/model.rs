@@ -1,7 +1,7 @@
 use crate::ids::{ChunkId, DocumentId, SourceId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Bounding box normalized to page dimensions `[0.0, 1.0]`.
@@ -163,16 +163,11 @@ pub struct Chunk {
     pub token_count: usize,
 }
 
-/// Sparse lexical vector: token id -> weight.
-pub type SparseVector = BTreeMap<u32, f32>;
-
 /// Triple embedding produced for every chunk (BGE-M3 style).
 #[derive(Debug, Clone, Default)]
 pub struct EmbeddingTriple {
-    /// Dense semantic vector, 1024 dimensions, L2-normalized.
+    /// Dense semantic vector, model-dependent dim, L2-normalized.
     pub dense: Vec<f32>,
-    /// Lexical weights keyed by vocabulary token id.
-    pub sparse: SparseVector,
     /// Token-level vectors (N x 128, each L2-normalized) for MaxSim late interaction.
     pub colbert: Vec<Vec<f32>>,
 }
@@ -810,8 +805,6 @@ pub struct SearchRequest {
     /// floor 64). `Some(0)` disables that channel's fetch.
     #[serde(default)]
     pub dense_candidates: Option<usize>,
-    #[serde(default = "default_candidates")]
-    pub sparse_candidates: usize,
     /// BM25 keyword candidates fused into RRF — hardens exact-term
     /// retrieval against embedding drift. `None` = engine default,
     /// `Some(0)` disables the channel.
@@ -873,9 +866,6 @@ pub struct SearchRequest {
 fn default_limit() -> usize {
     10
 }
-fn default_candidates() -> usize {
-    64
-}
 fn default_colbert_weight() -> f32 {
     0.5
 }
@@ -892,7 +882,6 @@ impl SearchRequest {
             query: query.into(),
             limit: default_limit(),
             dense_candidates: None,
-            sparse_candidates: default_candidates(),
             fts_candidates: None,
             rrf_k: None,
             dense_weight: None,
@@ -1027,7 +1016,7 @@ mod tests {
         assert_eq!(r.dense_weight, None);
         assert_eq!(r.bm25_weight, None);
         let r2: SearchRequest = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
-        assert_eq!(r2.sparse_candidates, 64);
+        assert_eq!(r2.fts_candidates, None);
         // legacy serialized values still parse into Some(...)
         let r3: SearchRequest =
             serde_json::from_str(r#"{"query":"x","dense_candidates":32,"rrf_k":42.0}"#).unwrap();

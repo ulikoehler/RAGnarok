@@ -3,10 +3,11 @@
 //! concurrency is postgres's job — no mutex anywhere.
 //!
 //! Ported 1:1 from the retired sqlite `SqliteMetadataDb`: same method
-//! names and semantics, `async` added, `?`→`$n` params. Deliberate
-//! differences: `lexical_search` is the postgres tsvector channel —
-//! R1 flavor-4, measured in the R1.1 spike (`docs/redesign/`). Backups
-//! are the S8 application-side portable dump ([`crate::pgbackup`]).
+//! names and semantics, `async` added, `?`→`$n` params. The sqlite
+//! FTS5/tsvector lexical path was retired in R1.5 — BM25 lives in
+//! qdrant (`bm25` sparse vector or `text` fulltext index, see
+//! `crate::bm25` + `docs/redesign/`). Backups are the S8
+//! application-side portable dump ([`crate::pgbackup`]).
 
 use crate::bm25::{self, Bm25Stats};
 use crate::metadata::{
@@ -684,44 +685,6 @@ impl MetadataDb {
         .await
         .map_err(pg_err)?;
         tx.commit().await.map_err(pg_err)
-    }
-
-    /// R1 flavor-4 candidate: postgres `tsvector`/`ts_rank` keyword
-    /// channel. `simple` config = no stemming, unicode-aware lexemes.
-    /// `websearch_to_tsquery` ANDs unquoted terms — measured best of the
-    /// pg variants in the R1.1 spike (fused r@10 0.070 vs 0.043 for an
-    /// OR-ed alnum tokenizer and 0.040 for an AND-ed one: AND acts as a
-    /// precision filter over dense recall, and only websearch keeps
-    /// punctuation-aware lexemes like `-2026` that `simple` emits).
-    /// No GIN index — ~190 ms/query seq scan at 1.7k chunks; an
-    /// expression index is the obvious fix if this flavor wins (R1.5).
-    pub async fn lexical_search(&self, query: &str, limit: usize) -> Result<Vec<(ChunkId, f32)>> {
-        let rows = self
-            .conn()
-            .await?
-            .query(
-                "SELECT id,
-                        ts_rank(to_tsvector('simple', text),
-                                websearch_to_tsquery('simple', $1)) AS rank
-                 FROM chunks
-                 WHERE to_tsvector('simple', text)
-                       @@ websearch_to_tsquery('simple', $1)
-                 ORDER BY rank DESC, id
-                 LIMIT $2",
-                &[&query, &(limit.max(1) as i64)],
-            )
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|r| {
-                let id: String = col(r, 0)?;
-                let score: f32 = col(r, 1)?;
-                let cid: ChunkId = id
-                    .parse()
-                    .map_err(|_| Error::Metadata(format!("postgres: bad chunk id {id}")))?;
-                Ok((cid, score))
-            })
-            .collect()
     }
 
     pub async fn chunks_for_document(&self, document_id: DocumentId) -> Result<Vec<Chunk>> {

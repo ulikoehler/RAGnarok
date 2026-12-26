@@ -77,7 +77,7 @@ export function highlight(text: string, query: string): { t: string; m: boolean 
         <label>Modus:
           <select [(ngModel)]="mode">
             <option value="hybrid">Hybrid (semantisch)</option>
-            <option value="lexical">Stichwort (FTS)</option>
+            <option value="lexical">Stichwort (BM25)</option>
           </select>
         </label>
         <label class="check"><input type="checkbox" [(ngModel)]="literal" /> Wörtlich bevorzugen</label>

@@ -112,7 +112,6 @@ async fn collection_stats_reports_shape_and_counts() {
         .unwrap();
     let triple = ragnarok_core::EmbeddingTriple {
         dense: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        sparse: Default::default(),
         colbert: vec![],
     };
     engine

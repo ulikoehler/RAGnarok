@@ -21,8 +21,6 @@ pub struct EngineStats {
     pub documents: u64,
     pub chunks: u64,
     pub dense_points: usize,
-    pub sparse_docs: usize,
-    pub colbert_docs: usize,
 }
 
 /// The hybrid retrieval engine: embeds the query, retrieves candidates from
@@ -698,15 +696,12 @@ impl SearchEngine {
     }
 
     pub async fn stats(&self) -> Result<EngineStats> {
-        // one point per chunk; the sparse/colbert channels are gone in
-        // the S5 dense-only bridge (fields kept for API compatibility)
+        // one point per chunk per named vector
         let points = self.vectors.len().await;
         Ok(EngineStats {
             documents: self.meta.doc_count().await?,
             chunks: self.meta.chunk_count().await?,
             dense_points: points,
-            sparse_docs: 0,
-            colbert_docs: 0,
         })
     }
 

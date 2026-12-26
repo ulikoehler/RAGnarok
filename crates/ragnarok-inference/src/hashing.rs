@@ -2,7 +2,7 @@ use crate::embedder::Embedder;
 use crate::tokenizer::{splitmix64, token_id, token_seed, Tokenizer};
 use crate::{COLBERT_DIM, DENSE_DIM};
 use async_trait::async_trait;
-use ragnarok_core::{EmbeddingTriple, SparseVector};
+use ragnarok_core::EmbeddingTriple;
 
 const DENSE_DOMAIN: u64 = 0x64_65_6e_73_65; // "dense"
 const COLBERT_DOMAIN: u64 = 0x63_6f_6c_62_65_72_74; // "colbert"
@@ -68,20 +68,18 @@ impl Embedder for HashingEmbedder {
             // Keep the contract: return zero-ish but well-formed vectors.
             return Ok(EmbeddingTriple {
                 dense: vec![0.0; DENSE_DIM],
-                sparse: SparseVector::new(),
                 colbert: vec![vec![0.0; COLBERT_DIM]],
             });
         }
 
-        // term frequencies
-        let mut tf: SparseVector = SparseVector::new();
+        // term frequencies — weight the dense basis-vector mean; the
+        // hashing-sparse vector channel was retired in R1.5 (real BM25
+        // lives in ragnarok-store's bm25 module).
+        let mut tf: std::collections::BTreeMap<u32, f32> = std::collections::BTreeMap::new();
         for t in &tokens {
             *tf.entry(token_id(t)).or_insert(0.0) += 1.0;
         }
         let max_tf = tf.values().copied().fold(0.0f32, f32::max).max(1.0);
-
-        // sparse: normalized tf in (0,1]
-        let sparse: SparseVector = tf.iter().map(|(k, v)| (*k, *v / max_tf)).collect();
 
         // dense: weighted mean of per-token basis vectors
         let mut dense = vec![0.0f32; DENSE_DIM];
@@ -110,18 +108,13 @@ impl Embedder for HashingEmbedder {
             })
             .collect();
 
-        Ok(EmbeddingTriple {
-            dense,
-            sparse,
-            colbert,
-        })
+        Ok(EmbeddingTriple { dense, colbert })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SPARSE_VOCAB;
 
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -137,9 +130,6 @@ mod tests {
         assert_eq!(t.dense.len(), DENSE_DIM);
         let norm: f32 = t.dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-        assert!(!t.sparse.is_empty());
-        assert!(t.sparse.keys().all(|k| *k < SPARSE_VOCAB));
-        assert!(t.sparse.values().all(|w| *w > 0.0 && *w <= 1.0));
         assert_eq!(t.colbert.len(), 9);
         for row in &t.colbert {
             assert_eq!(row.len(), COLBERT_DIM);
@@ -154,7 +144,6 @@ mod tests {
         let a = e.embed("ragnarok test").await.unwrap();
         let b = e.embed("ragnarok test").await.unwrap();
         assert_eq!(a.dense, b.dense);
-        assert_eq!(a.sparse, b.sparse);
         assert_eq!(a.colbert, b.colbert);
     }
 
@@ -167,8 +156,6 @@ mod tests {
         let sim_ab = cosine(&a.dense, &b.dense);
         let sim_ac = cosine(&a.dense, &c.dense);
         assert!(sim_ab > sim_ac, "{sim_ab} should exceed {sim_ac}");
-        // sparse overlap for shared tokens
-        assert!(a.sparse.keys().any(|k| b.sparse.contains_key(k)));
     }
 
     #[tokio::test]
@@ -177,7 +164,6 @@ mod tests {
         let t = e.embed("   ").await.unwrap();
         assert_eq!(t.dense.len(), DENSE_DIM);
         assert_eq!(t.colbert[0].len(), COLBERT_DIM);
-        assert!(t.sparse.is_empty());
     }
 
     #[tokio::test]

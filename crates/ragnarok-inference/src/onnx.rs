@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
-use ragnarok_core::{EmbeddingTriple, Error, Result, SparseVector};
+use ragnarok_core::{EmbeddingTriple, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::{Tokenizer, TruncationParams};
@@ -224,18 +224,12 @@ impl OnnxEmbedder {
         (0..b)
             .map(|i| {
                 let n = lens[i];
-                let ids_row = &ids[i * s..i * s + n];
                 let mask_row = &mask[i * s..i * s + s];
                 let dense = extract_dense(&outputs, i, b, s, mask_row, self.spec)
                     .ok_or_else(|| Error::Inference("no dense output tensor".into()))?;
-                let sparse = extract_sparse(&outputs, i, b, s, ids_row);
                 let colbert = extract_colbert(&outputs, i, b, s, n, self.max_colbert_tokens)
                     .ok_or_else(|| Error::Inference("no token-level output tensor".into()))?;
-                Ok(EmbeddingTriple {
-                    dense,
-                    sparse,
-                    colbert,
-                })
+                Ok(EmbeddingTriple { dense, colbert })
             })
             .collect()
     }
@@ -472,36 +466,6 @@ fn extract_dense(
         }
     }
     None
-}
-
-/// Sparse lexical weights for batch row `i` — only exports with a
-/// `sparse_vecs` [B,S] head produce any (none of the registered ones do).
-fn extract_sparse(
-    outputs: &ort::session::SessionOutputs,
-    i: usize,
-    b: usize,
-    s: usize,
-    ids_row: &[i64],
-) -> SparseVector {
-    let mut sparse = SparseVector::new();
-    if let Some((_, data)) = out_f32(outputs, "sparse_vecs") {
-        let w = data.len() / (b * s);
-        if w > 0 {
-            for (t, &tok) in ids_row.iter().enumerate() {
-                let v = data[i * s * w + t * w];
-                if v > 0.0 {
-                    let e = sparse.entry(tok.max(0) as u32).or_insert(0.0f32);
-                    *e = e.max(v);
-                }
-            }
-        }
-    }
-    // normalize into (0,1]
-    let max = sparse.values().copied().fold(0.0f32, f32::max);
-    if max > 0.0 {
-        sparse.values_mut().for_each(|w| *w /= max);
-    }
-    sparse
 }
 
 /// ColBERT token vectors for batch row `i`: the first `n` real tokens of

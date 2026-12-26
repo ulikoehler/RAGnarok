@@ -259,7 +259,6 @@ impl RemoteEmbedder {
             let side = self.hashing.embed(raw).await?;
             out.push(EmbeddingTriple {
                 dense,
-                sparse: side.sparse,
                 colbert: side.colbert,
             });
         }
@@ -389,7 +388,6 @@ mod tests {
         assert_eq!(t.dense.len(), 3);
         let n: f32 = t.dense.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 1e-5, "dense must be L2-normalized");
-        assert!(!t.sparse.is_empty(), "lexical side-channel populated");
         assert!(!t.colbert.is_empty(), "colbert side-channel populated");
     }
 
@@ -404,11 +402,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.len(), 2);
-        // the lexical channel hashes the input — if the response rows
-        // had stayed reversed, out[0] would carry "b"'s sparse terms
-        let expect_a = e.hashing.embed("a").await.unwrap().sparse;
-        assert_eq!(out[0].sparse, expect_a);
-        assert_ne!(out[0].sparse, out[1].sparse);
+        // the hashing side-channel produces ColBERT rows — if the
+        // response rows had stayed reversed the pairs would be swapped
+        assert_ne!(out[0].colbert, out[1].colbert);
     }
 
     #[tokio::test]

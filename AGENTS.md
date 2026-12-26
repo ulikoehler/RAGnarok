@@ -2,10 +2,11 @@
 
 Privacy-first, embedded hybrid vector-search & RAG engine (Rust/Tokio).
 Monitors filesystem sources, PDFs, Office docs, emails and strictly
-read-only IMAP mailboxes; produces BGE-M3-style triple embeddings
-(dense in the selected model's dim + sparse lexical + ColBERT 128d
-token vectors — see the model registry under ragnarok-server); stores
-them in a Qdrant vector store with postgres metadata; serves a REST
+read-only IMAP mailboxes; produces dense embeddings in the selected
+model's dim plus ColBERT 128d token vectors (see the model registry
+under ragnarok-server); lexical retrieval is app-side BM25 in
+ragnarok-store. Stores them in a Qdrant vector store with postgres
+metadata; serves a REST
 + WebSocket API and an embedded single-page UI.
 
 ## Workspace
@@ -52,7 +53,7 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   (`backend = "remote"`; not onnx-gated). Retries 429/5xx + transport
   errors (5 attempts, exp. backoff, honors `Retry-After`), sorts
   `data[]` by `index`, validates count + stable dims, L2-normalizes.
-  APIs return dense only — `sparse`/`colbert` come from a local
+  APIs return dense only — `colbert` comes from a local
   `HashingEmbedder` so hybrid RRF + the multi-vector schema keep working
   (documented in-code as such, never claimed native). `dense_dim` is
   learned from a warmup probe at `connect()` — before the store opens —
@@ -73,7 +74,7 @@ them in a Qdrant vector store with postgres metadata; serves a REST
 - `crates/ragnarok-store` — `VectorEngine` over a **Qdrant server**
   (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
   quant pinned, `doc_id` keyword payload index; dense-only bridge —
-  colbert multivector returns in R2, lexical sparse retired in R1.5) +
+  colbert multivector returns in R2) +
   `MetadataDb` (postgres — the only metadata backend since S9) +
   `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore disabled until R2).
   BM25 lexical channel (R1.2, ADR-1 flavor `sparse`): app-side BM25 —
@@ -85,9 +86,14 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   (df counts chunks; deletes re-tokenize stored text); `bm25_ensure_stats`
   rebuilds on drift at engine open. Named sparse vector `bm25` on the
   collection; `create_vector_name` upgrades pre-R1.2 collections.
-  Config `[retrieval.bm25]` (`flavor=sparse|fulltext`, k1, b,
-  refresh knobs; `fulltext` stubbed until R1.3). The R1.1 spike
-  (`RAGNAROK_SPIKE_BM25`, `spike.rs`) can still redirect the channel.
+  Config `[retrieval]` (R1.4): `fusion=rrf`, `rrf_k`, `dense_weight`,
+  `bm25_weight`, `prefetch_factor` — request fields override per query;
+  channel errors degrade to the surviving channel. `[retrieval.bm25]`:
+  `flavor=sparse|fulltext` (R1.3 — qdrant payload text index, Snowball
+  `language`), k1, b, refresh knobs. The hashing-sparse channel and
+  postgres tsvector `lexical_search` were retired in R1.5; `mode=lexical`
+  now means BM25-channel-only. The R1.1 spike (`RAGNAROK_SPIKE_BM25`,
+  `spike.rs`) can still redirect the channel.
 - `crates/ragnarok-resource` — RAM/CPU telemetry, budget math,
   backpressure semaphore
 - `crates/ragnarok-corpusgen` — deterministic synthetic eval corpus
@@ -197,7 +203,7 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   (`token_type_ids` only when the graph asks for it), outputs resolve
   dynamically (`sentence_embedding`/`dense_vecs`, else
   `last_hidden_state`/`token_embeddings` → spec pooling for dense +
-  resampled rows for ColBERT 128d — sparse stays empty on s-t exports),
+  resampled rows for ColBERT 128d),
   `embed_batch` pads to max seq and runs ONE forward for the batch,
   query/doc prefixing rides on the text. ORT env is a process singleton
   (`ep::environment()` — embedder and reranker share it, a second

@@ -9,7 +9,7 @@ for bare-metal and configuration details.
 
 ## Highlights
 
-- **Hybrid retrieval** — dense + sparse + ColBERT (MaxSim) fused by RRF,
+- **Hybrid retrieval** — dense + BM25 + ColBERT (MaxSim) fused by weighted RRF,
   optional cross-encoder reranking, MMR diversification, PRF expansion,
   HyDE, plus a pure keyword mode (BM25).
 - **On-demand sources** — remote originals are never copied; documents are
