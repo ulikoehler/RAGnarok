@@ -1,8 +1,9 @@
 # RAGnarök Retrieval Redesign — Ticket Series
 
-**Status:** ACTIVE — S (storage transition), R0 (measurement harness)
-and R1 (BM25 hybrid, tickets #13–#19) are implemented on `main`;
-R1.8 epic closeout is the remaining ticket. Implementation-facing
+**Status:** ACTIVE — S (storage transition), R0 (measurement harness),
+R1 (BM25 hybrid) and R2 (configurable multitoken representation) are
+implemented on `main` with epic closeouts in `closeouts/`; R3 (email
+quote dedup) is in progress. Implementation-facing
 tickets live in **GitHub issues** (see below).
 **Author:** analysis of `main` @ `f2f75df` (v2.0), revised by the
 postgres pivot (`PG0-storage-architecture-decision.md` — decisions

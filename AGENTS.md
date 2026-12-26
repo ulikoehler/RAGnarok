@@ -475,8 +475,10 @@ epics [#41](https://github.com/ulikoehler/RAGnarok/issues/41)–[#46](https://gi
 with tickets #1–#48. **Done:** epic S (postgres+qdrant storage),
 R0 (measurement harness), R1 (BM25 hybrid — sparse+fulltext flavors,
 weighted RRF, IDF refresh; closeout `docs/redesign/closeouts/
-R1-bm25-hybrid.md`). **In progress:** R2 configurable multitoken
-representation — embedder contract v2 `EmbeddingOutput{dense,
+R1-bm25-hybrid.md`), R2 (configurable multitoken
+representation — closeout `docs/redesign/closeouts/R2-multivec.md`).
+**In progress:** R3 email quote dedup (parallel work stream).
+R2 detail: embedder contract v2 `EmbeddingOutput{dense,
 tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
 `colbert` multivec storage at turbo4/max_sim (R2.4) and query-side
 MaxSim rescore (R2.5) all gated by `[multivec] enabled` (default off;
