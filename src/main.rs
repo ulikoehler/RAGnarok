@@ -1578,88 +1578,15 @@ fn synth_mail(rng: &mut XorShift, body_words: usize, quote_depth: usize) -> Stri
 /// writes are migrations-on-connect (same as every other command) and
 /// the optional `--out` file.
 async fn storage_report(json: bool, out: Option<PathBuf>, cfg: &RagnarokConfig) -> Result<()> {
-    use ragnarok_core::storage_report as sr;
-
     let meta = open_metadata(cfg).await?;
-    let pg = meta.storage_stats().await?;
-    let mv = meta.multivec_row_stats().await?;
 
     let qcfg = cfg.storage.qdrant_config();
     let collection = qcfg.resolved_collection();
-    let engine = ragnarok_store::VectorEngine::inspect(&qcfg.resolved_url(), &collection).await?;
-    let vstats = engine.collection_stats().await?;
-
-    let (present, points, segments, indexed, dim, quantized) = match &vstats {
-        Some(s) => (
-            true,
-            s.points_count,
-            s.segments_count,
-            s.indexed_vectors_count,
-            s.vector_dim,
-            s.quantized,
-        ),
-        None => (false, 0, 0, 0, None, false),
-    };
-    let vec_est = sr::estimate_vector_bytes(points, dim, quantized);
-
-    let report = sr::StorageReport {
-        schema: 1,
-        generated_at: chrono::Utc::now().to_rfc3339(),
-        postgres: sr::PostgresSection {
-            database_bytes: pg.database_bytes,
-            tables: pg
-                .tables
-                .iter()
-                .map(|t| sr::PostgresTable {
-                    table: t.table.clone(),
-                    total_bytes: t.total_bytes,
-                    heap_bytes: t.heap_bytes,
-                    index_bytes: t.index_bytes,
-                })
-                .collect(),
-        },
-        vector: sr::VectorSection {
-            collection,
-            present,
-            points_count: points,
-            segments_count: segments,
-            indexed_vectors_count: indexed,
-            vector_dim: dim,
-            quantized,
-            estimated_bytes: vec_est,
-            methodology: sr::VECTOR_METHODOLOGY.into(),
-        },
-        corpus: sr::CorpusSection {
-            documents: pg.documents,
-            chunks: pg.chunks,
-            avg_chunk_tokens: pg.avg_chunk_tokens,
-            source_bytes: pg.source_bytes,
-            text_bytes: pg.text_bytes,
-        },
-        derived: sr::compute_derived(
-            pg.database_bytes,
-            vec_est,
-            pg.chunks,
-            pg.text_bytes,
-            pg.source_bytes,
-        ),
-        multivec: sr::MultivecSection {
-            chunks_with_rows: mv.chunks_with_rows,
-            chunks_without_rows: mv.chunks_without_rows,
-            total_rows: mv.total_rows,
-            avg_rows: mv.avg_rows,
-            p95_rows: mv.p95_rows,
-            by_doc_type: mv
-                .by_doc_type
-                .iter()
-                .map(|t| sr::MultivecDocType {
-                    doc_type: t.doc_type.clone(),
-                    chunks_with_rows: t.chunks_with_rows,
-                    avg_rows: t.avg_rows,
-                })
-                .collect(),
-        },
-    };
+    // shared assembly (pgmeta::storage_report) — also used by the
+    // eval harness so CLI and in-process measurements are identical
+    let report = meta
+        .storage_report(&qcfg.resolved_url(), &collection)
+        .await?;
 
     let json_text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = out {

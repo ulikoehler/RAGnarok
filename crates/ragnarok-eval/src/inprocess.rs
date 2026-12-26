@@ -5,7 +5,7 @@
 
 use crate::golden::{self, GoldenQuery};
 use crate::score;
-use crate::{CorpusInfo, Metrics, QueryResult, RunArtifact, SearchTuning};
+use crate::{CorpusInfo, Metrics, Provenance, QueryResult, RunArtifact, SearchTuning};
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use ragnarok_core::config::{MultivecConfig, RetrievalConfig};
@@ -186,6 +186,17 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     } else {
         None
     };
+    // R2.7: full storage report (pg sizes + qdrant estimate + colbert
+    // rows + amplification) captured while the throwaway backends are
+    // still alive — lands in provenance.storage like a daemon-side
+    // `ragnarok storage-report --json`.
+    let storage_report = match meta.storage_report(col.grpc_url(), col.name()).await {
+        Ok(r) => serde_json::to_value(r).ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "eval: storage report capture failed");
+            None
+        }
+    };
     tracing::info!(
         docs = stats.documents,
         ingest_ms,
@@ -249,6 +260,16 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     }
     artifact.ingest_ms = Some(ingest_ms);
     artifact.multivec_rows = multivec_rows;
+    if storage_report.is_some() {
+        artifact.provenance = Some(Provenance {
+            commit: None,
+            embedder: Some("hashing".to_string()),
+            storage: storage_report,
+            notes: Some(
+                "in-process throwaway backends; storage report captured pre-teardown".into(),
+            ),
+        });
+    }
     Ok(artifact)
 }
 

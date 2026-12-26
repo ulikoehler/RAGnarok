@@ -82,8 +82,14 @@ pub struct VectorSection {
     pub indexed_vectors_count: u64,
     pub vector_dim: Option<u64>,
     pub quantized: bool,
-    /// Derived estimate — see [`estimate_vector_bytes`].
+    /// Derived estimate — see [`estimate_vector_bytes`] plus the
+    /// ColBERT multivector estimate ([`COLBERT_ROW_BYTES`] × stored
+    /// rows) when `[multivec]` rows exist.
     pub estimated_bytes: i64,
+    /// The multivec share of `estimated_bytes` (0 when no rows are
+    /// stored) — lets operators see what the row policy costs.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub colbert_estimated_bytes: i64,
     /// Human-readable formula summary, duplicated into JSON so the
     /// artifact is self-describing.
     pub methodology: String,
@@ -115,6 +121,21 @@ pub struct DerivedSection {
     pub amplification_vs_text: Option<f64>,
     /// Same ratio against original source bytes.
     pub amplification_vs_source: Option<f64>,
+}
+
+/// Effective on-disk bytes per stored ColBERT token row (R2.6):
+/// turbo4 128d × 4 bit = 64 B payload + ~8 B per-row bookkeeping.
+/// Calibrated at ~72 B/row against the R2.4 bench (~4.5 KiB/chunk
+/// steady-state at the old fixed 64-row budget).
+pub const COLBERT_ROW_BYTES: i64 = 72;
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// Estimated on-disk bytes for `total_colbert_rows` stored token rows.
+pub fn estimate_colbert_bytes(total_colbert_rows: i64) -> i64 {
+    total_colbert_rows.max(0) * COLBERT_ROW_BYTES
 }
 
 /// Estimated on-disk bytes for the vector store given the collection
@@ -248,6 +269,7 @@ mod tests {
                 vector_dim: Some(1024),
                 quantized: true,
                 estimated_bytes: 16800,
+                colbert_estimated_bytes: 0,
                 methodology: VECTOR_METHODOLOGY.into(),
             },
             corpus: CorpusSection {

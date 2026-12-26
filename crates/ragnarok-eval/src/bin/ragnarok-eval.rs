@@ -40,6 +40,25 @@ impl From<Bm25FlavorArg> for Bm25Flavor {
     }
 }
 
+/// `[multivec] selection` strategy for in-process A/B runs (R2.7).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TokenSelectionArg {
+    First,
+    Uniform,
+    Attention,
+}
+
+impl From<TokenSelectionArg> for ragnarok_core::config::TokenSelection {
+    fn from(v: TokenSelectionArg) -> Self {
+        use ragnarok_core::config::TokenSelection;
+        match v {
+            TokenSelectionArg::First => TokenSelection::First,
+            TokenSelectionArg::Uniform => TokenSelection::Uniform,
+            TokenSelectionArg::Attention => TokenSelection::Attention,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "ragnarok-eval",
@@ -88,6 +107,10 @@ struct Cli {
     /// default-off type; R2.6).
     #[arg(long, value_delimiter = ',')]
     multivec_enable_types: Vec<String>,
+    /// Document-row selection strategy (R2.7 matrix runs; default
+    /// uniform).
+    #[arg(long, value_enum)]
+    multivec_selection: Option<TokenSelectionArg>,
     /// Extra latency-only query passes (in-process only; R1.6 spike).
     #[arg(long, default_value_t = 1)]
     repeat: usize,
@@ -223,6 +246,9 @@ async fn main() -> anyhow::Result<()> {
                     for t in &cli.multivec_enable_types {
                         mv.doc_types.insert(t.clone(), true);
                     }
+                    if let Some(s) = cli.multivec_selection {
+                        mv.selection = s.into();
+                    }
                     mv
                 },
                 repeat: cli.repeat,
@@ -272,11 +298,24 @@ async fn main() -> anyhow::Result<()> {
             ),
             None => None,
         };
+        // Merge over any provenance the target already attached
+        // (in-process runs capture provenance.storage themselves —
+        // R2.7); explicit flags win, unset fields keep the target's.
+        let prev = artifact.provenance.take();
         artifact.provenance = Some(ragnarok_eval::Provenance {
-            commit: cli.commit.clone(),
-            embedder: cli.embedder.clone(),
-            storage,
-            notes: cli.notes.clone(),
+            commit: cli
+                .commit
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.commit.clone())),
+            embedder: cli
+                .embedder
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.embedder.clone())),
+            storage: storage.or_else(|| prev.as_ref().and_then(|p| p.storage.clone())),
+            notes: cli
+                .notes
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.notes.clone())),
         });
     }
 

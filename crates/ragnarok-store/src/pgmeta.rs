@@ -2451,6 +2451,102 @@ impl MetadataDb {
                 .collect(),
         })
     }
+
+    /// Assemble the full R0.1 [`StorageReport`]: postgres sizes +
+    /// qdrant collection stats + corpus counts + derived ratios,
+    /// including the R2.6 ColBERT row estimate. Shared by the
+    /// `ragnarok storage-report` CLI and the eval harness so both
+    /// measure identically. Read-only (migrations already ran at
+    /// connect).
+    pub async fn storage_report(
+        &self,
+        qdrant_url: &str,
+        collection: &str,
+    ) -> Result<ragnarok_core::storage_report::StorageReport> {
+        use ragnarok_core::storage_report as sr;
+
+        let pg = self.storage_stats().await?;
+        let mv = self.multivec_row_stats().await?;
+        let engine = crate::vector::VectorEngine::inspect(qdrant_url, collection).await?;
+        let vstats = engine.collection_stats().await?;
+
+        let (present, points, segments, indexed, dim, quantized) = match &vstats {
+            Some(s) => (
+                true,
+                s.points_count,
+                s.segments_count,
+                s.indexed_vectors_count,
+                s.vector_dim,
+                s.quantized,
+            ),
+            None => (false, 0, 0, 0, None, false),
+        };
+        let vec_est = sr::estimate_vector_bytes(points, dim, quantized);
+        // R2.6: the `colbert` multivector is a second on-disk vector
+        // storage the dense-only model doesn't see — add the measured
+        // per-row estimate so amplification reflects reality.
+        let colbert_est = sr::estimate_colbert_bytes(mv.total_rows);
+
+        Ok(sr::StorageReport {
+            schema: 1,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            postgres: sr::PostgresSection {
+                database_bytes: pg.database_bytes,
+                tables: pg
+                    .tables
+                    .iter()
+                    .map(|t| sr::PostgresTable {
+                        table: t.table.clone(),
+                        total_bytes: t.total_bytes,
+                        heap_bytes: t.heap_bytes,
+                        index_bytes: t.index_bytes,
+                    })
+                    .collect(),
+            },
+            vector: sr::VectorSection {
+                collection: collection.to_string(),
+                present,
+                points_count: points,
+                segments_count: segments,
+                indexed_vectors_count: indexed,
+                vector_dim: dim,
+                quantized,
+                estimated_bytes: vec_est + colbert_est,
+                colbert_estimated_bytes: colbert_est,
+                methodology: sr::VECTOR_METHODOLOGY.into(),
+            },
+            corpus: sr::CorpusSection {
+                documents: pg.documents,
+                chunks: pg.chunks,
+                avg_chunk_tokens: pg.avg_chunk_tokens,
+                source_bytes: pg.source_bytes,
+                text_bytes: pg.text_bytes,
+            },
+            derived: sr::compute_derived(
+                pg.database_bytes,
+                vec_est + colbert_est,
+                pg.chunks,
+                pg.text_bytes,
+                pg.source_bytes,
+            ),
+            multivec: sr::MultivecSection {
+                chunks_with_rows: mv.chunks_with_rows,
+                chunks_without_rows: mv.chunks_without_rows,
+                total_rows: mv.total_rows,
+                avg_rows: mv.avg_rows,
+                p95_rows: mv.p95_rows,
+                by_doc_type: mv
+                    .by_doc_type
+                    .iter()
+                    .map(|t| sr::MultivecDocType {
+                        doc_type: t.doc_type.clone(),
+                        chunks_with_rows: t.chunks_with_rows,
+                        avg_rows: t.avg_rows,
+                    })
+                    .collect(),
+            },
+        })
+    }
 }
 
 /// Multivec row-count distribution from `chunks.colbert_rows` (R2.6).
