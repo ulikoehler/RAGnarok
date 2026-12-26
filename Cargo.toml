@@ -6,7 +6,7 @@ description = "RAGnarok — privacy-first embedded hybrid vector search & RAG en
 license = "MIT OR Apache-2.0"
 
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "spikes/r2.1/harness"]
 
 [workspace.package]
 edition = "2021"
