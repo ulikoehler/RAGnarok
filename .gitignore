@@ -12,3 +12,5 @@ package-lock.json
 # qdrant-edge test artifacts
 .qdrant-initialized
 qdrant.pid
+__pycache__/
+*.pyc

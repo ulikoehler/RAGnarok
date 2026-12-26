@@ -56,7 +56,10 @@ Each epic lives in its own file with tickets and sub-tickets:
 
 Cross-cutting: [breaking-changes.md](breaking-changes.md) is the
 R4.2 master inventory of retired/changed user-visible surfaces — the
-backbone of the R4.5 migration guide.
+backbone of the R4.5 migration guide. [drill.md](drill.md) (R4.3) is
+the executed fresh-install rehearsal; [rollback.md](rollback.md) (R4.4)
+is the failure-mode catalog with operator recovery commands, backed by
+`scripts/disaster-drill.py`.
 
 ---
 
