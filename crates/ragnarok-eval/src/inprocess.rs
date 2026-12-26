@@ -168,7 +168,11 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     pipeline.run_fs_source(docs_src, cancel.clone()).await;
     let stats = engine.stats().await?;
     let ingest_ms = ingest_start.elapsed().as_millis() as u64;
-    tracing::info!(docs = stats.documents, ingest_ms, "eval: ingestion complete");
+    tracing::info!(
+        docs = stats.documents,
+        ingest_ms,
+        "eval: ingestion complete"
+    );
 
     // --- queries ---------------------------------------------------------------
     let mut results = Vec::with_capacity(golden_queries.len());

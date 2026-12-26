@@ -2190,7 +2190,12 @@ mod bm25_refresh_tests {
         // interleave: zebra doc, then corpus growth, repeat — each new
         // zebra doc is indexed against a larger corpus (higher idf)
         for i in 0..4 {
-            let d = index(&e, &format!("/zebra{i}.txt"), "zebra identical payload token").await;
+            let d = index(
+                &e,
+                &format!("/zebra{i}.txt"),
+                "zebra identical payload token",
+            )
+            .await;
             let c = e
                 .meta
                 .chunks_for_document(d)
@@ -2215,15 +2220,24 @@ mod bm25_refresh_tests {
         assert_eq!(before.len(), 4);
         // same text, different point-in-time stats → divergent weights;
         // the earliest doc is under-weighted (idf grows with N)
-        assert_ne!(before[0], before[3], "stale weights must diverge: {before:?}");
-        assert!(before[0] < before[3], "early doc under-weighted: {before:?}");
+        assert_ne!(
+            before[0], before[3],
+            "stale weights must diverge: {before:?}"
+        );
+        assert!(
+            before[0] < before[3],
+            "early doc under-weighted: {before:?}"
+        );
 
         let cancel = CancellationToken::new();
         e.bm25_refresh(50, &cancel, &|_, _| {}).await.unwrap();
         let after = stored_zebra_weight(&e, &ids).await;
         assert_eq!(after.len(), 4);
         for w in &after {
-            assert_eq!(*w, after[0], "refreshed identical chunks must weigh identically");
+            assert_eq!(
+                *w, after[0],
+                "refreshed identical chunks must weigh identically"
+            );
         }
         // the refreshed weight differs from at least the stale extremes —
         // proof the vectors were actually rewritten, not just equalized
