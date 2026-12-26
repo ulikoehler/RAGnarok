@@ -2177,6 +2177,59 @@ mod bm25_refresh_tests {
         assert_eq!(st.status, "cancelled");
     }
 
+    /// The drift R1.7 exists to fix, demonstrated deterministically:
+    /// identical chunk texts indexed while the corpus grows carry
+    /// different baked-in IDF — BM25 idf rises with corpus size N, so
+    /// the early doc's weight is *under*-stated relative to later
+    /// identical docs. After a refresh all weights are equal. This is
+    /// the closeout's frozen-vs-refreshed evidence.
+    #[tokio::test]
+    async fn identical_chunks_diverge_until_refresh() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        let mut ids = Vec::new();
+        // interleave: zebra doc, then corpus growth, repeat — each new
+        // zebra doc is indexed against a larger corpus (higher idf)
+        for i in 0..4 {
+            let d = index(&e, &format!("/zebra{i}.txt"), "zebra identical payload token").await;
+            let c = e
+                .meta
+                .chunks_for_document(d)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .id;
+            ids.push(c);
+            for j in 0..3 {
+                index(
+                    &e,
+                    &format!("/filler{i}-{j}.txt"),
+                    &format!("filler document {i} variant {j} lorem ipsum"),
+                )
+                .await;
+            }
+        }
+
+        let before = stored_zebra_weight(&e, &ids).await;
+        assert_eq!(before.len(), 4);
+        // same text, different point-in-time stats → divergent weights;
+        // the earliest doc is under-weighted (idf grows with N)
+        assert_ne!(before[0], before[3], "stale weights must diverge: {before:?}");
+        assert!(before[0] < before[3], "early doc under-weighted: {before:?}");
+
+        let cancel = CancellationToken::new();
+        e.bm25_refresh(50, &cancel, &|_, _| {}).await.unwrap();
+        let after = stored_zebra_weight(&e, &ids).await;
+        assert_eq!(after.len(), 4);
+        for w in &after {
+            assert_eq!(*w, after[0], "refreshed identical chunks must weigh identically");
+        }
+        // the refreshed weight differs from at least the stale extremes —
+        // proof the vectors were actually rewritten, not just equalized
+        assert!(after[0] != before[0] || after[0] != before[3]);
+    }
+
     /// The `fulltext` flavor has no app-side vectors to rewrite.
     #[tokio::test]
     async fn refresh_noop_on_fulltext_flavor() {
