@@ -289,7 +289,7 @@ impl IngestPipeline {
 
         let bytes = tokio::fs::read(path).await?;
         let doc_id = ragnarok_core::document_id(source_id, path_str);
-        self.index_bytes(source_id, doc_id, path_str, path, &bytes, hash)
+        self.index_bytes(source_id, doc_id, path_str, path, &bytes, hash, force)
             .await
     }
 
@@ -367,6 +367,7 @@ impl IngestPipeline {
                 Path::new(virtual_path),
                 bytes,
                 hash,
+                force,
             )
             .await?;
         // persist raw bytes so the document viewer can stream virtual docs
@@ -385,6 +386,7 @@ impl IngestPipeline {
         path: &Path,
         bytes: &[u8],
         hash: String,
+        force: bool,
     ) -> Result<IngestOutcome> {
         // heavy work admitted through the backpressure gate
         let _permit = self
@@ -416,6 +418,7 @@ impl IngestPipeline {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .map(chrono::DateTime::<Utc>::from),
+            force,
         )
         .await
     }
@@ -431,6 +434,7 @@ impl IngestPipeline {
         size: u64,
         hash: String,
         modified: Option<chrono::DateTime<Utc>>,
+        force: bool,
     ) -> Result<IngestOutcome> {
         // Attachments are lifted out before chunking — they ingest as
         // separate child documents, never mixed into the parent text.
@@ -526,7 +530,7 @@ impl IngestPipeline {
         // `parent#att:{name}` path — same dedup semantics as top-level
         // docs (unchanged content hash → Skipped).
         for (i, att) in attachments.into_iter().enumerate() {
-            self.ingest_attachment(source_id, path_str, parsed.doc_type, i, att)
+            self.ingest_attachment(source_id, path_str, parsed.doc_type, i, att, force)
                 .await;
         }
         Ok(IngestOutcome::Indexed)
@@ -597,6 +601,7 @@ impl IngestPipeline {
         container: ragnarok_core::DocType,
         idx: usize,
         att: ragnarok_core::model::AttachmentRef,
+        force: bool,
     ) {
         let child_path = format!("{parent_path}#att:{}", att.filename);
         if att.bytes.len() as u64 > self.max_file_bytes.load(Ordering::Relaxed) {
@@ -604,16 +609,18 @@ impl IngestPipeline {
             return;
         }
         let hash = crate::scanner::hash_bytes(&att.bytes);
-        if let Some(existing) = self
-            .engine
-            .meta
-            .get_document_by_path(source_id, &child_path)
-            .await
-            .ok()
-            .flatten()
-        {
-            if existing.hash == hash {
-                return; // unchanged → silent dedup (no event storm)
+        if !force {
+            if let Some(existing) = self
+                .engine
+                .meta
+                .get_document_by_path(source_id, &child_path)
+                .await
+                .ok()
+                .flatten()
+            {
+                if existing.hash == hash {
+                    return; // unchanged → silent dedup (no event storm)
+                }
             }
         }
         // the inner extension decides DocType — unsupported members skip
@@ -646,6 +653,7 @@ impl IngestPipeline {
             att.bytes.len() as u64,
             hash,
             None,
+            force,
         ))
         .await;
     }
@@ -977,6 +985,7 @@ impl IngestPipeline {
             size,
             hash,
             doc.modified,
+            force,
         )
         .await
     }

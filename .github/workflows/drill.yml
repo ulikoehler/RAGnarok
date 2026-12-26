@@ -1,0 +1,33 @@
+name: fresh-install-drill
+
+# R4.3 (#37): manual-only drill — it builds the daemon and runs the full
+# fresh-install script (fresh postgres+qdrant, fixture world, verification
+# battery, staleness/reindex exercise, failure injection). Too heavy for
+# per-PR CI; run it before releases or when deployment paths change.
+#
+#   gh workflow run fresh-install-drill.yml
+#   gh run watch
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "corpusgen profile"
+        required: false
+        default: "small"
+        type: choice
+        options: [small, ci]
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fresh-install drill
+        run: scripts/fresh-install-drill.py --profile "${{ inputs.profile }}"

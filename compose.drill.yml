@@ -1,0 +1,28 @@
+# Fresh-install drill override — used ONLY by
+# scripts/fresh-install-drill.py together with docker-compose.yml:
+#
+#   docker compose -p ragnarok-drill \
+#     -f docker-compose.yml -f compose.drill.yml up -d postgres qdrant
+#
+# Differences vs. the dev stack:
+#   * isolated host ports (15432/16333/16334) so the drill never collides
+#     with a developer's or CI's dev dependencies on 5432/6333/6334
+#   * qdrant storage on a bounded tmpfs (1 GiB) instead of a named volume:
+#     the disk-full failure injection can then fill the filesystem without
+#     ever touching the host disk, and "qdrant is derived state" is
+#     exercised implicitly (everything in it is rebuildable).
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:15432:5432"
+
+  qdrant:
+    ports:
+      - "127.0.0.1:16333:6333" # REST
+      - "127.0.0.1:16334:6334" # gRPC — what the daemon uses
+    volumes: !override
+      - type: tmpfs
+        target: /qdrant/storage
+        tmpfs:
+          size: 1073741824

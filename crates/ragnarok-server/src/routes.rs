@@ -626,6 +626,19 @@ pub(crate) async fn reingest_record(
 ) -> ragnarok_core::Result<ragnarok_crawler::pipeline::IngestOutcome> {
     // R4.1: reindex must bypass content-hash dedupe — unchanged files
     // still need re-embedding when their index stamps are stale.
+    // Attachment children (`parent#att:name`) own no blob or file — the
+    // parent container re-derives every member on re-parse, so recurse
+    // into it (its path never contains `#att:`, so this terminates).
+    if let Some((parent_path, _)) = rec.path.split_once("#att:") {
+        if let Some(parent) = st
+            .engine
+            .meta
+            .get_document_by_path(&rec.source_id, parent_path)
+            .await?
+        {
+            return Box::pin(reingest_record(st, &parent)).await;
+        }
+    }
     if let Some(blob) = st.engine.meta.get_blob(rec.id).await? {
         st.pipeline
             .ingest_virtual_reindex(&rec.source_id, &rec.path, &blob)
@@ -1428,25 +1441,30 @@ pub async fn healthz() -> impl IntoResponse {
 }
 
 /// `GET /readyz` — unauthenticated readiness probe. Returns 200 once the
-/// engine can serve searches: the metadata DB answers a trivial query and
-/// every configured model provisioner reports `Ready` (the hashing backend
-/// needs no model and is ready immediately). 503 while a model is still
-/// downloading or after a provisioning failure.
+/// engine can serve searches: the metadata DB answers a trivial query and,
+/// on the ONNX backend, the embedding model provisioner reports `Ready`.
+/// Hashing/remote need no local model; the reranker falls back to hybrid
+/// order while unprovisioned, so neither gates. 503 while an ONNX model
+/// is still downloading or after a provisioning failure.
 pub async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let db_ok = st.engine.stats().await.is_ok();
     let state_of = |p: &Option<Arc<ragnarok_inference::Provisioner>>| {
         p.as_ref().map(|p| p.status().read().unwrap().state)
     };
+    // Only the ONNX backend gates readiness on the embedding model —
+    // hashing needs no files and remote calls out over HTTP, so a fresh
+    // install on either must report ready without a model download.
+    // The reranker never gates: `inference.rerank` defaults on, a missing
+    // cross-encoder just falls back to hybrid order, and searches keep
+    // working while it downloads.
     let model = state_of(&st.provisioner);
     let rerank = if st.inference_rerank {
         state_of(&st.reranker_provisioner)
     } else {
         None
     };
-    let models_ready = [model, rerank]
-        .iter()
-        .flatten()
-        .all(|s| matches!(s, ragnarok_inference::ModelState::Ready));
+    let models_ready = st.inference_backend != ragnarok_core::InferenceBackend::Onnx
+        || model.is_none_or(|s| matches!(s, ragnarok_inference::ModelState::Ready));
     let ready = db_ok && models_ready;
     (
         if ready {
