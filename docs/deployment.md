@@ -341,6 +341,37 @@ untouched. Reindexing a document re-embeds its own registered content
 (ownership is sticky per doc), and registry rows for content a doc no
 longer embeds are released on reindex.
 
+### Dedup self-healing (`dedup_reindex_queue`, R3.4)
+
+Deleting a document that owns dedup paragraphs does not silently lose
+the content: `delete_document` enqueues ONE live carrier document per
+orphaned hash (lowest doc id among `dedup_refs` carriers that still
+exist) into `dedup_reindex_queue`, all in the delete transaction. A
+background task drains the queue every ~15 s idle, re-ingesting each
+carrier through the normal pipeline — forced past the
+unchanged-content-hash skip, since the source bytes didn't change but
+the index did. The carrier's re-ingestion hits the orphan rule
+(`claim_dedup` steals ownership rows whose owner document no longer
+exists, after a 5-minute grace so in-flight ingests aren't robbed)
+and re-embeds the paragraphs; refs repair themselves at chunk commit.
+Healing granularity is the whole carrier document — deliberate, no
+surgical re-embedding exists.
+
+Crash windows are safe by construction: queue rows persist until the
+carrier re-ingest commits, so a restart resumes where it left off.
+`POST /api/v1/admin/reindex`-style eventual consistency applies — a
+minutes-scale hole is the documented tradeoff.
+
+Operator surface:
+
+- `GET /api/v1/admin/dedup/audit` — read-only counts: registered
+  paragraphs, live vs missing owners, refs, queued carriers.
+- `POST /api/v1/admin/dedup/heal` — maintenance pass for states the
+  delete path can't see (crash windows, bugs): enqueues carriers for
+  orphaned hashes, drops registry rows whose content is genuinely
+  gone, drops queue rows pointing at deleted documents. Returns
+  `{enqueued, droppedOrphanRows, droppedQueueRows}`.
+
 ## Boot validation
 
 Before serving, the daemon:

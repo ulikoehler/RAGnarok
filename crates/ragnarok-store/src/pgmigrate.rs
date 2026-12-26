@@ -24,11 +24,15 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (2, include_str!("../migrations/0002_bm25_stats.sql")),
     (3, include_str!("../migrations/0003_chunk_colbert_rows.sql")),
     (4, include_str!("../migrations/0004_dedup_registry.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_dedup_reindex_queue.sql"),
+    ),
 ];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 4;
+pub const NEWEST_VERSION: i32 = 5;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))

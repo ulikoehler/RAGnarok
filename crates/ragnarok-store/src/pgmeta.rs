@@ -35,9 +35,10 @@ pub struct MetadataDb {
 /// and refs can never diverge from the chunk rows they describe.
 #[derive(Debug, Default)]
 pub struct DedupWrite {
-    /// para_hash values this document embeds — claimed via
-    /// `INSERT ... ON CONFLICT DO NOTHING` (first owner wins; a lost
-    /// race just means both docs carry the content).
+    /// para_hash values this document embeds — re-asserted via
+    /// `INSERT ... ON CONFLICT DO NOTHING` at chunk commit (the
+    /// authoritative claim already happened in `claim_dedup` before
+    /// embedding; this is an idempotent refresh alongside refs).
     pub claims: Vec<String>,
     /// para_hash values this document skipped — recorded in
     /// `dedup_refs` for owner-deletion healing (R3.4).
@@ -45,6 +46,28 @@ pub struct DedupWrite {
     /// Hash-scheme tag stored on claimed rows (e.g. `dedup_v1`).
     pub scheme: String,
 }
+
+/// Read-only dedup-registry consistency snapshot (R3.4 audit).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DedupAudit {
+    /// Total `dedup_paragraphs` rows.
+    pub registered: i64,
+    /// Rows whose owner document still exists.
+    pub owners_live: i64,
+    /// Rows whose owner document is gone (healing candidates).
+    pub owners_missing: i64,
+    /// Total `dedup_refs` carrier rows.
+    pub refs: i64,
+    /// Pending `dedup_reindex_queue` entries.
+    pub queued: i64,
+}
+
+/// Grace period before a missing-owner registry row may be stolen or
+/// healed (R3.4): a fresh claim may belong to an ingest still in
+/// flight (claim precedes `upsert_document`), so only rows older than
+/// this are provably dead. `delete_document` backdates confirmed-dead
+/// rows to 0, so the primary heal path never waits out the grace.
+const DEAD_OWNER_GRACE_SECS: i64 = 300;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     if let Some(db) = e.as_db_error() {
@@ -575,16 +598,49 @@ impl MetadataDb {
         tx.execute("DELETE FROM documents WHERE id=$1", &[&id_s])
             .await
             .map_err(pg_err)?;
-        // R3.3 dedup registry: this doc's skip-records die with it, and
-        // hashes it owned become unregistered — the safe direction,
-        // since unregistered content is always re-indexed (orphan
-        // rule) rather than silently lost. Refs other docs hold to
-        // those hashes stay for R3.4 healing.
+        // R3.3/R3.4 dedup registry: this doc's skip-records die with
+        // it. For hashes it OWNED, propagation runs in the same
+        // transaction (issue #31): each orphaned hash enqueues its
+        // single best live carrier (lowest doc id among dedup_refs
+        // docs that still exist) for re-ingest; hashes with no live
+        // carrier are genuinely gone and their registry rows drop.
+        // Refs other docs hold survive either way — they are the
+        // carrier map healing walks.
         tx.execute("DELETE FROM dedup_refs WHERE doc_id=$1", &[&id_s])
             .await
             .map_err(pg_err)?;
+        // a deleted doc can never be healed — drop any pending
+        // reingest queue row pointing at it
+        tx.execute("DELETE FROM dedup_reindex_queue WHERE doc_id=$1", &[&id_s])
+            .await
+            .map_err(pg_err)?;
         tx.execute(
-            "DELETE FROM dedup_paragraphs WHERE owner_doc_id=$1",
+            "WITH owned AS (
+                 SELECT hash FROM dedup_paragraphs WHERE owner_doc_id=$1
+             ),
+             carriers AS (
+                 SELECT DISTINCT ON (r.para_hash) r.para_hash AS hash, r.doc_id
+                 FROM dedup_refs r
+                 JOIN documents d ON d.id = r.doc_id
+                 WHERE r.doc_id <> $1
+                   AND r.para_hash IN (SELECT hash FROM owned)
+                 ORDER BY r.para_hash, r.doc_id
+             ),
+             kept AS (
+                 UPDATE dedup_paragraphs p
+                 SET first_seen_at = 0
+                 WHERE p.owner_doc_id=$1
+                   AND p.hash IN (SELECT hash FROM carriers)
+             ),
+             enq AS (
+                 INSERT INTO dedup_reindex_queue(doc_id, enqueued_at)
+                 SELECT doc_id, (extract(epoch from now()))::bigint
+                 FROM carriers
+                 ON CONFLICT (doc_id) DO NOTHING
+             )
+             DELETE FROM dedup_paragraphs p
+             WHERE p.owner_doc_id=$1
+               AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.hash = p.hash)",
             &[&id_s],
         )
         .await
@@ -760,6 +816,24 @@ impl MetadataDb {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
         let hvec = hashes.to_vec();
+        // R3.4 orphan rule at claim time: a hash whose owner document
+        // no longer exists is treated as unregistered — steal the row
+        // so this doc becomes owner and embeds the content. Without
+        // this, a carrier re-ingesting after owner deletion would see
+        // "owned by other" and keep skipping — the content would stay
+        // unembedded forever.
+        tx.execute(
+            "UPDATE dedup_paragraphs p
+             SET owner_doc_id=$1,
+                 first_seen_at=(extract(epoch from now()))::bigint
+             WHERE p.hash = ANY($2::text[])
+               AND p.owner_doc_id <> $1
+               AND p.first_seen_at < (extract(epoch from now()))::bigint - $3
+               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)",
+            &[&doc_id, &hvec, &DEAD_OWNER_GRACE_SECS],
+        )
+        .await
+        .map_err(pg_err)?;
         tx.execute(
             "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id, first_seen_at)
              SELECT u.h, $2, $1, (extract(epoch from now()))::bigint
@@ -829,6 +903,135 @@ impl MetadataDb {
             .iter()
             .map(|r| r.get::<usize, String>(0usize))
             .collect())
+    }
+
+    /// R3.4: pending owner-deletion healing — carrier document ids
+    /// awaiting re-ingest, oldest first.
+    pub async fn dedup_queue_pending(&self, limit: i64) -> Result<Vec<String>> {
+        let client = self.conn().await?;
+        let rows = client
+            .query(
+                "SELECT doc_id FROM dedup_reindex_queue ORDER BY enqueued_at LIMIT $1",
+                &[&limit],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| r.get::<usize, String>(0usize))
+            .collect())
+    }
+
+    /// R3.4: ack a healed carrier — call ONLY after its re-ingest
+    /// committed, so a crash mid-drain resumes instead of losing work.
+    pub async fn dedup_queue_ack(&self, doc_id: &str) -> Result<()> {
+        let client = self.conn().await?;
+        client
+            .execute(
+                "DELETE FROM dedup_reindex_queue WHERE doc_id=$1",
+                &[&doc_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// R3.4 maintenance pass (`POST /admin/dedup/heal`): scans for
+    /// inconsistent registry state and repairs what it can, all in one
+    /// transaction —
+    /// * orphaned owners (owner doc missing) WITH live carriers and no
+    ///   pending queue row → enqueue the best carrier per hash;
+    /// * orphaned owners with NO live carrier → drop the registry row
+    ///   (content genuinely gone);
+    /// * queue rows pointing at deleted carriers → drop them (the
+    ///   orphan scan above re-enqueues a live alternate where one
+    ///   exists).
+    ///
+    /// Returns (enqueued, dropped_orphan_rows, dropped_queue_rows).
+    pub async fn dedup_heal(&self) -> Result<(u64, u64, u64)> {
+        let mut client = self.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let enq = tx
+            .execute(
+                "WITH orphaned AS (
+                     SELECT p.hash FROM dedup_paragraphs p
+                     WHERE p.first_seen_at < (extract(epoch from now()))::bigint - $1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id
+                     )
+                 ),
+                 carriers AS (
+                     SELECT DISTINCT ON (r.para_hash) r.para_hash AS hash, r.doc_id
+                     FROM dedup_refs r
+                     JOIN documents d ON d.id = r.doc_id
+                     WHERE r.para_hash IN (SELECT hash FROM orphaned)
+                     ORDER BY r.para_hash, r.doc_id
+                 )
+                 INSERT INTO dedup_reindex_queue(doc_id, enqueued_at)
+                 SELECT doc_id, (extract(epoch from now()))::bigint
+                 FROM carriers
+                 ON CONFLICT (doc_id) DO NOTHING",
+                &[&DEAD_OWNER_GRACE_SECS],
+            )
+            .await
+            .map_err(pg_err)?;
+        let dropped_orphans = tx
+            .execute(
+                "WITH orphaned AS (
+                     SELECT p.hash FROM dedup_paragraphs p
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id
+                     )
+                 )
+                 DELETE FROM dedup_paragraphs p
+                 WHERE p.hash IN (SELECT hash FROM orphaned)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM dedup_refs r
+                       JOIN documents d ON d.id = r.doc_id
+                       WHERE r.para_hash = p.hash
+                   )",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let dropped_queue = tx
+            .execute(
+                "DELETE FROM dedup_reindex_queue q
+                 WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = q.doc_id)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok((enq, dropped_orphans, dropped_queue))
+    }
+
+    /// R3.4 read-only consistency audit (`GET /admin/dedup/audit`):
+    /// registry/queue/documents cross-counts for operator health
+    /// checks — no mutation, safe to run anytime.
+    pub async fn dedup_audit(&self) -> Result<DedupAudit> {
+        let client = self.conn().await?;
+        let row = client
+            .query_one(
+                "SELECT
+                     (SELECT count(*) FROM dedup_paragraphs),
+                     (SELECT count(*) FROM dedup_paragraphs p
+                      WHERE EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)),
+                     (SELECT count(*) FROM dedup_paragraphs p
+                      WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)),
+                     (SELECT count(*) FROM dedup_refs),
+                     (SELECT count(*) FROM dedup_reindex_queue)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(DedupAudit {
+            registered: row.get(0),
+            owners_live: row.get(1),
+            owners_missing: row.get(2),
+            refs: row.get(3),
+            queued: row.get(4),
+        })
     }
 
     /// BM25 corpus-statistics snapshot for a set of terms: the

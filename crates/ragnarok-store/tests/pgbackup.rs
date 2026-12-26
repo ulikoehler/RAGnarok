@@ -71,6 +71,7 @@ const TABLES: &[(&str, i64)] = &[
     ("chunks", 1),
     ("dedup_paragraphs", 0),
     ("dedup_refs", 0),
+    ("dedup_reindex_queue", 0),
     ("documents", 2),
     ("filters", 1),
     ("grants", 1),

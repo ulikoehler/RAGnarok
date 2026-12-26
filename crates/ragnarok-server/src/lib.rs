@@ -19,6 +19,7 @@ pub mod auth;
 pub mod backup;
 pub mod bm25refresh;
 pub mod chat;
+pub mod dedupheal;
 pub mod mcp;
 pub mod metrics;
 pub mod rate_limit;
@@ -65,6 +66,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/admin/bm25/refresh", post(bm25refresh::start))
         .route("/api/v1/admin/bm25/status", get(bm25refresh::status))
         .route("/api/v1/admin/bm25/cancel", post(bm25refresh::cancel))
+        .route("/api/v1/admin/dedup/audit", get(dedupheal::audit))
+        .route("/api/v1/admin/dedup/heal", post(dedupheal::heal))
         .route("/api/v1/admin/restart", post(setup::restart))
         .route("/api/v1/setup", get(setup::status))
         .route("/api/v1/setup/done", post(setup::done))

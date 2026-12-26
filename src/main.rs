@@ -847,6 +847,15 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
         tracing::info!(hours = bm25_hours, "bm25 auto-refresh scheduler armed");
     }
 
+    // R3.4: dedup owner-deletion healing — drains dedup_reindex_queue,
+    // re-ingesting carrier docs so content owned by deleted documents
+    // is re-embedded (orphan rule re-assigns ownership).
+    {
+        let st = state.clone();
+        let cancel = rt.cancel.clone();
+        tokio::spawn(async move { ragnarok_server::dedupheal::run(st, cancel).await });
+    }
+
     // shutdown on ctrl-c / SIGTERM
     let cancel = rt.cancel.clone();
     tokio::spawn(async move {

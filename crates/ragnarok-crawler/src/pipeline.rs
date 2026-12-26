@@ -226,7 +226,8 @@ impl IngestPipeline {
     /// Explicit reindex (R4.1): identical to [`ingest_path`] but bypasses
     /// the path+hash dedupe skip — an operator reindex must re-embed so
     /// stale stamps (`embedder`, `mv_fp`, …) get rewritten even when the
-    /// content is unchanged.
+    /// content is unchanged. R3.4 dedup healing rides the same path:
+    /// the source bytes didn't change but the INDEX did.
     pub async fn ingest_path_reindex(
         &self,
         source_id: &SourceId,
@@ -2261,5 +2262,131 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             rec.metadata.get("dedup.deduped").map(String::as_str),
             Some("0")
         );
+    }
+    /// R3.4 end-to-end: delete the dedup owner → the quote-only
+    /// carrier is queued; a FORCED re-ingest (unchanged bytes, changed
+    /// index) steals the dead ownership via the orphan rule and
+    /// re-embeds the content — searchable again, refs repaired.
+    #[tokio::test]
+    async fn email_dedup_owner_delete_heals_on_reingest() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+            .await
+            .unwrap();
+        let reply_id = ragnarok_core::document_id(&src, "imap://INBOX/r1.eml");
+        let parent_id = ragnarok_core::document_id(&src, "imap://INBOX/p1.eml");
+        // reply contributed zero points — content lives only in parent
+
+        // delete the owner: propagation enqueues the carrier, keeps
+        // the registry row (dead owner), keeps the carrier's ref
+        assert!(p.engine.delete_document(parent_id).await.unwrap());
+        let pending = p.engine.meta.dedup_queue_pending(10).await.unwrap();
+        assert_eq!(pending, vec![reply_id.to_string()]);
+        let points_after_delete = dense_points(&p).await;
+        // content is now unfindable — the hole healing must close
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "owner deleted — content must be gone");
+
+        // non-forced re-ingest is a no-op (unchanged hash) — proving
+        // the forced path is what heals
+        let out = p
+            .ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            IngestOutcome::Skipped,
+            "non-forced must skip, got {out:?}"
+        );
+        assert_eq!(dense_points(&p).await, points_after_delete);
+
+        // forced re-ingest: claim steals the dead owner, quoted
+        // paragraphs embed, refs repair themselves
+        assert_eq!(
+            p.ingest_virtual_reindex(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        assert!(dense_points(&p).await > points_after_delete);
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "healed content must be searchable");
+        // ownership transferred to the carrier; its skip-refs are gone
+        let refs = p
+            .engine
+            .meta
+            .dedup_refs_for(&reply_id.to_string())
+            .await
+            .unwrap();
+        assert!(refs.is_empty(), "carrier now owns — refs repaired");
+        p.engine
+            .meta
+            .dedup_queue_ack(&reply_id.to_string())
+            .await
+            .unwrap();
+    }
+
+    /// R3.4 invariant: owner deletion racing a carrier's forced
+    /// re-ingest never double-embeds — end state is always exactly
+    /// one live owner and searchable content.
+    #[tokio::test]
+    async fn email_dedup_delete_ingest_race_stays_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+            .await
+            .unwrap();
+        let reply_id = ragnarok_core::document_id(&src, "imap://INBOX/r1.eml");
+        let parent_id = ragnarok_core::document_id(&src, "imap://INBOX/p1.eml");
+
+        // race: delete owner vs forced carrier re-ingest
+        let (del, ing) = tokio::join!(
+            p.engine.delete_document(parent_id),
+            p.ingest_virtual_reindex(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY),
+        );
+        del.unwrap();
+        ing.unwrap();
+
+        // whatever order they landed, drain any queued carrier work
+        // and reach the fixed point: content searchable, one owner
+        for _ in 0..3 {
+            let pending = p.engine.meta.dedup_queue_pending(10).await.unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            p.ingest_virtual_reindex(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+                .await
+                .unwrap();
+            for id in pending {
+                p.engine.meta.dedup_queue_ack(&id).await.unwrap();
+            }
+        }
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "content must survive the race");
+        // exactly one live owner for every formerly-quoted hash
+        let audit = p.engine.meta.dedup_audit().await.unwrap();
+        assert_eq!(audit.owners_missing, 0, "no dead owners may remain");
+        let _ = reply_id;
     }
 }
