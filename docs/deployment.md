@@ -124,7 +124,6 @@ reverse proxy in front of the HTTP port. `sslmode` values other than
 ```bash
 docker compose up -d --build
 curl -fsS http://localhost:7878/healthz
-curl -fsS http://localhost:6333/healthz   # via: docker compose port qdrant 6333
 ```
 
 Then log in at <http://localhost:7878>, add a filesystem source (mount
