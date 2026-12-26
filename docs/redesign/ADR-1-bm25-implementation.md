@@ -125,28 +125,55 @@ freezes it via `RAGNAROK_SPIKE_AVGDL_FREEZE` for measurement honesty).
    survives only because it is already implemented and costs nothing
    at query-planning time beyond the seq scan.
 
-## Decision (recommended)
+## Decision
 
-**Adopt F2 — qdrant server-side `qdrant/bm25` sparse inference — as the
-lexical channel of record**, with **F1 (app-side sparse BM25) as the
-documented fallback** if the inference-model dependency ever becomes
-unacceptable (e.g. qdrant downgrade below 1.20, or inference disabled
-in a hardened deployment).
+**Adopt F1 — application-side sparse-vector BM25 — as the lexical
+channel of record**, matching epic R1.2–R1.8 as written (flavor
+`"sparse"`, postgres corpus statistics, `[retrieval.bm25]` k1/b
+surface, R1.7 IDF-refresh machinery). **F2 (qdrant `qdrant/bm25`
+inference) is the documented alternative** — retained behind
+`RAGNAROK_SPIKE_BM25` in `spike.rs` as a config-flip fallback.
 
-Rationale: best fused metrics on every aggregate, smallest qdrant-side
-footprint, ~2 ms queries, zero tokenizer/BM25 code to maintain, scope
-pushdown identical to the dense channel, and the implementation is a
-thin wrapper over APIs `qdrant-client` 1.21 already exposes
-(`Document` vectors, `SparseVectorConfig`, `Query::Nearest`). F1's
-prototype (`spike.rs`) is retained in-tree behind
-`RAGNAROK_SPIKE_BM25` precisely so the fallback is a config flip, not a
-rewrite — per acceptance criteria it stays quarantined behind the env
-flag and is not on any production path by default.
+### Why F1 over F2 despite F2's headline numbers
 
-**Explicitly rejected:** F3 (dominated), F4-as-primary (weak pure
-lexical, no scope pushdown, unindexed latency). F4 stays implemented
-in `pgmeta.rs` as the zero-spike default — it is the correct behavior
-when `RAGNAROK_SPIKE_BM25` is unset.
+A paired per-query analysis on the run artifacts (120 queries, same
+corpus) shows the fused gap is **not statistically significant**:
+
+- fused r@10, F2−F1: mean +0.0123, SE 0.0090, **t = 1.37** (15 wins /
+  3 losses — driven by a handful of queries)
+- fused nDCG@10, F2−F1: t = 1.08
+- pure-lexical r@10, F1−F2: +0.0109, **t = 1.83** — directionally
+  *better* for F1
+- both beat dense-only decisively (t > 3.4)
+
+On quality the two are a statistical tie. F1 wins on everything the
+epic actually needs:
+
+1. **Control**: own tokenizer (the `simple`/snowball asymmetries that
+   made F4's en/de slices diverge don't apply), explicit k1/b in
+   `[retrieval.bm25]`, IDF formula under our control.
+2. **R1.7 stays meaningful**: corpus df/avgdl live in postgres tables
+   we own — IDF refresh is an operation we can expose, verify, and
+   test. With F2 the IDF statistics are opaque inside qdrant's sparse
+   index; "refresh" degenerates to "rebuild the collection".
+3. **No inference dependency**: works on any qdrant ≥1.8 with sparse
+   vectors; F2 requires the inference path (verified on 1.21.0, but it
+   is a newer, less-traveled feature).
+4. **Prototype already exists**: `spike.rs`'s App flavor is ~200 LOC
+   of tokenizer + BM25 weights + avgdl tracking, unit-tested for
+   upsert/delete/re-add consistency — R1.2 is mostly stats tables and
+   wiring, not research.
+
+F2's genuine advantages — zero app-side BM25 code, smallest storage
+(4.6 vs 5.0 MB), maintained-by-qdrant tokenizer — are real but do not
+outweigh losing control of the scoring function in a privacy-first
+embedded engine where retrieval quality *is* the product.
+
+**Explicitly rejected:** F3 (dominated on every axis), F4-as-primary
+(weak pure-lexical channel, no scope pushdown, ~190 ms unindexed
+queries, AND-only semantics). F4 stays implemented in `pgmeta.rs` as the
+zero-spike default — correct behavior when `RAGNAROK_SPIKE_BM25` is
+unset.
 
 ## Caveats / follow-ups for R1.2+
 
@@ -155,14 +182,17 @@ when `RAGNAROK_SPIKE_BM25` is unset.
   the harness makes this a 3-command operation.
 - `qdrant/bm25` model defaults (english stemming, stopwords, tokenizer)
   were not tuned; `Document.options` may expose k1/b/tokenizer
-  overrides — worth one experiment in R1.2 before locking parameters.
+  overrides — relevant only if the F2 fallback is ever promoted.
 - German decompounding is unaddressed by every flavor (as predicted in
   the epic); `de` gains came from plain term matching.
 - IDF/statistics freshness on incremental updates needs a dedicated
   check during R1.2 implementation (delete-heavy workloads, corpus
-  growth between restarts).
-- The spike collections are not covered by `storage-report` — R1.2
-  must add the companion collection to capacity planning if F2 wins.
+  growth between restarts). The spike prototype tracks avgdl/doc-count
+  in-memory and re-reads df per query — R1.2 moves df/N/avgdl into
+  postgres tables with transactional maintenance.
+- The spike's companion `{collection}-lexspike` collection is not
+  covered by `storage-report` — irrelevant once F1 lands (the sparse
+  vector lives on the main `chunks` collection as a named vector).
 - `docs/redesign/R1-bm25-vector-hybrid.md` §R1.1 still describes the
   pre-S9 FTS5-vs-shard-native decision; this ADR supersedes it.
 
