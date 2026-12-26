@@ -616,11 +616,12 @@ fn multivec_policy_drift_warns_at_boot() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stderr.contains("multivec index policy changed"),
-        "unexpected drift warning: {stderr}"
+        !stderr.contains("index staleness"),
+        "unexpected staleness warning: {stderr}"
     );
 
-    // changed index policy (different row cap) → warning fires
+    // changed index policy (different row cap) → the R4.1 unified
+    // staleness warning fires with the multivec dimension counted
     let cfg_b = write_cfg("row_budget = 32\n");
     let out = bin_engine()
         .args(["--config", &cfg_b, "search", "semantic"])
@@ -629,8 +630,8 @@ fn multivec_policy_drift_warns_at_boot() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("multivec index policy changed"),
-        "drift warning missing: {stderr}"
+        stderr.contains("index staleness") && stderr.contains("multivec=3"),
+        "staleness warning missing/wrong: {stderr}"
     );
 }
 
