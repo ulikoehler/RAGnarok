@@ -71,6 +71,7 @@ ragnarok search "<query>"           # hybrid search against the local index
 ragnarok sources                    # list configured sources
 ragnarok mcp                        # stdio MCP proxy (RAGNAROK_API/_TOKEN)
 ragnarok passwd <user>              # reset a user password (offline, kills sessions)
+ragnarok storage-report [--json]    # per-mechanism storage report (--out <file> too)
 ```
 
 Global flags: `--config <path>`, `--data-dir <path>`, `--bind <addr>`.
@@ -203,3 +204,8 @@ logical dump — consistent while running. Restore with
 `ragnarok restore-backup <file>`; vectors are derived state and can be
 rebuilt with `POST /api/v1/admin/reindex` after a restore. See
 [docs/deployment.md](docs/deployment.md).
+
+`ragnarok storage-report` reports per-mechanism storage: measured
+postgres table sizes, a documented estimate for the qdrant vector
+index, corpus counts, and amplification ratios — `--json` emits a
+versioned schema (`"schema": 1`) suitable for baseline diffs.

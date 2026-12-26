@@ -3262,6 +3262,7 @@ name = "ragnarok"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "hex",
  "ragnarok-core",

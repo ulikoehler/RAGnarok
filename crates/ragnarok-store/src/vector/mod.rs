@@ -155,6 +155,20 @@ fn chunk_id(id: &PointId) -> Option<ChunkId> {
     uuid::Uuid::from_str(u).ok().map(ChunkId::from_uuid)
 }
 
+/// Point/config counts qdrant reports for a collection — the raw
+/// material for `storage-report` byte estimates (R0.1).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CollectionStats {
+    pub points_count: u64,
+    pub segments_count: u64,
+    pub indexed_vectors_count: u64,
+    /// Named `dense` vector size, when the collection exists.
+    pub vector_dim: Option<u64>,
+    /// True when the dense vector carries a quantization config
+    /// (int8 scalar in our layout).
+    pub quantized: bool,
+}
+
 /// Combined engine: a `qdrant-client` handle + collection name. All
 /// methods are async — the server owns durability (WAL), so there is no
 /// local flush/snapshot step.
@@ -200,6 +214,59 @@ impl VectorEngine {
     /// Same as [`open`]; kept for call-site clarity.
     pub async fn create(url: &str, collection: &str, dense_dim: usize) -> Result<Self> {
         Self::open(url, collection, dense_dim).await
+    }
+
+    /// Connect for READ-ONLY inspection (`storage-report`): builds the
+    /// client and checks the server version, but never creates or
+    /// verifies the collection — a diagnostic must not write.
+    pub async fn inspect(url: &str, collection: &str) -> Result<Self> {
+        let client = Qdrant::from_url(url).build().map_err(|e| {
+            Error::VectorStore(format!(
+                "cannot reach qdrant at {} — is the service running? \
+                 (see docs/deployment.md): {e}",
+                scrub_url(url)
+            ))
+        })?;
+        check_server_version(&client, url).await?;
+        Ok(Self {
+            client,
+            collection: collection.to_string(),
+        })
+    }
+
+    /// What qdrant actually reports about the collection — counts and
+    /// config, no byte accounting (the server does not expose per-vector
+    /// storage sizes over the API; byte estimates are derived by the
+    /// caller, see `ragnarok_core::storage_report`). `None` when the
+    /// collection does not exist yet.
+    pub async fn collection_stats(&self) -> Result<Option<CollectionStats>> {
+        if !self
+            .client
+            .collection_exists(self.collection.as_str())
+            .await
+            .map_err(qdrant_err)?
+        {
+            return Ok(None);
+        }
+        let info = self.collection_info().await?;
+        let dense_params = info
+            .config
+            .and_then(|c| c.params)
+            .and_then(|p| p.vectors_config)
+            .and_then(|v| v.config)
+            .and_then(|c| match c {
+                vectors_config::Config::ParamsMap(mut map) => map.map.remove(VEC_DENSE),
+                _ => None,
+            });
+        Ok(Some(CollectionStats {
+            points_count: info.points_count.unwrap_or(0),
+            segments_count: info.segments_count,
+            indexed_vectors_count: info.indexed_vectors_count.unwrap_or(0),
+            vector_dim: dense_params.as_ref().map(|p| p.size),
+            quantized: dense_params
+                .map(|p| p.quantization_config.is_some())
+                .unwrap_or(false),
+        }))
     }
 
     /// Server version reported by `health_check` (for the boot summary).

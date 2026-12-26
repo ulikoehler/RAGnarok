@@ -26,9 +26,9 @@ pub use engine::{EngineStats, SearchEngine};
 pub use metadata::DocumentListFilter;
 pub use pg::{Pg, PgPoolStats};
 pub use pgbackup::RestoreReport;
-pub use pgmeta::MetadataDb;
+pub use pgmeta::{MetadataDb, PgStorageStats, TableSize};
 /// Historical handle name — postgres is the only metadata backend
 /// since S9 (the sqlite `MetadataStore` enum is gone).
 pub use pgmeta::MetadataDb as MetadataStore;
 pub use scope::{resolve_permitted, user_permitted};
-pub use vector::{maxsim, reciprocal_rank_fusion, ScoredPoint, VectorEngine};
+pub use vector::{maxsim, reciprocal_rank_fusion, CollectionStats, ScoredPoint, VectorEngine};

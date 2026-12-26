@@ -2079,6 +2079,93 @@ impl MetadataDb {
     pub fn pg_pool_stats(&self) -> crate::pg::PgPoolStats {
         self.pg.pool_stats()
     }
+
+    /// Everything `storage-report` needs from postgres in one pass:
+    /// database + per-table relation sizes, corpus counts, and the
+    /// raw-text/source byte totals the amplification ratio divides by.
+    pub async fn storage_stats(&self) -> Result<PgStorageStats> {
+        let client = self.conn().await?;
+
+        let db_bytes: i64 = client
+            .query_one("SELECT pg_database_size(current_database())::bigint", &[])
+            .await
+            .map_err(pg_err)?
+            .get(0);
+
+        let rows = client
+            .query(
+                "SELECT c.relname,
+                        pg_total_relation_size(c.oid)::bigint,
+                        pg_relation_size(c.oid)::bigint,
+                        pg_indexes_size(c.oid)::bigint
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public' AND c.relkind = 'r'
+                 ORDER BY c.relname",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        let tables = rows
+            .iter()
+            .map(|r| TableSize {
+                table: r.get(0),
+                total_bytes: r.get(1),
+                heap_bytes: r.get(2),
+                index_bytes: r.get(3),
+            })
+            .collect();
+
+        let row = client
+            .query_one(
+                "SELECT (SELECT count(*) FROM documents),
+                        (SELECT count(*) FROM chunks),
+                        COALESCE((SELECT sum(size) FROM documents), 0)::bigint,
+                        COALESCE((SELECT sum(octet_length(text)) FROM chunks), 0)::bigint,
+                        COALESCE((SELECT avg(token_count) FROM chunks), 0)::float8",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+
+        Ok(PgStorageStats {
+            database_bytes: db_bytes,
+            tables,
+            documents: row.get(0),
+            chunks: row.get(1),
+            source_bytes: row.get(2),
+            text_bytes: row.get(3),
+            avg_chunk_tokens: row.get(4),
+        })
+    }
+}
+
+/// Per-table on-disk accounting from `pg_total_relation_size` —
+/// heap + TOAST + indexes, exactly what `pg_dump`-level backups and
+/// `VACUUM` reports see.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TableSize {
+    pub table: String,
+    pub total_bytes: i64,
+    pub heap_bytes: i64,
+    pub index_bytes: i64,
+}
+
+/// Postgres half of the R0.1 storage report.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PgStorageStats {
+    /// `pg_database_size` — the whole database, all schemas' share of
+    /// the data directory included.
+    pub database_bytes: i64,
+    pub tables: Vec<TableSize>,
+    pub documents: i64,
+    pub chunks: i64,
+    /// `sum(documents.size)` — bytes of original source material.
+    pub source_bytes: i64,
+    /// `sum(octet_length(chunks.text))` — the chunked text actually
+    /// embedded/searched; the amplification denominator.
+    pub text_bytes: i64,
+    pub avg_chunk_tokens: f64,
 }
 
 /// `row_to_record` variant for JOINed result sets where document columns
