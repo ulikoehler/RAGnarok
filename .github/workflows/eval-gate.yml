@@ -21,27 +21,46 @@ on:
       - "Cargo.lock"
       - ".github/workflows/eval-gate.yml"
 
-env:
-  CARGO_TERM_COLOR: always
-  # Single source of truth for "which baseline is current".
-  CURRENT_BASELINE: eval/baselines/v2-postgres-dense-only.json
-
 jobs:
   eval:
     name: golden-set regression gate
     runs-on: ubuntu-latest
+    # Service containers instead of testsupport's spawned binaries —
+    # the spawned path downloads postgres/qdrant from GitHub releases,
+    # which rate-limits unauthenticated CI runners (403 on
+    # api.github.com). RAGNAROK_TEST_EXTERNAL makes testsupport use
+    # these instances; per-test isolation still applies (fresh
+    # database + collection per run).
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ragnarok
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ragnarok -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      qdrant:
+        image: qdrant/qdrant:v1.21.0
+        ports:
+          - 6333:6333
+          - 6334:6334
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && head -n1 <&3 | grep -q \" 200 \"'"
+          --health-interval 10s --health-timeout 5s --health-retries 12
+    env:
+      CARGO_TERM_COLOR: always
+      RAGNAROK_TEST_EXTERNAL: postgres://ragnarok:ci@127.0.0.1:5432/postgres,http://127.0.0.1:6333,http://127.0.0.1:6334
+      CURRENT_BASELINE: eval/baselines/v2-postgres-dense-only.json
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps (OCR parser)
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
-      - name: Cache test service binaries (postgres + qdrant)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ragnarok-testsupport
-          key: testbins-${{ hashFiles('Cargo.lock') }}
-          restore-keys: testbins-
       - name: Generate ci corpus (deterministic seed)
         run: cargo run -q -p ragnarok-corpusgen -- --profile ci --out "$RUNNER_TEMP/corpus"
       - name: Run eval against in-process backends
