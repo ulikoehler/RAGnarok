@@ -2981,8 +2981,9 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
             .any(|h| h["path"] == "j/invoice.txt"));
         assert!(hits[0]["chunk_index"].is_u64(), "chunk_index exposed");
 
-        // --- lexical mode: accepted, but the BM25 channel is a stub
-        // until epic R1 — no candidates, so no hits -------------
+        // --- lexical mode: postgres tsvector channel (R1 flavor-4) ---
+        // AND semantics — "Rechnung" + "Zahlungsziel" both occur in the
+        // invoice chunk, so it is the hit.
         let (code, hits) = post_j(
             &app,
             "/api/v1/search",
@@ -2991,7 +2992,13 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
         )
         .await;
         assert_eq!(code, StatusCode::OK);
-        assert!(hits.as_array().unwrap().is_empty(), "{hits}");
+        assert!(
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["path"] == "j/invoice.txt"),
+            "{hits}"
+        );
 
         // --- context endpoint ----------------------------------------
         let doc = st

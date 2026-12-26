@@ -94,7 +94,7 @@ pub fn reciprocal_rank_fusion(lists: &[&[ScoredPoint]], k: f32) -> Vec<ScoredPoi
     out
 }
 
-fn qdrant_err(e: QdrantError) -> Error {
+pub(crate) fn qdrant_err(e: QdrantError) -> Error {
     Error::VectorStore(format!("qdrant: {e}"))
 }
 
@@ -141,11 +141,11 @@ fn parse_version(v: &str) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-fn point_id(id: ChunkId) -> PointId {
+pub(crate) fn point_id(id: ChunkId) -> PointId {
     PointId::from(id.into_uuid().to_string())
 }
 
-fn chunk_id(id: &PointId) -> Option<ChunkId> {
+pub(crate) fn chunk_id(id: &PointId) -> Option<ChunkId> {
     let PointId {
         point_id_options: Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(u)),
     } = id

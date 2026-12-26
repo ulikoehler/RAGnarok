@@ -1,3 +1,4 @@
+use crate::spike::{SpikeFlavor, SpikeLexical};
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
 use crate::MetadataStore;
 use ragnarok_core::config::QdrantConfig;
@@ -38,6 +39,11 @@ pub struct SearchEngine {
     /// Cross-encoder rerank stage — absent on hashing builds unless one
     /// is attached explicitly (`with_reranker`).
     reranker: Option<Arc<dyn ragnarok_inference::Reranker>>,
+    /// R1.1 spike: optional BM25-flavor lexical channel writing to a
+    /// companion qdrant collection. `None` unless `RAGNAROK_SPIKE_BM25`
+    /// selects a flavor — then the lexical channel reads from the spike
+    /// instead of `meta.lexical_search`.
+    spike: Option<SpikeLexical>,
 }
 
 /// Fraction of fused candidates forwarded to MaxSim rescoring
@@ -56,6 +62,7 @@ impl SearchEngine {
             meta,
             embedder,
             reranker: None,
+            spike: None,
         }
     }
 
@@ -120,7 +127,18 @@ impl SearchEngine {
             dense_dim,
         )
         .await?;
-        Ok(Arc::new(Self::new(vectors, meta, embedder)))
+        let mut engine = Self::new(vectors, meta, embedder);
+        if let Some(flavor) = SpikeFlavor::from_env() {
+            engine.spike = Some(
+                SpikeLexical::open(
+                    &qdrant.resolved_url(),
+                    &qdrant.resolved_collection(),
+                    flavor,
+                )
+                .await?,
+            );
+        }
+        Ok(Arc::new(engine))
     }
 
     /// Store a fully-embedded document: metadata + chunk offsets + vectors.
@@ -161,6 +179,9 @@ impl SearchEngine {
         let stale_ids: Vec<ChunkId> = old_ids.difference(&new_ids).copied().collect();
         if !stale_ids.is_empty() {
             vectors.remove_many(&stale_ids).await?;
+            if let Some(spike) = &self.spike {
+                spike.remove_many(&stale_ids).await?;
+            }
         }
         // vectors first (cheap), then the metadata transaction —
         // postgres makes this genuinely async; no spawn_blocking.
@@ -170,6 +191,13 @@ impl SearchEngine {
             .map(|(c, t)| (c.id, doc_id.as_str(), t))
             .collect();
         vectors.upsert_batch(&items).await?;
+        if let Some(spike) = &self.spike {
+            let sitems: Vec<(ChunkId, &str, &str)> = chunks
+                .iter()
+                .map(|c| (c.id, doc_id.as_str(), c.text.as_str()))
+                .collect();
+            spike.upsert(&sitems).await?;
+        }
         meta.upsert_document(&record).await?;
         meta.replace_chunks(record.id, &chunks).await?;
         Ok(())
@@ -195,10 +223,16 @@ impl SearchEngine {
         for oid in orphans {
             if let Ok(cids) = self.meta.delete_document(oid).await {
                 let _ = self.vectors.remove_many(&cids).await;
+                if let Some(spike) = &self.spike {
+                    let _ = spike.remove_many(&cids).await;
+                }
             }
         }
         let chunk_ids = self.meta.delete_document(id).await?;
         self.vectors.remove_many(&chunk_ids).await?;
+        if let Some(spike) = &self.spike {
+            spike.remove_many(&chunk_ids).await?;
+        }
         Ok(true)
     }
 
@@ -221,14 +255,28 @@ impl SearchEngine {
     ) -> Result<Vec<SearchHit>> {
         // lexical mode: pure BM25 keyword search — no embedder call at all.
         if req.mode.as_deref() == Some("lexical") {
+            let cands: Vec<ScoredPoint> = match &self.spike {
+                Some(spike) => {
+                    spike
+                        .search(
+                            &req.query,
+                            req.limit.max(16),
+                            VectorEngine::scope_filter(perm),
+                        )
+                        .await?
+                }
+                None => self
+                    .meta
+                    .lexical_search(&req.query, req.limit.max(16))
+                    .await?
+                    .into_iter()
+                    .map(|(id, score)| ScoredPoint { id, score })
+                    .collect(),
+            };
             let mut hits = Vec::new();
-            for (rank, (cid, score)) in self
-                .meta
-                .lexical_search(&req.query, req.limit.max(16))
-                .await?
-                .into_iter()
-                .enumerate()
-            {
+            for (rank, cand) in cands.into_iter().enumerate() {
+                let cid = cand.id;
+                let score = cand.score;
                 if let Some((chunk, doc)) = self.meta.get_chunk_with_doc(cid).await? {
                     if !perm.allows(&doc.id.to_string()) {
                         continue;
@@ -275,19 +323,25 @@ impl SearchEngine {
         let filter = VectorEngine::scope_filter(perm);
         let dense_hits = self
             .vectors
-            .dense_search(&q.dense, req.dense_candidates, filter)
+            .dense_search(&q.dense, req.dense_candidates, filter.clone())
             .await?;
 
-        // stage 1b: BM25 keyword candidates — fusion list (stub until R1).
-        // Scope is enforced at enrichment (perm re-check); denied docs can
-        // occupy fusion slots but never leak into the returned hits.
+        // stage 1b: BM25 keyword candidates — fusion list. Reads the R1.1
+        // spike collection when `RAGNAROK_SPIKE_BM25` is set, else the
+        // postgres tsvector channel (R1 flavor-4). Scope is enforced at
+        // enrichment (perm re-check); denied docs can occupy fusion slots
+        // but never leak into the returned hits.
         let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
-            self.meta
-                .lexical_search(&req.query, req.fts_candidates)
-                .await?
-                .into_iter()
-                .map(|(id, score)| ScoredPoint { id, score })
-                .collect()
+            match &self.spike {
+                Some(spike) => spike.search(&req.query, req.fts_candidates, filter).await?,
+                None => self
+                    .meta
+                    .lexical_search(&req.query, req.fts_candidates)
+                    .await?
+                    .into_iter()
+                    .map(|(id, score)| ScoredPoint { id, score })
+                    .collect(),
+            }
         } else {
             Vec::new()
         };
@@ -449,12 +503,16 @@ impl SearchEngine {
             .dense_search(&q.dense, req.dense_candidates, None)
             .await?;
         let fts: Vec<ScoredPoint> = if req.fts_candidates > 0 {
-            self.meta
-                .lexical_search(&req.query, req.fts_candidates)
-                .await?
-                .into_iter()
-                .map(|(id, score)| ScoredPoint { id, score })
-                .collect()
+            match &self.spike {
+                Some(spike) => spike.search(&req.query, req.fts_candidates, None).await?,
+                None => self
+                    .meta
+                    .lexical_search(&req.query, req.fts_candidates)
+                    .await?
+                    .into_iter()
+                    .map(|(id, score)| ScoredPoint { id, score })
+                    .collect(),
+            }
         } else {
             Vec::new()
         };
@@ -646,10 +704,9 @@ mod tests {
         assert_eq!(cands[0].id, ragnarok_core::chunk_id(id, 0));
     }
 
-    /// The BM25 channel is a stub until epic R1 — `fts_candidates > 0`
-    /// currently contributes an empty list, so fused scores are identical
-    /// with the channel on or off. Restore the strict `s_on > s_off`
-    /// assertion when R1 lands the postgres lexical channel.
+    /// The postgres tsvector channel (R1 flavor-4) contributes real
+    /// candidates — a doc matching the lexical query must score higher
+    /// fused than with the channel disabled.
     #[tokio::test]
     async fn fts_channel_boosts_exact_term_candidates() {
         let (_t, _pg, _col, e) = engine().await;
@@ -664,7 +721,10 @@ mod tests {
 
         let s_on = with_fts.iter().find(|p| p.id == cid).map(|p| p.score);
         let s_off = without.iter().find(|p| p.id == cid).map(|p| p.score);
-        assert_eq!(s_on, s_off, "fts stub until R1: {s_on:?} vs {s_off:?}");
+        assert!(
+            s_on > s_off,
+            "lexical channel should boost the matching candidate: {s_on:?} vs {s_off:?}"
+        );
     }
 
     #[tokio::test]
@@ -1047,10 +1107,9 @@ mod lexical_tests {
     use super::tests::*;
     use ragnarok_core::SearchRequest;
 
-    /// mode=lexical skips the embedder entirely. The postgres BM25
-    /// channel is a stub until epic R1 — it currently returns no
-    /// candidates, so lexical mode yields no hits. Flip these
-    /// assertions back to keyword matching when R1 lands.
+    /// mode=lexical skips the embedder entirely and reads the postgres
+    /// tsvector channel (R1 flavor-4; the R1.1 spike env can redirect it
+    /// to a qdrant companion collection, but tests run without it).
     #[tokio::test]
     async fn lexical_mode_matches_keywords() {
         let (_t, _pg, _col, e) = engine().await;
@@ -1071,11 +1130,13 @@ mod lexical_tests {
         req.mode = Some("lexical".into());
         req.limit = 5;
         let hits = e.search(&req).await.unwrap();
-        assert!(hits.is_empty(), "lexical stub until R1: {hits:?}");
+        assert_eq!(hits.len(), 1, "expected only the invoice doc: {hits:?}");
+        assert_eq!(hits[0].path, "/invoice.txt");
     }
 
-    /// AND semantics (once R1 lands): all terms must occur — partial
-    /// matches drop out. Currently asserts the empty stub result.
+    /// AND semantics: `websearch_to_tsquery` requires every query term —
+    /// partial matches drop out. The R1.1 spike measured this as the
+    /// best-fusing pg variant (precision filter over dense recall).
     #[tokio::test]
     async fn lexical_and_semantics() {
         let (_t, _pg, _col, e) = engine().await;
@@ -1086,6 +1147,11 @@ mod lexical_tests {
         req.mode = Some("lexical".into());
         req.limit = 5;
         let hits = e.search(&req).await.unwrap();
-        assert!(hits.is_empty(), "lexical stub until R1: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            1,
+            "AND semantics drops partial matches: {hits:?}"
+        );
+        assert_eq!(hits[0].path, "/both.txt");
     }
 }
