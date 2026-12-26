@@ -1,0 +1,20 @@
+[package]
+name = "ragnarok-corpusgen"
+description = "Deterministic synthetic mail+fs corpus generator with quote ground truth (R0.3)"
+version = "2.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+ragnarok-crawler = { workspace = true }
+sha2.workspace = true
+tempfile = "3"
