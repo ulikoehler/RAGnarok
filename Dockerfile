@@ -36,6 +36,8 @@ COPY crates/ragnarok-ui/Cargo.toml crates/ragnarok-ui/Cargo.toml
 COPY build.rs ./build.rs
 COPY src ./src
 COPY crates ./crates
+# workspace member spikes/r2.1/harness must exist for manifest resolution
+COPY spikes/r2.1/harness ./spikes/r2.1/harness
 # overwrite any stale/copy-ignored assets with the real production build
 RUN rm -rf crates/ragnarok-ui/assets
 COPY --from=frontend /assets crates/ragnarok-ui/assets

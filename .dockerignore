@@ -9,5 +9,9 @@ data/
 .git/
 .github/
 docs/
+# spike fixtures/corpora are gitignored but huge on dev machines
+spikes/r2.1/fixtures/
+spikes/r2.1/corpus/
+spikes/r2.1/results/
 *.md
 !README.md
