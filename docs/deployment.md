@@ -5,6 +5,25 @@ PostgreSQL server (metadata system of record) and a Qdrant server
 (vector index). The supported path is Docker Compose; bare-metal is
 supported by pointing the same config at your own services.
 
+Companion docs: [drill.md](redesign/drill.md) (executed fresh-install
+rehearsal + timings), [rollback.md](redesign/rollback.md) (failure-mode
+catalog + disaster recovery), [breaking-changes.md](redesign/breaking-changes.md)
+(config keys that moved or were retired).
+
+## Quickstart (< 15 min to a working search)
+
+```bash
+docker compose up -d --build     # daemon + postgres + qdrant
+docker compose logs ragnarok | grep -i password   # bootstrap admin password
+# open http://localhost:7878 → log in → Settings → Quellen → add a
+# filesystem source (mount docs read-only, e.g. -v /docs:/docs:ro)
+```
+
+Ingest starts immediately; `GET /api/v1/documents` (or the Documents
+tab) shows progress. Search works with the deterministic hashing
+embedder — no model download needed. Everything below is reference;
+you can stop here and run a real deployment.
+
 ## Compose (recommended)
 
 ```bash
@@ -155,6 +174,46 @@ request fields win over config, `null`/absent falls back to `[retrieval]`.
 A channel that errors at query time degrades to the surviving channels
 with a warning in the log — the search still answers (same fallback
 philosophy as the rerank stage).
+
+### Embedding backend (`[inference]`)
+
+```toml
+[inference]
+backend = "auto"        # auto | onnx | hashing | remote
+provider = "auto"       # onnx EP: auto | cpu | vulkan | webgpu | coreml
+model = "bge-m3"        # registry id; changing it changes the vector
+                        # space → only_stale reindex (or full rebuild on
+                        # dim change)
+auto_provision = true   # download model files at boot / on demand
+rerank = true           # cross-encoder rerank of top-N fused hits
+workers = 2             # concurrent inference workers
+batch_size = 8          # texts per forward pass
+max_colbert_tokens = 512# candidate pool ceiling for multivec rows
+
+# remote backend (OpenAI-compatible /embeddings; dense only — BM25 is
+# computed store-side so lexical still works, but [multivec] must stay
+# disabled since remote APIs return no token rows):
+# remote_url = "http://ollama:11434/v1"
+# remote_model = "nomic-embed-text"        # required for backend="remote"
+# remote_dimensions = 768                  # optional passthrough
+# remote_api_key_env = "OPENAI_API_KEY"    # or remote_api_key (never logged)
+# remote_query_prefix = "search_query:"    # e.g. Nomic/E5-style prompts
+# remote_document_prefix = "search_document:"
+
+# onnx overrides (rarely needed):
+# model_dir / model_url / model_sha256      # provisioned model location/pin
+# reranker_dir / reranker_url / reranker_sha256  # bge-reranker-base mirror
+```
+
+`backend = "auto"` resolves to `onnx` only when the binary was built
+with the feature **and** the model is already on disk — it never
+triggers an implicit download on first boot; set `auto_provision` or
+call `POST /api/v1/inference/model/download`. `remote` sends document
+text off-machine — point `remote_url` at a local server to keep
+embeddings private. The UI Embedding tab reports the resolved backend,
+model state, and live download progress; `PUT /api/v1/inference`
+persists changes (embeddings are model-bound → `needsRestart`, no
+hot-swap).
 
 ### Multi-token representation (`[multivec]`)
 
@@ -390,6 +449,71 @@ Operator surface:
   orphaned hashes, drops registry rows whose content is genuinely
   gone, drops queue rows pointing at deleted documents. Returns
   `{enqueued, droppedOrphanRows, droppedQueueRows}`.
+
+## Operations runbook
+
+**Health.** `GET /healthz` — process alive (200 always). `GET /readyz` —
+can serve searches: 200 once the metadata DB answers and, on the ONNX
+backend, the embedding model is provisioned; hashing/remote report
+ready immediately and the reranker never gates (it falls back to
+hybrid order). `GET /metrics` — Prometheus. Wire `readyz` to your
+orchestrator; wire `healthz` to liveness.
+
+**Logs.** One JSON-ish tracing stream on stdout. Lines to watch:
+`index staleness: N of M documents need reindex` (boot warning, per
+R4.1), `storage backends validated` (boot summary with versions),
+`web fetch failed`/`imap` errors (per-source), `bm25 refresh` job
+lines, `reindex` job progress via `TelemetryEvent::Reindex` on
+`/ws/v1/events`.
+
+**Backups.** `POST /api/v1/admin/backup` snapshots postgres metadata
+to `<data_dir>/backups/*.pgdump.gz`; `GET /api/v1/admin/backup` lists,
+`GET/DELETE /api/v1/admin/backup/{name}` downloads/deletes. No built-in scheduler — cron an admin-token curl, and
+ship the files off-host (the `{name}` GET above downloads).
+Restore procedure and disaster catalog: [rollback.md](redesign/rollback.md).
+
+**BM25 IDF drift.** Sparse-flavor BM25 bakes corpus IDF at index time;
+as the corpus grows, weights drift. `auto_refresh_interval_hours > 0`
+schedules it, or `POST /api/v1/admin/bm25/refresh` manually (status at
+`GET /api/v1/admin/bm25/status`). Fulltext flavor needs nothing —
+qdrant recomputes.
+
+**Staleness & reindex.** `GET /api/v1/admin/staleness` reports
+per-dimension stale counts; `POST /api/v1/admin/reindex
+{"onlyStale": true}` fixes exactly those, `{}` rebuilds everything.
+The change→action matrix is the table under "Reindex & staleness".
+
+**Sizing (measured, `small` drill fixture ≈ 244 docs).** Boot →
+readyz ~1 s; ingest ~7–8 docs/s end-to-end on the hashing embedder
+(244 docs ≈ 30 s including watcher settle); `only_stale` reindex
+244 docs ≈ 9 s; qdrant-loss full rebuild ≈ 6 s; pg backup restore
+< 1 s for a ~90 KB metadata set. Scale roughly linearly with document
+count × embedder throughput — ONNX embedding dominates ingest time;
+hashing is the floor. Storage amplification is dominated by dense
+fp32 + pg metadata, not multivec rows (see R2.7 closeout for the
+honest amplification numbers).
+
+## Feature notes operators ask about
+
+- **Email dedup** masks *exact-duplicate normalized* quoted paragraphs
+  from the embedding input. It does **not** catch: marker-less inline
+  replies interleaved with new text (indistinguishable from new
+  content — safe direction, always indexed), HTML-only mails whose
+  quote structure was already flattened by `html_to_text`, and lines
+  starting with `|` or `}` (markdown-table/brace chars classify as
+  quote markers — accepted false-positive direction is *under*-dedup,
+  never data loss). `DocType::Email` only; attachments untouched.
+- **Disable multivec** when: `inference.backend = "remote"` (forced —
+  remote APIs return dense only, boot refuses otherwise), storage is
+  tight, or you don't need the late-interaction rescore — `enabled =
+  false` skips row extraction entirely and `weight = 0` skips the
+  rescore query. Quality cost is real but modest (R2.7: adaptive
+  multivec ≈ +3–7 % r@10 over dense+BM25 on the golden set).
+- **BM25 flavor**: `sparse` (default) is model-free, works everywhere,
+  and its vectors are tiny; `fulltext` uses qdrant's payload text
+  index — better linguistic matching (stemming, `language`) but costs
+  a full reindex to switch and stores text twice (payload + index).
+  Both fuse identically; pick per corpus, not per deployment.
 
 ## Boot validation
 
