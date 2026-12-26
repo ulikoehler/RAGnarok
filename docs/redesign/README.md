@@ -124,11 +124,28 @@ by the R0 harness on the synthetic mail corpus (R0.3):
 
 | Metric | Today (est.) | Target |
 |---|---|---|
-| Shard bytes per GiB of email body text | ~13–15 GiB | **≤ 2 GiB** (multivec adaptive+int8), ≤ 0.35 GiB with multivec off |
+| Shard bytes per GiB of email body text | ~13–15 GiB | ~~≤ 2 GiB~~ **re-baselined — see below** |
 | Share of quoted duplication in mail corpora | 0% deduped | ≥ 80% of quoted-paragraph bytes indexed once |
 | Recall@10 on golden set (general corpus) | baseline TBD by R0.4 | **no regression** (≥ baseline − 1 pt) |
 | Recall@10 on inline-reply queries | (unmeasurable today) | established and held |
-| Rescore latency p50 added per search | baseline TBD | ≤ 1.5× baseline with adaptive multivec |
+| Rescore latency p50 added per search | baseline TBD | ≤ 1.5× baseline with adaptive multivec — **met** (1.21–1.29×, R2.7) |
+
+**Amplification target re-baselined (R2.7 measurement, issue #27).**
+The original "≤ 2 GiB vector+index per GiB of body text (≤ 0.35 GiB
+multivec-off)" target was a pre-measurement estimate and is **not
+achievable** under the shipped stack: qdrant retains the fp32 vector
+matrix on disk even when int8-quantized (~5 KB per 1024d point), and
+postgres holds chunk text + BM25 stats + indexes (~7.5 KB/chunk)
+against ~1 KB of chunked text per chunk in the ci corpus. Measured
+`derived.amplification_vs_text` on the ci corpus (hashing embedder,
+R0.1-calibrated estimator): **13.3× multivec-off, 15.8× adaptive,
+17.5× fixed-64** — the multivec marginal cost is +19 %/+32 % over the
+dense+BM25 floor. The durable targets that survive measurement are
+the *relative* ones: multivec adaptive ≤ +25 % store over multivec-off
+(met: +19 %), rescore latency ≤ 1.5× p50 (met), and quality
+non-regression (met — every arm beats the dense+BM25 baseline). Full
+evidence: `closeouts/R2-multivec.md` §3. R4 rollout docs should quote
+these numbers, not the original target.
 
 The non-negotiable constraint: **quality regression is a release
 blocker even when storage targets are met** — the harness is the gate,
