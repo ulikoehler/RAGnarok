@@ -83,6 +83,13 @@ them in a Qdrant vector store with postgres metadata; serves a REST
   DE+EN, multipart/HTML, attachments) + fs docs + `corpus-truth.json`
   quote-edge ground truth for R3 dedup measurement. `--profile
   small|ci|full`, accidental-duplicate rate asserted < 1 %
+- `crates/ragnarok-eval` — golden-set retrieval eval harness (R0.2):
+  `ragnarok-eval --target inprocess|http` ingests the corpus through the
+  real pipeline (throwaway pg+qdrant via testsupport, or a live daemon
+  over HTTP), scores recall@5/10/20 + MRR@10 + nDCG@10 overall and
+  per-tag against `golden/golden-ci.jsonl` (120 reviewed queries),
+  emits a schema-versioned artifact, and `--baseline` gates CI on
+  >0.5pp regressions. See `docs/redesign/eval-harness.md`
 - `crates/ragnarok-server` — Axum REST + `/ws/v1/events` + document stream.
   **Multi-user auth** (`auth.rs`): Argon2 password hashes, opaque session
   tokens (`Authorization: Bearer` or `?token=` for WS/iframes),
