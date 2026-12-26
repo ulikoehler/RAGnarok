@@ -8,6 +8,7 @@
 //! ragnarok sources                        list configured sources
 //! ragnarok search <query> [-n LIMIT]      run a hybrid search and print hits
 //! ragnarok passwd <user> [--password PW]  reset a user password (offline)
+//! ragnarok restore-backup <file> [--yes]  restore a metadata backup
 //! ```
 
 use anyhow::Result;
@@ -123,6 +124,20 @@ enum Command {
         #[arg(long)]
         password: Option<String>,
     },
+    /// Restore a metadata backup — DESTRUCTIVE: every metadata table is
+    /// wiped and rebuilt from the file. Vectors are not part of the
+    /// backup; reindex afterwards. Format is auto-detected:
+    /// `*.pgdump.gz` → postgres logical restore (runs live, but stop the
+    /// daemon first to avoid racing writers); `*.db` → sqlite file
+    /// replacement (daemon MUST be stopped). Confirmation prompt unless
+    /// --yes.
+    RestoreBackup {
+        /// Backup file produced by `POST /api/v1/admin/backup`
+        file: PathBuf,
+        /// Skip the interactive "type restore" confirmation
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// `--kind` for `ragnarok digest`: pin the source type instead of the
@@ -179,7 +194,108 @@ async fn main() -> Result<()> {
         Command::Search { query, limit } => search(query, limit, cfg).await,
         Command::Mcp => mcp_stdio().await,
         Command::Passwd { username, password } => passwd(&username, password, &cfg).await,
+        Command::RestoreBackup { file, yes } => restore_backup(file, yes, &cfg).await,
     }
+}
+
+/// `ragnarok restore-backup` — see the subcommand docs. The backup
+/// format is sniffed from magic bytes, not the extension.
+async fn restore_backup(file: PathBuf, yes: bool, cfg: &RagnarokConfig) -> Result<()> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(&file)?.read(&mut head)?;
+    let magic = &head[..n];
+    let is_gzip = magic.starts_with(&[0x1f, 0x8b]);
+    let is_sqlite = magic.starts_with(b"SQLite format 3");
+    let pg_url = cfg
+        .storage
+        .postgres
+        .clone()
+        .unwrap_or_default()
+        .resolved_url();
+
+    if is_gzip {
+        anyhow::ensure!(
+            pg_url.is_some(),
+            "{} is a postgres dump but [storage.postgres] is not configured",
+            file.display()
+        );
+        anyhow::ensure!(
+            yes || confirm_restore("replace ALL postgres metadata tables")?,
+            "aborted"
+        );
+        let meta = open_metadata(cfg).await?;
+        match &*meta {
+            ragnarok_store::MetadataStore::Postgres(m) => {
+                let rep = m.restore_from(&file).await?;
+                let total: u64 = rep.tables.iter().map(|(_, n)| n).sum();
+                println!(
+                    "restored {total} rows across {} tables (schema v{})",
+                    rep.tables.len(),
+                    rep.schema_version
+                );
+                for (t, n) in &rep.tables {
+                    println!("  {t}: {n}");
+                }
+                for t in &rep.missing_tables {
+                    println!("  warning: table {t} absent from backup — left empty");
+                }
+                println!("note: vectors are not backed up — run a reindex to rebuild the index");
+            }
+            _ => anyhow::bail!("metadata store is not postgres"),
+        }
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        is_sqlite,
+        "unrecognized backup format — expected a .pgdump.gz postgres dump \
+         or a .db sqlite image (got {})",
+        file.display()
+    );
+    anyhow::ensure!(
+        pg_url.is_none(),
+        "{} is a sqlite image but [storage.postgres] is configured",
+        file.display()
+    );
+    println!(
+        "warning: sqlite restore replaces {} — make sure the daemon is STOPPED",
+        cfg.data_dir.join("ragnarok.db").display()
+    );
+    anyhow::ensure!(
+        yes || confirm_restore("replace the sqlite metadata database")?,
+        "aborted"
+    );
+    let db = cfg.data_dir.join("ragnarok.db");
+    if db.exists() {
+        let safety = cfg.data_dir.join("ragnarok.db.pre-restore");
+        std::fs::copy(&db, &safety)?;
+        println!("previous database copied to {}", safety.display());
+    }
+    let tmp = cfg.data_dir.join("ragnarok.db.restore-tmp");
+    std::fs::copy(&file, &tmp)?;
+    // drop WAL/SHM sidecars so the restored main file is authoritative
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        let _ = std::fs::remove_file(p);
+    }
+    std::fs::rename(&tmp, &db)?;
+    println!("restored {}", db.display());
+    println!("note: vectors are not backed up — run a reindex to rebuild the index");
+    Ok(())
+}
+
+/// Interactive gate for destructive restores — requires typing the
+/// literal word `restore`. Returns Err on anything else (incl. EOF).
+fn confirm_restore(what: &str) -> Result<bool> {
+    use std::io::Write;
+    eprint!(
+        "About to {what} — this cannot be undone.\nType 'restore' to continue: "
+    );
+    std::io::stderr().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim() == "restore")
 }
 
 /// `ragnarok mcp`: newline-delimited JSON-RPC on stdin → POST /api/mcp
@@ -652,7 +768,8 @@ async fn serve(cfg: RagnarokConfig, config_path: &std::path::Path) -> Result<()>
         models_dir: cfg.data_dir.join("models"),
         model_url: cfg.inference.model_url.clone(),
         model_sha256: cfg.inference.model_sha256.clone(),
-    });
+    })
+    .with_data_dir(cfg.data_dir.clone());
 
     // the persisted runtime blob carries the rate limit too — the
     // pipeline half was applied in bootstrap, the limiter lives on state

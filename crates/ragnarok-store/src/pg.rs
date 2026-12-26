@@ -84,6 +84,26 @@ impl Pg {
             .await
             .map_err(|e| Error::Metadata(format!("postgres pool exhausted/error: {e}")))
     }
+
+    /// deadpool occupancy snapshot for `/metrics` (S8).
+    pub fn pool_stats(&self) -> PgPoolStats {
+        let s = self.pool.status();
+        PgPoolStats {
+            size: s.size,
+            available: s.available,
+            waiting: s.waiting,
+            max_size: s.max_size,
+        }
+    }
+}
+
+/// Point-in-time deadpool occupancy (S8 `/metrics` surface).
+#[derive(Debug, Clone, Copy)]
+pub struct PgPoolStats {
+    pub size: usize,
+    pub available: usize,
+    pub waiting: usize,
+    pub max_size: usize,
 }
 
 /// Refuse servers below [`MIN_SERVER_VERSION_NUM`] — schema and query

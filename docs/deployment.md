@@ -40,10 +40,49 @@ from every log line and error message, but the URL itself is a secret.
 | `qdrant-data` | Vector index (dense + lexical + ColBERT segments) |
 | `ragnarok-data` | `/data` in the daemon: `config.toml`, embedding models, backups, snapshots |
 
-Back up all three. `POST /api/v1/admin/backup` still snapshots the
-metadata database into `ragnarok-data/backups/`; for a full-system
-backup also snapshot the `pg-data` and `qdrant-data` volumes (or use
-`pg_dump` + qdrant snapshots).
+Back up all three volumes for full-system DR. The metadata database
+has its own backup path (below); `pg-data`/`qdrant-data` volume
+snapshots remain the fastest point-in-time option.
+
+### Backups and restore
+
+`POST /api/v1/admin/backup` (admin bearer) writes a consistent snapshot
+to `ragnarok-data/backups/` and `GET/DELETE /api/v1/admin/backups[/{name}]`
+manage the set. The format follows the metadata backend:
+
+- **postgres** → `ragnarok-backup-<ts>.pgdump.gz`: an application-side
+  portable dump — gzip JSONL of every user table (`documents`, `chunks`,
+  `blobs`, users/sessions, chat state, filters/grants, api keys, audit,
+  saved searches, settings) captured inside **one repeatable-read
+  transaction**, so the snapshot is a single instant even while the
+  daemon keeps writing. `_schema_migrations` is excluded (migration
+  state belongs to the migrator). Long dumps under heavy write load
+  extend the snapshot's WAL horizon — schedule backups in low-traffic
+  windows.
+- **sqlite** (legacy, until S9) → `ragnarok-backup-<ts>.db`: a
+  `VACUUM INTO` image, restored by file replacement.
+
+**Vectors are never in the backup** — the qdrant collection is derived
+state; reindex after a restore (`POST /api/v1/admin/reindex` or the UI).
+
+Restore with the CLI (daemon stopped for sqlite; for postgres stop it
+too — a live restore races writers):
+
+```bash
+ragnarok restore-backup /data/backups/ragnarok-backup-….pgdump.gz   # prompts; --yes skips
+docker compose exec ragnarok ragnarok restore-backup /data/backups/… # inside the container
+```
+
+The postgres restore wipes and rebuilds every metadata table in one
+transaction (FK-ordered inserts, identity sequences reset, per-table
+row counts verified against the manifest) and refuses dumps written by
+a newer schema. Credentials caution: a `.pgdump.gz` contains password
+hashes, session tokens and API-key hashes — treat backup files like the
+database itself.
+
+`[resources] external_reserve_bytes` (default 1 GiB) subtracts from the
+daemon RAM budget to leave room for co-located postgres/qdrant; raise it
+on hosts where those services are memory-hungry.
 
 ## Configuration surface
 

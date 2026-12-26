@@ -212,6 +212,11 @@ impl VectorEngine {
             .version)
     }
 
+    /// Cheap liveness probe for `/metrics` — one `health_check` call.
+    pub async fn is_up(&self) -> bool {
+        self.client.health_check().await.is_ok()
+    }
+
     async fn create_collection(&self, dense_dim: usize) -> Result<()> {
         let mut vectors = VectorsConfigBuilder::default();
         vectors.add_named_vector_params(

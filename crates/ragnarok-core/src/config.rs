@@ -140,6 +140,10 @@ pub struct ResourceConfig {
     pub cap_fraction: f32,
     /// Absolute headroom: budget never exceeds `available - headroom`.
     pub headroom_bytes: u64,
+    /// Bytes reserved for co-located services the daemon does not own
+    /// (postgres + qdrant on the same host, compose stack) — subtracted
+    /// from the final RAM budget so their growth can't starve the OS.
+    pub external_reserve_bytes: u64,
     /// Usage fraction of budget where soft throttling engages.
     pub soft_fraction: f32,
     /// Usage fraction of budget where ingestion pauses entirely.
@@ -312,6 +316,7 @@ impl Default for ResourceConfig {
             reserve_fraction: 0.30,
             cap_fraction: 0.70,
             headroom_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+            external_reserve_bytes: 1024 * 1024 * 1024, // 1 GiB
             soft_fraction: 0.75,
             hard_fraction: 0.90,
             monitor_interval_ms: 1000,
