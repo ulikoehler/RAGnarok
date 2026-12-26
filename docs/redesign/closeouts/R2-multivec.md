@@ -210,7 +210,7 @@ budget_ratio_percent = 25  # rows ≈ 25% of chunk tokens
 min_rows = 8               # floor — below this late interaction degenerates
 weight = 0.5               # MaxSim blend in the final score; 0 = off
 rescore_factor = 4         # fused candidates rescored per hit
-rescore_min = 16
+rescore_min = 32           # minimum rescore window
 ```
 
 - **Recommended production config: the shipped defaults** —
