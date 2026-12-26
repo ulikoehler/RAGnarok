@@ -3319,11 +3319,17 @@ dependencies = [
  "clap",
  "ragnarok-core",
  "ragnarok-crawler",
+ "ragnarok-inference",
+ "ragnarok-resource",
+ "ragnarok-store",
+ "ragnarok-testsupport",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

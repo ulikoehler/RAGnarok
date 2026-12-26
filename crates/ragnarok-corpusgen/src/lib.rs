@@ -89,6 +89,9 @@ pub struct TruthPara {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_para: Option<usize>,
     pub entities: Vec<String>,
+    /// Rendered paragraph text (may contain internal blank lines —
+    /// R3.6 audits re-split it into segmenter-aligned fragments).
+    pub text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -553,6 +556,7 @@ fn truth_doc_for(messages: &[Message], msg: &Message) -> TruthDoc {
             origin_msg: p.origin_msg.map(|m| messages[m].message_id.clone()),
             origin_para: p.origin_para,
             entities: p.entities.clone(),
+            text: p.text.clone(),
         })
         .collect();
     let mut ents: Vec<String> = msg.body.iter().flat_map(|p| p.entities.clone()).collect();

@@ -17,5 +17,11 @@ clap.workspace = true
 [dev-dependencies]
 ragnarok-core = { workspace = true }
 ragnarok-crawler = { workspace = true }
+ragnarok-store = { workspace = true }
+ragnarok-inference = { workspace = true }
+ragnarok-resource = { workspace = true }
+ragnarok-testsupport = { path = "../ragnarok-testsupport" }
 sha2.workspace = true
 tempfile = "3"
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true

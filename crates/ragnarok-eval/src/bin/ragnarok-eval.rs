@@ -111,6 +111,10 @@ struct Cli {
     /// (R3.5 A/B runs; in-process only).
     #[arg(long)]
     no_inline_context: bool,
+    /// Disable email quote dedup entirely (R3.6 dedup-on/off A/B;
+    /// in-process only).
+    #[arg(long)]
+    no_email_dedup: bool,
     /// Document-row selection strategy (R2.7 matrix runs; default
     /// uniform).
     #[arg(long, value_enum)]
@@ -256,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
                     mv
                 },
                 email_dedup: ragnarok_core::EmailDedupConfig {
+                    enabled: !cli.no_email_dedup,
                     inline_context: !cli.no_inline_context,
                     ..Default::default()
                 },

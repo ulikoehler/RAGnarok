@@ -125,6 +125,26 @@ pub(crate) fn strip_prefix(line: &str) -> (u8, &str) {
 /// "this is what she wrote:" from firing — it must begin `On`/`Am`/…
 fn is_attribution(t: &str) -> bool {
     let tl = t.to_lowercase();
+    let head = tl.split_whitespace().next().unwrap_or("");
+    if !matches!(
+        head,
+        "on" | "am" | "le" | "el" | "il" | "op" | "em" | "den" | "af" | "om" | "es" | "it" | "pt"
+    ) {
+        return false;
+    }
+    // German Outlook attribution: "Am <date> schrieb <Name>:" — the
+    // verb sits mid-line and the NAME closes it, so the terminal-verb
+    // check below can't see it. Require the `schrieb` keyword, a
+    // non-empty name after it, and the closing colon.
+    if head == "am" && tl.contains(" schrieb ") && t.ends_with(':') {
+        // the pre-verb span carries the date — requiring a digit keeps
+        // prose like "am besten schrieb sie:" from firing
+        let before = tl.split(" schrieb ").next().unwrap_or("");
+        let after = tl.rsplit(" schrieb ").next().unwrap_or("");
+        return before.chars().any(|c| c.is_ascii_digit())
+            && after.trim_end_matches(':').len() >= 2
+            && t.len() <= 200;
+    }
     const TAILS: &[&str] = &[
         "wrote:",
         "schrieb:",
@@ -139,13 +159,6 @@ fn is_attribution(t: &str) -> bool {
     let Some(tail) = TAILS.iter().find(|s| tl.ends_with(**s)) else {
         return false;
     };
-    let head = tl.split_whitespace().next().unwrap_or("");
-    if !matches!(
-        head,
-        "on" | "am" | "le" | "el" | "il" | "op" | "em" | "den" | "af" | "om" | "es" | "it" | "pt"
-    ) {
-        return false;
-    }
     // middle must be 5..=120 chars — long enough to be a real
     // attribution, short enough to not be a paragraph ending in "wrote:"
     let mid = tl.len() - head.len() - tail.len();
@@ -678,6 +691,28 @@ mod tests {
         assert!(segs.iter().any(|s| s.kind == SegmentKind::QuoteHeader));
         let ps = paragraphs(&segs);
         assert!(ps.iter().any(|p| !p.is_new && p.raw.contains("alter text")));
+    }
+
+    #[test]
+    fn outlook_de_attribution_line() {
+        // German Outlook attribution closes with the NAME, not the
+        // verb: "Am <date> schrieb <Name>:" — R3.6 audit found this
+        // variant never fired, leaving whole quote regions as New.
+        let body = "Hallo zusammen,\n\nViele Grüße Simon\n\n\
+                    Am 05.01.2024 um 21:36 schrieb Simon Weber:\n\n\
+                    Hello Greta,\nquoted body without markers\n\n\
+                    Best, Rosa";
+        let segs = segment_body(body);
+        assert!(segs.iter().any(|s| s.kind == SegmentKind::QuoteHeader));
+        let ps = paragraphs(&segs);
+        // attribution must NOT become a paragraph; quoted content must
+        assert!(!ps.iter().any(|p| p.raw.contains("schrieb Simon Weber")));
+        assert!(ps
+            .iter()
+            .any(|p| !p.is_new && p.raw.contains("quoted body without markers")));
+        // prose lookalikes must not fire: no date digit / no name+colon
+        assert!(!is_attribution("am besten schrieb sie: das ist ein Test"));
+        assert!(!is_attribution("Am Montag schrieb er einen Brief"));
     }
 
     #[test]
