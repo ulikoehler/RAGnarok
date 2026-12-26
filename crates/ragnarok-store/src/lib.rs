@@ -13,6 +13,7 @@
 //! [`SearchEngine`] fuses dense + BM25 candidates via Reciprocal Rank
 //! Fusion (ColBERT MaxSim rescoring returns in R2).
 
+pub mod bm25;
 pub mod engine;
 pub mod metadata;
 pub mod pg;

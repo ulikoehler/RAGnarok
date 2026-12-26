@@ -20,8 +20,75 @@ use ragnarok_core::{
     Chunk, ChunkId, DocType, DocumentId, DocumentRecord, Error, Result, Source, SourceConfig,
     SourceId,
 };
-use std::collections::HashMap;
-use tokio_postgres::Row;
+use std::collections::{HashMap, HashSet};
+use tokio_postgres::{Row, Transaction};
+
+// ------------------------------------------------------------- bm25 stats
+//
+// `bm25_terms.df` counts *chunks* containing a term; `bm25_corpus`
+// holds (chunk count, total bm25-token count) for N and avgdl. Every
+// chunk mutation flows through delete_document/replace_chunks, so the
+// deltas below keep the stats tables exactly in sync inside the same
+// transaction — stats can never drift from `chunks`.
+
+/// `(term set, token count)` of one chunk under the shared
+/// [`crate::bm25`] tokenizer — the only tokenizer stats and vectors
+/// may use.
+fn bm25_chunk_terms(text: &str) -> (HashSet<String>, usize) {
+    let toks = crate::bm25::tokenize(text);
+    let n = toks.len();
+    (toks.into_iter().collect(), n)
+}
+
+/// df delta (`new − old` chunk occurrences per term) and token-count
+/// delta for replacing `old` chunk texts with `new` ones.
+fn bm25_deltas(
+    old: &[(HashSet<String>, usize)],
+    new: &[(HashSet<String>, usize)],
+) -> (HashMap<String, i64>, i64) {
+    let mut delta: HashMap<String, i64> = HashMap::new();
+    for (set, _) in old {
+        for t in set {
+            *delta.entry(t.clone()).or_default() -= 1;
+        }
+    }
+    for (set, _) in new {
+        for t in set {
+            *delta.entry(t.clone()).or_default() += 1;
+        }
+    }
+    delta.retain(|_, d| *d != 0);
+    let tokens: i64 = new.iter().map(|(_, n)| *n as i64).sum::<i64>()
+        - old.iter().map(|(_, n)| *n as i64).sum::<i64>();
+    (delta, tokens)
+}
+
+/// Apply a df/corpus delta inside an open transaction.
+async fn bm25_apply(
+    tx: &Transaction<'_>,
+    delta: &HashMap<String, i64>,
+    corpus: (i64, i64),
+) -> Result<()> {
+    for (term, d) in delta {
+        tx.execute(
+            "INSERT INTO bm25_terms(term, df) VALUES($1, $2)
+             ON CONFLICT (term) DO UPDATE SET df = bm25_terms.df + $2",
+            &[term, &d],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    if corpus != (0, 0) {
+        tx.execute(
+            "UPDATE bm25_corpus SET chunks = chunks + $1, tokens = tokens + $2
+             WHERE singleton",
+            &[&corpus.0, &corpus.1],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    Ok(())
+}
 
 pub struct MetadataDb {
     pg: Pg,
@@ -430,13 +497,22 @@ impl MetadataDb {
         let tx = client.transaction().await.map_err(pg_err)?;
         let id_s = id.to_string();
         let id_rows = tx
-            .query("SELECT id FROM chunks WHERE document_id=$1", &[&id_s])
+            .query("SELECT id, text FROM chunks WHERE document_id=$1", &[&id_s])
             .await
             .map_err(pg_err)?;
         let ids: Vec<ChunkId> = id_rows
             .iter()
             .filter_map(|r| r.get::<usize, String>(0usize).parse().ok())
             .collect();
+        // bm25 stats: df drops by one per deleted chunk containing each
+        // term; corpus shrinks by the chunk/token counts.
+        let old: Vec<(HashSet<String>, usize)> = id_rows
+            .iter()
+            .filter_map(|r| r.get::<usize, Option<String>>(1usize))
+            .map(|t| bm25_chunk_terms(&t))
+            .collect();
+        let (delta, tokens) = bm25_deltas(&old, &[]);
+        bm25_apply(&tx, &delta, (-(old.len() as i64), -tokens)).await?;
         // one transaction — a crash between the DELETEs would leave a
         // document row whose chunks are already gone
         tx.execute("DELETE FROM chunks WHERE document_id=$1", &[&id_s])
@@ -456,6 +532,23 @@ impl MetadataDb {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
         let doc_s = document_id.to_string();
+        // bm25 stats: snapshot the outgoing chunks' term sets before the
+        // DELETE so df deltas are exact (an unchanged reindex nets zero).
+        let old_rows = tx
+            .query("SELECT text FROM chunks WHERE document_id=$1", &[&doc_s])
+            .await
+            .map_err(pg_err)?;
+        let old: Vec<(HashSet<String>, usize)> = old_rows
+            .iter()
+            .filter_map(|r| r.get::<usize, Option<String>>(0usize))
+            .map(|t| bm25_chunk_terms(&t))
+            .collect();
+        let new: Vec<(HashSet<String>, usize)> = chunks
+            .iter()
+            .map(|c| bm25_chunk_terms(&c.text))
+            .collect();
+        let (delta, tokens) = bm25_deltas(&old, &new);
+        bm25_apply(&tx, &delta, (new.len() as i64 - old.len() as i64, tokens)).await?;
         tx.execute("DELETE FROM chunks WHERE document_id=$1", &[&doc_s])
             .await
             .map_err(pg_err)?;
@@ -494,6 +587,49 @@ impl MetadataDb {
             .map_err(pg_err)?;
         }
         tx.commit().await.map_err(pg_err)
+    }
+
+    /// Snapshot of the corpus stats: `(chunk_count, mean tokens/chunk)`.
+    /// `avgdl` is 0 on an empty corpus — callers guard with `n == 0`.
+    pub async fn bm25_corpus_stats(&self) -> Result<(u64, f32)> {
+        let row = self
+            .conn()
+            .await?
+            .query_one("SELECT chunks, tokens FROM bm25_corpus WHERE singleton", &[])
+            .await
+            .map_err(pg_err)?;
+        let n: i64 = col(&row, 0)?;
+        let tokens: i64 = col(&row, 1)?;
+        let avgdl = if n > 0 {
+            tokens as f32 / n as f32
+        } else {
+            0.0
+        };
+        Ok((n.max(0) as u64, avgdl))
+    }
+
+    /// df for the given terms — missing terms are simply absent from
+    /// the map (callers treat absence as `df = 0`).
+    pub async fn bm25_df(&self, terms: &[String]) -> Result<HashMap<String, u64>> {
+        if terms.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT term, df FROM bm25_terms WHERE term = ANY($1)",
+                &[&terms],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let term: String = col(r, 0)?;
+                let df: i64 = col(r, 1)?;
+                Ok((term, df.max(0) as u64))
+            })
+            .collect()
     }
 
     /// R1 flavor-4 candidate: postgres `tsvector`/`ts_rank` keyword

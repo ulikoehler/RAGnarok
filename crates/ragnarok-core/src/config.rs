@@ -14,6 +14,7 @@ pub struct RagnarokConfig {
     pub crawler: CrawlerConfig,
     pub inference: InferenceConfig,
     pub storage: StorageConfig,
+    pub retrieval: RetrievalConfig,
     #[serde(default)]
     pub sources: Vec<Source>,
 }
@@ -72,6 +73,77 @@ impl PostgresConfig {
                     .ok()
                     .filter(|u| !u.trim().is_empty())
             })
+    }
+}
+
+/// Retrieval-channel configuration (`[retrieval]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrievalConfig {
+    pub bm25: Bm25Config,
+}
+
+/// Which BM25 implementation backs the lexical channel (ADR-1, epic
+/// R1). `sparse` is the ratified default: application-side BM25 stored
+/// as a named sparse vector in qdrant — full k1/b control, no
+/// inference dependency, IDF refresh feasible (R1.7). `fulltext`
+/// keeps the postgres tsvector channel; `RAGNAROK_SPIKE_BM25` keeps
+/// the R1.1 spike as the fallback path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bm25Flavor {
+    Sparse,
+    FullText,
+}
+
+impl Default for Bm25Flavor {
+    fn default() -> Self {
+        Bm25Flavor::Sparse
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bm25Config {
+    /// BM25 flavor for the lexical channel. Strict enum — a typo'd
+    /// flavor is a config error, not a silent default.
+    pub flavor: Bm25Flavor,
+    /// Term-frequency saturation (`k1`).
+    pub k1: f32,
+    /// Length normalization strength (`b`, 0 = none, 1 = full).
+    pub b: f32,
+}
+
+impl Default for Bm25Config {
+    fn default() -> Self {
+        Bm25Config {
+            flavor: Bm25Flavor::Sparse,
+            k1: 1.2,
+            b: 0.75,
+        }
+    }
+}
+
+impl Bm25Config {
+    /// `(k1, b)` when the sparse flavor is active, `None` for
+    /// `fulltext` (which keeps the postgres channel and ignores the
+    /// BM25 knobs).
+    pub fn sparse_params(&self) -> Option<(f32, f32)> {
+        match self.flavor {
+            Bm25Flavor::Sparse => Some((self.k1, self.b)),
+            Bm25Flavor::FullText => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.flavor == Bm25Flavor::Sparse
+            && (!(0.0..=10.0).contains(&self.k1) || !(0.0..=1.0).contains(&self.b))
+        {
+            return Err(Error::InvalidInput(
+                "retrieval.bm25: k1 must be in [0,10], b in [0,1]".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -297,6 +369,7 @@ impl Default for RagnarokConfig {
             crawler: CrawlerConfig::default(),
             inference: InferenceConfig::default(),
             storage: StorageConfig::default(),
+            retrieval: RetrievalConfig::default(),
             sources: Vec::new(),
         }
     }
@@ -554,6 +627,7 @@ impl RagnarokConfig {
                 ));
             }
         }
+        self.retrieval.bm25.validate()?;
         Ok(())
     }
 }

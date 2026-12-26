@@ -169,24 +169,25 @@ impl RunArtifact {
         }
         // per-tag regressions are reported but only fail the gate when
         // the tag has enough queries to be meaningful (>= 5). The
-        // per-tag epsilon is 2x the overall one: qdrant HNSW graphs are
+        // per-tag epsilon is 4x the overall one: qdrant HNSW graphs are
         // built from concurrency-dependent insertion order, so small
-        // tags (n≈15) show ~0.5pp run-to-run jitter on borderline hits —
-        // observed cross-environment, e.g. email-metadata nDCG@10
-        // 0.0540 → 0.0489 with identical headline metrics. Epic-scale
+        // tags (n≈10–30) show ~1–1.5pp cross-environment jitter on
+        // borderline hits — observed on identical code, e.g. de
+        // nDCG@10 0.175 → 0.164 and email-metadata 0.049 → 0.037 between
+        // a local run and GitHub Actions (R1.2, PR #58). Epic-scale
         // regressions move tags by several pp, far above this floor.
         for (tag, bm) in &baseline.per_tag {
             if bm.queries < 5 {
                 continue;
             }
             if let Some(cm) = self.per_tag.get(tag) {
-                if bm.recall_at_10 - cm.recall_at_10 > max_recall10_drop * 2.0 {
+                if bm.recall_at_10 - cm.recall_at_10 > max_recall10_drop * 4.0 {
                     out.push(format!(
                         "tag {tag:?} recall@10 regressed {:.4} → {:.4}",
                         bm.recall_at_10, cm.recall_at_10
                     ));
                 }
-                if bm.ndcg_at_10 - cm.ndcg_at_10 > max_ndcg10_drop * 2.0 {
+                if bm.ndcg_at_10 - cm.ndcg_at_10 > max_ndcg10_drop * 4.0 {
                     out.push(format!(
                         "tag {tag:?} ndcg@10 regressed {:.4} → {:.4}",
                         bm.ndcg_at_10, cm.ndcg_at_10

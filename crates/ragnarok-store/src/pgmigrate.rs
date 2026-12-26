@@ -19,11 +19,14 @@ const MIGRATION_LOCK_KEY: i64 = 0x5241_474E_4152_4F4B;
 
 /// `(version, sql)` pairs in apply order — the file list is the source
 /// of truth; adding a migration means adding a file and a row here.
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_bm25_stats.sql")),
+];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 1;
+pub const NEWEST_VERSION: i32 = 2;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))
@@ -58,7 +61,10 @@ pub async fn migrate(client: &mut Client) -> Result<()> {
         .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
         .await
         .map_err(pg_err)?;
-    let result = apply_pending(client).await;
+    let result = match apply_pending(client).await {
+        Ok(()) => reconcile_bm25_stats(client).await,
+        Err(e) => Err(e),
+    };
     // Unlock best-effort even on failure; a dropped connection would
     // release the lock anyway, but this connection returns to the pool.
     let _ = client
@@ -87,5 +93,68 @@ async fn apply_pending(client: &mut Client) -> Result<()> {
         tx.commit().await.map_err(pg_err)?;
         tracing::info!(version, "postgres migration applied");
     }
+    Ok(())
+}
+
+/// Keep `bm25_terms`/`bm25_corpus` consistent with `chunks`.
+///
+/// Chunk mutations maintain the stats transactionally, so this is a
+/// no-op on every boot after the first — EXCEPT a database that had
+/// chunks before migration 0002 (stats seeded empty): the recorded
+/// chunk count won't match `chunks`, and a full rebuild from the live
+/// texts is required, since df cannot be reconstructed in SQL (the
+/// tokenizer lives in [`crate::bm25`]). Also self-heals any drift.
+async fn reconcile_bm25_stats(client: &mut Client) -> Result<()> {
+    let recorded: i64 = client
+        .query_one("SELECT chunks FROM bm25_corpus WHERE singleton", &[])
+        .await
+        .map_err(pg_err)?
+        .get(0);
+    let actual: i64 = client
+        .query_one("SELECT count(*) FROM chunks", &[])
+        .await
+        .map_err(pg_err)?
+        .get(0);
+    if recorded == actual {
+        return Ok(());
+    }
+    tracing::warn!(
+        recorded,
+        actual,
+        "bm25 stats out of sync with chunks — rebuilding"
+    );
+    let rows = client
+        .query("SELECT text FROM chunks", &[])
+        .await
+        .map_err(pg_err)?;
+    let mut df: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut tokens: i64 = 0;
+    for r in &rows {
+        let text: String = r.get(0);
+        let toks = crate::bm25::tokenize(&text);
+        tokens += toks.len() as i64;
+        for t in toks.into_iter().collect::<std::collections::HashSet<_>>() {
+            *df.entry(t).or_default() += 1;
+        }
+    }
+    let tx = client.build_transaction().start().await.map_err(pg_err)?;
+    tx.execute("DELETE FROM bm25_terms", &[]).await.map_err(pg_err)?;
+    tx.execute("DELETE FROM bm25_corpus", &[]).await.map_err(pg_err)?;
+    tx.execute(
+        "INSERT INTO bm25_corpus(singleton, chunks, tokens) VALUES (TRUE, $1, $2)",
+        &[&actual, &tokens],
+    )
+    .await
+    .map_err(pg_err)?;
+    let terms: Vec<String> = df.keys().cloned().collect();
+    let dfs: Vec<i64> = df.values().copied().collect();
+    tx.execute(
+        "INSERT INTO bm25_terms(term, df) SELECT * FROM UNNEST($1::text[], $2::bigint[])",
+        &[&terms, &dfs],
+    )
+    .await
+    .map_err(pg_err)?;
+    tx.commit().await.map_err(pg_err)?;
+    tracing::info!(chunks = actual, terms = df.len(), "bm25 stats rebuilt");
     Ok(())
 }
