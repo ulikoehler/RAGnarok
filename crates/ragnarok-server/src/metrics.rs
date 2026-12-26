@@ -99,6 +99,45 @@ pub async fn metrics(State(st): State<Arc<AppState>>, _a: SessionAuth) -> impl I
         s.uptime_secs as f64,
     );
 
+    // postgres pool occupancy (S8) — only on the postgres backend
+    if let Some(p) = st.engine.meta.pg_pool_stats() {
+        gauge(
+            &mut b,
+            "ragnarok_pg_pool_size",
+            "Postgres pool connections",
+            p.size as f64,
+        );
+        gauge(
+            &mut b,
+            "ragnarok_pg_pool_available",
+            "Postgres pool idle connections",
+            p.available as f64,
+        );
+        gauge(
+            &mut b,
+            "ragnarok_pg_pool_waiting",
+            "Postgres pool waiters",
+            p.waiting as f64,
+        );
+        gauge(
+            &mut b,
+            "ragnarok_pg_pool_max_size",
+            "Postgres pool max connections",
+            p.max_size as f64,
+        );
+    }
+    // vector engine liveness — the derived index the backup excludes
+    gauge(
+        &mut b,
+        "ragnarok_qdrant_up",
+        "Qdrant reachable (1=up, 0=down)",
+        if st.engine.vectors.is_up().await {
+            1.0
+        } else {
+            0.0
+        },
+    );
+
     let _ = writeln!(b, "# HELP ragnarok_source_files Per-source file counters");
     let _ = writeln!(b, "# TYPE ragnarok_source_files gauge");
     let states: std::collections::HashMap<String, ragnarok_core::SourceState> = st
@@ -191,6 +230,7 @@ mod tests {
             "ragnarok_budget_bytes",
             "ragnarok_pressure",
             "ragnarok_uptime_secs",
+            "ragnarok_qdrant_up",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {series} gauge")),

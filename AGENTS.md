@@ -388,8 +388,20 @@ or `crawl = true` fail at load instead of being silently ignored.
 label escaping. Gauges: `ragnarok_indexed_{documents,chunks}`,
 `queue_depth`, `files_per_sec`, `process_rss_bytes`, `budget_bytes`,
 `ram_{used,available}_bytes`, `cpu_percent`, `thread_count`, `pressure`,
-`uptime_secs`; per-source `ragnarok_source_files{source,name,type,state}`
+`uptime_secs`, `qdrant_up` (health_check probe), and on the postgres
+backend `pg_pool_{size,available,waiting,max_size}`; per-source
+`ragnarok_source_files{source,name,type,state}`
 with state ∈ indexed/total/error.
+
+Backups (S8): `POST /api/v1/admin/backup` writes
+`ragnarok-backup-<ts>.pgdump.gz` (postgres: gzip-JSONL dump of every
+user table in one repeatable-read txn — `ragnarok-store/src/pgbackup.rs`,
+`to_jsonb` rows → `jsonb_populate_recordset` restore, FK-ordered,
+identity sequences reset, manifest row-count verification) or `.db`
+(sqlite `VACUUM INTO`, transitional until S9) into
+`<data_dir>/backups/`. Restore: `ragnarok restore-backup <file> [--yes]`
+— pg = live logical restore, sqlite = file replacement with daemon
+stopped; vectors are never backed up (reindex after).
 
 ## Audit log
 

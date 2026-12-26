@@ -49,6 +49,9 @@ pub struct AppState {
     pub rate_limiter: Arc<crate::rate_limit::RateLimiter>,
     /// Global reindex job state (progress + cancel token).
     pub reindex: std::sync::RwLock<crate::reindex::ReindexJob>,
+    /// Daemon data dir — parent of `backups/` for admin snapshots (S8).
+    /// Empty in bare test harnesses → falls back to the db's directory.
+    pub data_dir: std::path::PathBuf,
 }
 
 /// Inference-runtime context for `AppState::with_inference` — bundled
@@ -96,6 +99,7 @@ impl AppState {
             model_provisioners: std::sync::Mutex::new(std::collections::HashMap::new()),
             rate_limiter: Arc::new(crate::rate_limit::RateLimiter::new(0)),
             reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            data_dir: std::path::PathBuf::new(),
         })
     }
 
@@ -131,6 +135,42 @@ impl AppState {
             model_provisioners,
             rate_limiter: self.rate_limiter.clone(),
             reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            data_dir: self.data_dir.clone(),
+        })
+    }
+
+    /// Attach the daemon data dir (serve path) — backup snapshots land
+    /// in `<data_dir>/backups/` regardless of the metadata backend.
+    pub fn with_data_dir(self: Arc<Self>, dir: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(AppState {
+            engine: self.engine.clone(),
+            monitor: self.monitor.clone(),
+            pipeline: self.pipeline.clone(),
+            events: self.events.clone(),
+            cancel: self.cancel.clone(),
+            started: self.started,
+            telemetry_interval: self.telemetry_interval,
+            connections: AtomicUsize::new(
+                self.connections.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            inference_backend: self.inference_backend,
+            provisioner: self.provisioner.clone(),
+            reranker_provisioner: self.reranker_provisioner.clone(),
+            inference_rerank: self.inference_rerank,
+            config_path: self.config_path.clone(),
+            inference_model: self.inference_model.clone(),
+            models_dir: self.models_dir.clone(),
+            model_url: self.model_url.clone(),
+            model_sha256: self.model_sha256.clone(),
+            model_provisioners: std::sync::Mutex::new(
+                self.model_provisioners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
+            rate_limiter: self.rate_limiter.clone(),
+            reindex: std::sync::RwLock::new(crate::reindex::ReindexJob::default()),
+            data_dir: dir,
         })
     }
 

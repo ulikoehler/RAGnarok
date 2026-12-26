@@ -9,7 +9,7 @@ use crate::metadata::{
 };
 use crate::pgmeta::MetadataDb;
 use ragnarok_core::scope::DocScopeFields;
-use ragnarok_core::{Chunk, ChunkId, DocumentId, DocumentRecord, Result, Source, SourceId};
+use ragnarok_core::{Chunk, ChunkId, DocumentId, DocumentRecord, Error, Result, Source, SourceId};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -761,6 +761,32 @@ impl MetadataStore {
         match self {
             Self::Sqlite(m) => m.backup_to(_dest),
             Self::Postgres(m) => m.backup_to(_dest).await,
+        }
+    }
+
+    /// Restore a backup file produced by [`Self::backup_to`]. Only the
+    /// postgres backend supports logical restore here — sqlite `.db`
+    /// snapshots are restored by replacing the database file while the
+    /// daemon is stopped (see `ragnarok restore-backup`).
+    pub async fn restore_from(
+        &self,
+        src: &std::path::Path,
+    ) -> Result<crate::pgbackup::RestoreReport> {
+        match self {
+            Self::Sqlite(_) => Err(Error::Config(
+                "sqlite backups restore by replacing the database file — \
+                 stop the daemon and use `ragnarok restore-backup`"
+                    .into(),
+            )),
+            Self::Postgres(m) => m.restore_from(src).await,
+        }
+    }
+
+    /// deadpool occupancy for `/metrics` — `Some` only on postgres.
+    pub fn pg_pool_stats(&self) -> Option<crate::pg::PgPoolStats> {
+        match self {
+            Self::Sqlite(_) => None,
+            Self::Postgres(m) => Some(m.pg_pool_stats()),
         }
     }
 }

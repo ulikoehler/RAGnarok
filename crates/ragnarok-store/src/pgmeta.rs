@@ -5,8 +5,8 @@
 //! Ported 1:1 from `SqliteMetadataDb` (metadata.rs): same method names
 //! and semantics, `async` added, `?`→`$n` params. Deliberate
 //! differences: `lexical_search` is a stub until epic R1 lands a BM25
-//! channel, and `backup_to` is a stub until S8 redesigns backups
-//! (postgres backups are `pg_dump`, not `VACUUM INTO`).
+//! channel. Backups are the S8 application-side portable dump
+//! ([`crate::pgbackup`]).
 
 use crate::metadata::{
     ApiKeyRow, ChatMessageRow, ChatSettingsRow, ChatThreadInfo, ChatThreadRow, ChatToolCallInsert,
@@ -2059,12 +2059,26 @@ impl MetadataDb {
 
     // ------------------------------------------------------------ sqlite-only surface
 
-    /// sqlite `VACUUM INTO` has no postgres equivalent — backups are
-    /// `pg_dump` (S8 redesigns this properly). Kept so call sites compile.
-    pub async fn backup_to(&self, _dest: &std::path::Path) -> Result<()> {
-        Err(Error::Config(
-            "postgres backups are not VACUUM INTO — see ticket S8 (pg_dump-based backup)".into(),
-        ))
+    /// Portable application-side dump (S8): gzip JSONL snapshot of every
+    /// user table inside one repeatable-read transaction. See
+    /// [`crate::pgbackup`] for the format.
+    pub async fn backup_to(&self, dest: &std::path::Path) -> Result<()> {
+        crate::pgbackup::dump(self.pg(), dest).await
+    }
+
+    /// Restore a `.pgdump.gz` produced by [`Self::backup_to`]. Wipes all
+    /// user tables first — callers must have operator confirmation.
+    pub async fn restore_from(
+        &self,
+        src: &std::path::Path,
+    ) -> Result<crate::pgbackup::RestoreReport> {
+        crate::pgbackup::restore(self.pg(), src).await
+    }
+
+    /// deadpool occupancy for `/metrics`; `None` never happens on this
+    /// backend (kept symmetric with the sqlite arm).
+    pub fn pg_pool_stats(&self) -> crate::pg::PgPoolStats {
+        self.pg.pool_stats()
     }
 
     /// sqlite-only compatibility shim: returns the sqlite path marker.

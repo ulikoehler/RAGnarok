@@ -5,11 +5,15 @@ use std::sync::Arc;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 /// Compute the daemon memory budget per spec:
-/// `Daemon_Cap = min(total_ram * cap_fraction, available_ram - headroom)`.
+/// `Daemon_Cap = min(total_ram * cap_fraction, available_ram - headroom)
+///  - external_reserve` — the last term keeps headroom for co-located
+/// services (postgres/qdrant) that share the host but aren't ours.
 pub fn compute_budget(config: &ResourceConfig, t: &HardwareTelemetry) -> u64 {
     let by_fraction = (t.total_ram as f64 * config.cap_fraction as f64) as u64;
     let by_headroom = t.available_ram.saturating_sub(config.headroom_bytes);
-    by_fraction.min(by_headroom)
+    by_fraction
+        .min(by_headroom)
+        .saturating_sub(config.external_reserve_bytes)
 }
 
 /// Map daemon RSS vs. budget onto a pressure level.
@@ -243,6 +247,9 @@ mod tests {
             hard_fraction: 0.90,
             cap_fraction: 0.70,
             headroom_bytes: 2 * 1024 * 1024 * 1024,
+            // pressure-level tests below assume the pre-S8 budget —
+            // the reserve has its own dedicated tests
+            external_reserve_bytes: 0,
             ..Default::default()
         }
     }
@@ -260,17 +267,33 @@ mod tests {
 
     #[test]
     fn budget_math() {
-        let c = cfg();
-        // total*0.7 = 11.2G; available-2G = 8G -> 8G wins
-        assert_eq!(compute_budget(&c, &telem(16 * GB, 10 * GB, 0)), 8 * GB);
-        // total*0.7 = 11.2G; available-2G = 12G -> 11.2G wins (fraction bound)
-        // (cap_fraction is an f32 — mirror that in the expectation)
+        let mut c = cfg();
+        c.external_reserve_bytes = GB; // the shipped default
+        // total*0.7 = 11.2G; available-2G = 8G; -1G external reserve -> 7G
+        assert_eq!(compute_budget(&c, &telem(16 * GB, 10 * GB, 0)), 7 * GB);
+        // fraction bound 11.2G minus the 1 GiB external reserve
         assert_eq!(
             compute_budget(&c, &telem(16 * GB, 14 * GB, 0)),
-            ((16 * GB) as f64 * 0.7f32 as f64) as u64
+            ((16 * GB) as f64 * 0.7f32 as f64) as u64 - GB
         );
-        // headroom saturates at 0
+        // reserve saturates at 0
         assert_eq!(compute_budget(&c, &telem(16 * GB, GB, 0)), 0);
+    }
+
+    #[test]
+    fn budget_external_reserve() {
+        // co-located postgres+qdrant: reserve shrinks the daemon budget
+        // even when headroom is plentiful
+        let mut c = cfg();
+        c.external_reserve_bytes = 4 * GB;
+        // headroom binds (10G-2G=8G < 44.8G fraction cap): 8G-4G = 4G
+        assert_eq!(compute_budget(&c, &telem(64 * GB, 10 * GB, 0)), 4 * GB);
+        // zero reserve reproduces the pre-S8 formula exactly
+        c.external_reserve_bytes = 0;
+        assert_eq!(
+            compute_budget(&c, &telem(16 * GB, 10 * GB, 0)),
+            8 * GB
+        );
     }
 
     #[test]

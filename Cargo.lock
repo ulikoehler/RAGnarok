@@ -3457,6 +3457,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "deadpool-postgres",
+ "flate2",
  "parking_lot 0.13.0",
  "qdrant-client",
  "ragnarok-core",
