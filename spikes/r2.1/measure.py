@@ -55,10 +55,14 @@ def load_fixtures(fx):
     paths = [m["path"] for m in manifest]
     rows1024 = read_bin(fx / "rows1024.bin", 1024)
     rows128 = read_bin(fx / "rows128.bin", 128)
+    # pre-normalization row L2 norms (R2.3 attention signal); absent on
+    # fixtures generated before the harness recorded them
+    norms_path = fx / "norms.bin"
+    norms = read_bin(norms_path, 1) if norms_path.exists() else None
     q = json.loads((fx / "queries.json").read_text())
     q1024 = read_bin(fx / "qrows1024.bin", 1024)
     q128 = read_bin(fx / "qrows128.bin", 128)
-    return paths, rows1024, rows128, q, q1024, q128
+    return paths, rows1024, rows128, norms, q, q1024, q128
 
 
 # ------------------------------------------------------------ maxsim --
@@ -71,13 +75,23 @@ def maxsim_scores(query_rows, doc_rows):
     return float((q @ d.T).max(axis=1).sum())
 
 
-def select_rows(rows, k, strategy):
-    """k=None -> all rows; 'first' -> first k; 'uniform' -> stride sample."""
+def select_rows(rows, k, strategy, norms=None):
+    """k=None -> all rows; 'first'/'uniform'/'attention' -> k rows.
+
+    'attention' keeps the k rows with the largest PRE-normalization
+    hidden-state L2 norm (norms.bin), ties by position, output in
+    document order — mirrors tokenselect.rs."""
     n = len(rows)
     if k is None or k >= n:
         return rows
     if strategy == "first":
         return rows[:k]
+    if strategy == "attention":
+        assert norms is not None and len(norms) == n, \
+            "attention selection needs per-row norms"
+        nv = np.asarray(norms, dtype=np.float64).reshape(-1)
+        order = sorted(range(n), key=lambda i: (-nv[i], i))[:k]
+        return rows[sorted(order)]
     idx = np.unique(np.linspace(0, n - 1, k).round().astype(int))
     return rows[idx]
 
@@ -163,7 +177,7 @@ def du_bytes(du_cmd, name):
 
 # ---------------------------------------------------------------- main --
 def cmd_sweep(args):
-    paths, r1024, r128, q, q1024, q128 = load_fixtures(FIX)
+    paths, r1024, r128, doc_norms, q, q1024, q128 = load_fixtures(FIX)
     path_idx = {p: i for i, p in enumerate(paths)}
     all_queries = q["queries"]
     if args.nqueries:
@@ -197,8 +211,9 @@ def cmd_sweep(args):
             sub_qrels.append({sidx[i]: g for i, g in rel.items() if i in sidx})
         for budget in [32, 64, 128, None]:
             bname = "all" if budget is None else str(budget)
-            for strat in ["first", "uniform"]:
-                sel_docs = [select_rows(docs_rows[i], budget, strat)
+            for strat in ["first", "uniform", "attention"]:
+                sel_docs = [select_rows(docs_rows[i], budget, strat,
+                                        None if doc_norms is None else doc_norms[i])
                             for i in doc_subset]
                 agg = {k: 0.0 for k in
                        ("recall@5", "recall@10", "recall@20", "mrr@10", "ndcg@10")}
@@ -226,7 +241,7 @@ def cmd_sweep(args):
 
 
 def cmd_fidelity(args):
-    paths, r1024, r128, q, q1024, q128 = load_fixtures(FIX)
+    paths, r1024, r128, _norms, q, q1024, q128 = load_fixtures(FIX)
     queries = q["queries"]
     base = args.qdrant
 

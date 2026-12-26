@@ -17,11 +17,13 @@
 
 use crate::embedder::Embedder;
 use crate::models::{ModelSpec, Pooling};
+use crate::tokenselect::{select_indices, SelectionAux};
 use crate::COLBERT_DIM;
 use async_trait::async_trait;
 use ort::session::Session;
 use ort::value::Tensor;
 use parking_lot::Mutex;
+use ragnarok_core::config::MultivecConfig;
 use ragnarok_core::{EmbeddingOutput, Error, Result, TokenEmbeddings};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,8 +48,9 @@ pub struct OnnxEmbedder {
     tokenizer: Tokenizer,
     spec: &'static ModelSpec,
     max_colbert_tokens: usize,
-    /// `[multivec] enabled` — when false, token rows are skipped entirely.
-    multivec: bool,
+    /// `[multivec]` settings — `enabled` gates row production,
+    /// `selection`/`row_budget` shape document rows (R2.3).
+    multivec: MultivecConfig,
     onnx_path: PathBuf,
     /// Configured provider string (may be `auto`).
     provider: String,
@@ -116,7 +119,7 @@ impl OnnxEmbedder {
         max_colbert_tokens: usize,
         provider: &str,
         workers: usize,
-        multivec: bool,
+        multivec: MultivecConfig,
     ) -> Result<Arc<Self>> {
         let onnx_path = pick_graph_file(model_dir).ok_or_else(|| {
             Error::Inference(format!("no .onnx model found in {}", model_dir.display()))
@@ -192,6 +195,7 @@ impl OnnxEmbedder {
         &self,
         items: &[(Vec<i64>, Vec<i64>, Vec<i64>)],
         cap: usize,
+        query: bool,
     ) -> Result<Vec<EmbeddingOutput>> {
         let b = items.len();
         let lens: Vec<usize> = items.iter().map(|(ids, _, _)| ids.len().min(cap)).collect();
@@ -234,9 +238,9 @@ impl OnnxEmbedder {
                 // token rows only over REAL tokens: attention_mask=1 and
                 // not a special token — the tokenizer's Fixed:128 padding
                 // and [CLS]/[SEP] must not leak into MaxSim rows (R2.2).
-                let tokens = if self.multivec {
+                let tokens = if self.multivec.enabled {
                     let (attn, special) = (&items[i].1, &items[i].2);
-                    let rows = extract_colbert(
+                    let cands = extract_colbert(
                         &outputs,
                         ColbertAsk {
                             i,
@@ -249,6 +253,25 @@ impl OnnxEmbedder {
                         },
                     )
                     .ok_or_else(|| Error::Inference("no token-level output tensor".into()))?;
+                    // R2.3: document rows are selected down to
+                    // row_budget; query rows are never selected — all
+                    // candidates survive (queries are short, MaxSim is
+                    // query-row-sensitive, and query rows are never
+                    // stored).
+                    let rows = if query {
+                        cands.into_iter().map(|(r, _)| r).collect()
+                    } else {
+                        let norms: Vec<f32> = cands.iter().map(|(_, n)| *n).collect();
+                        let keep = select_indices(
+                            cands.len(),
+                            self.multivec.row_budget,
+                            self.multivec.selection,
+                            &SelectionAux {
+                                norms: Some(&norms),
+                            },
+                        );
+                        keep.into_iter().map(|j| cands[j].0.clone()).collect()
+                    };
                     Some(TokenEmbeddings { rows })
                 } else {
                     None
@@ -296,7 +319,7 @@ impl OnnxEmbedder {
 
         let mut cap = *self.seq_cap.lock();
         loop {
-            match self.run_batch(&items, cap) {
+            match self.run_batch(&items, cap, query) {
                 Ok(t) => return Ok(t),
                 Err(e) if is_device_loss(&e) => {
                     let on_cpu = *self.gpu_state.lock() == GpuState::Dead
@@ -511,12 +534,15 @@ struct ColbertAsk<'a> {
     max_tokens: usize,
 }
 
-/// ColBERT token vectors for batch row `ask.i`: the first `ask.len`
-/// real tokens of the token-level output, each resampled to 128 dims.
+/// ColBERT token-vector CANDIDATES for batch row `ask.i`: the first
+/// `ask.len` real tokens (attention_mask=1, special=0) of the
+/// token-level output, each resampled to 128 dims and paired with its
+/// PRE-normalization native-dim L2 norm — the attention-selection
+/// signal (R2.3). Selection happens in the caller.
 fn extract_colbert(
     outputs: &ort::session::SessionOutputs,
     ask: ColbertAsk<'_>,
-) -> Option<Vec<Vec<f32>>> {
+) -> Option<Vec<(Vec<f32>, f32)>> {
     let ColbertAsk {
         i,
         batch: b,
@@ -541,7 +567,11 @@ fn extract_colbert(
                         && special.get(t).copied().unwrap_or(1) == 0
                 })
                 .take(max_tokens)
-                .map(|t| resample_row(&data[base + t * h..base + (t + 1) * h]))
+                .map(|t| {
+                    let raw = &data[base + t * h..base + (t + 1) * h];
+                    let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    (resample_row(raw), norm)
+                })
                 .collect();
             return Some(rows);
         }
@@ -614,7 +644,18 @@ mod tests {
             return;
         }
         let spec = crate::models::model_spec("bge-m3-int8").expect("spec");
-        let emb = OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, true).expect("load");
+        let emb = OnnxEmbedder::load(
+            &dir,
+            spec,
+            64,
+            "cpu",
+            1,
+            MultivecConfig {
+                enabled: true,
+                ..MultivecConfig::default()
+            },
+        )
+        .expect("load");
 
         let text = "The quick brown fox jumps over the lazy dog.";
         let out = emb.embed(text).await.expect("embed");
@@ -660,7 +701,8 @@ mod tests {
             return;
         }
         let spec = crate::models::model_spec("bge-m3-int8").expect("spec");
-        let emb = OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, false).expect("load");
+        let emb =
+            OnnxEmbedder::load(&dir, spec, 64, "cpu", 1, MultivecConfig::default()).expect("load");
         let out = emb.embed("hello world").await.expect("embed");
         assert!(out.tokens.is_none(), "multivec off → tokens None");
         assert!(!out.dense.is_empty());

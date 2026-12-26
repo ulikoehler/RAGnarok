@@ -44,7 +44,17 @@ async fn main() -> ragnarok_core::Result<()> {
             .await?;
     }
 
-    let emb = OnnxEmbedder::load(&model_dir, spec, max_tok, "cpu", 2, true)?;
+    let emb = OnnxEmbedder::load(
+        &model_dir,
+        spec,
+        max_tok,
+        "cpu",
+        2,
+        ragnarok_core::config::MultivecConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    )?;
 
     let file = std::fs::File::open(&texts_path)?;
     let mut ids = Vec::new();

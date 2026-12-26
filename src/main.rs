@@ -405,7 +405,7 @@ async fn build_embedder(
     match backend {
         InferenceBackend::Hashing => Ok(Arc::new(HashingEmbedder::new(
             cfg.inference.max_colbert_tokens,
-            cfg.multivec.enabled,
+            cfg.multivec.clone(),
         ))),
         #[cfg(feature = "onnx")]
         InferenceBackend::Onnx => {
@@ -458,7 +458,7 @@ async fn build_embedder(
                 cfg.inference.max_colbert_tokens,
                 &provider,
                 cfg.inference.workers,
-                cfg.multivec.enabled,
+                cfg.multivec.clone(),
             )?;
             if let Some(reason) = remembered_death {
                 emb.note_gpu_dead(reason);
@@ -1085,7 +1085,10 @@ async fn benchmark(
 
     // deterministic hashing embedder as a baseline — no model files
     // needed, shows what the ONNX stage actually costs
-    let hashing: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(64, false));
+    let hashing: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(
+        64,
+        ragnarok_core::config::MultivecConfig::default(),
+    ));
     if filter.is_empty() || filter.iter().any(|f| f == "hashing") {
         let (done, secs, err) = bench_one(&*hashing, &chunks, bs, min_secs).await;
         print_report(&Report {
@@ -1224,7 +1227,7 @@ async fn benchmark(
                 cfg.inference.max_colbert_tokens,
                 &eff_provider,
                 1, // single session → all intra-op threads, no pool contention
-                cfg.multivec.enabled,
+                cfg.multivec.clone(),
             ) {
                 Ok(e) => e,
                 Err(e) => {

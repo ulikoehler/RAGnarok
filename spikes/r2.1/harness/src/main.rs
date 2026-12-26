@@ -9,6 +9,9 @@
 //!   manifest.json    [{path, n_rows, tokens}]
 //!   rows1024.bin     per doc: u32 n_rows LE + n_rows*1024 f32 LE
 //!   rows128.bin      same records, 128 dims (resample_row-equivalent)
+//!   norms.bin        per doc: u32 n + n f32 — PRE-normalization row
+//!                    L2 norms (the R2.3 attention-salience signal;
+//!                    destroyed by normalization so captured in-pass)
 //!   queries.json     golden queries + relevance map (copied through)
 //!   qrows1024.bin / qrows128.bin   per query, same record format
 //!
@@ -177,6 +180,10 @@ fn resample_128(row: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Per-document embedding: L2-normalized 1024d token rows plus each
+/// row's PRE-normalization L2 norm (the R2.3 attention signal).
+type DocRows = (Vec<Vec<f32>>, Vec<f32>);
+
 struct OrtRunner {
     session: std::sync::Mutex<Session>,
     tokenizer: Tokenizer,
@@ -229,9 +236,13 @@ impl OrtRunner {
         })
     }
 
-    /// Embed `texts` (already prefix-free for bge-m3) -> per-text token rows
-    /// at native hidden dim, L2-normalized, real tokens only.
-    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<Vec<f32>>>> {
+    /// Embed `texts` -> per-text token rows at native hidden dim,
+    /// L2-normalized, REAL tokens only (attention_mask=1 AND
+    /// special_tokens_mask=0 — same semantics as onnx.rs post-R2.2).
+    /// Also returns each row's PRE-normalization L2 norm — the
+    /// attention/salience proxy R2.3 measures (norms are destroyed by
+    /// normalization, so they must be captured in the same pass).
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<DocRows>> {
         let mut items = Vec::with_capacity(texts.len());
         for t in texts {
             let enc = self
@@ -240,17 +251,26 @@ impl OrtRunner {
                 .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
             let ids: Vec<i64> = enc.get_ids().iter().map(|&x| x as i64).collect();
             let mask: Vec<i64> = enc.get_attention_mask().iter().map(|&x| x as i64).collect();
+            let special: Vec<i64> = enc
+                .get_special_tokens_mask()
+                .iter()
+                .map(|&x| x as i64)
+                .collect();
             let n = mask.iter().filter(|&&m| m > 0).count();
-            items.push((ids, mask, n));
+            items.push((ids, mask, special, n));
         }
         let b = items.len();
-        let s = items.iter().map(|(ids, _, _)| ids.len()).max().unwrap_or(0);
+        let s = items
+            .iter()
+            .map(|(ids, _, _, _)| ids.len())
+            .max()
+            .unwrap_or(0);
         if s == 0 {
             return Ok(Vec::new());
         }
         let mut ids = vec![0i64; b * s];
         let mut mask = vec![0i64; b * s];
-        for (i, (ti, tm, _)) in items.iter().enumerate() {
+        for (i, (ti, tm, _, _)) in items.iter().enumerate() {
             ids[i * s..i * s + ti.len()].copy_from_slice(ti);
             mask[i * s..i * s + tm.len()].copy_from_slice(tm);
         }
@@ -273,16 +293,25 @@ impl OrtRunner {
         let dims: Vec<usize> = out_shape.iter().map(|&d| d as usize).collect();
         anyhow::ensure!(dims.len() == 3, "expected [B,S,H], got {dims:?}");
         let h = dims[2];
-        let mut result = Vec::with_capacity(b);
-        for (i, (_, _, n)) in items.iter().enumerate() {
+        let mut result: Vec<DocRows> = Vec::with_capacity(b);
+        for (i, (_, _, _, n)) in items.iter().enumerate() {
             let base = i * s * h;
             let mut rows = Vec::with_capacity(*n);
+            let mut norms = Vec::with_capacity(*n);
             for t in 0..*n {
-                let mut row = data[base + t * h..base + (t + 1) * h].to_vec();
+                let raw = &data[base + t * h..base + (t + 1) * h];
+                // skip special tokens ([CLS]/[SEP]) — same filter as
+                // onnx.rs::extract_colbert post-R2.2
+                if items[i].2.get(t).copied().unwrap_or(1) != 0 {
+                    continue;
+                }
+                let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let mut row = raw.to_vec();
                 l2_normalize(&mut row);
                 rows.push(row);
+                norms.push(norm);
             }
-            result.push(rows);
+            result.push((rows, norms));
         }
         Ok(result)
     }
@@ -297,11 +326,15 @@ fn num_cpus() -> usize {
 struct BinWriter {
     f1024: std::fs::File,
     f128: std::fs::File,
+    fnorms: std::fs::File,
 }
 
 impl BinWriter {
-    fn write_doc(&mut self, rows1024: &[Vec<f32>]) -> Result<()> {
+    /// rows1024: normalized rows; norms: pre-normalization L2 norm per
+    /// row (same order/count) — the R2.3 attention-salience signal.
+    fn write_doc(&mut self, rows1024: &[Vec<f32>], norms: &[f32]) -> Result<()> {
         let n = rows1024.len() as u32;
+        anyhow::ensure!(n as usize == norms.len(), "row/norm count mismatch");
         self.f1024.write_all(&n.to_le_bytes())?;
         for r in rows1024 {
             for &x in r {
@@ -314,6 +347,10 @@ impl BinWriter {
             for &x in &r128 {
                 self.f128.write_all(&x.to_le_bytes())?;
             }
+        }
+        self.fnorms.write_all(&n.to_le_bytes())?;
+        for &x in norms {
+            self.fnorms.write_all(&x.to_le_bytes())?;
         }
         Ok(())
     }
@@ -384,6 +421,7 @@ async fn embed(
     let mut bw = BinWriter {
         f1024: std::fs::File::create(out.join("rows1024.bin"))?,
         f128: std::fs::File::create(out.join("rows128.bin"))?,
+        fnorms: std::fs::File::create(out.join("norms.bin"))?,
     };
 
     let cap = if max_rows > 0 {
@@ -399,13 +437,14 @@ async fn embed(
             move || runner.embed_batch(&texts)
         })
         .await??;
-        for (doc, mut rows1024) in chunk.iter().zip(rows) {
+        for (doc, (mut rows1024, norms)) in chunk.iter().zip(rows) {
             rows1024.truncate(cap);
+            let norms = &norms[..rows1024.len().min(norms.len())];
             manifest.push(serde_json::json!({
                 "path": doc.path,
                 "n_rows": rows1024.len(),
             }));
-            bw.write_doc(&rows1024)?;
+            bw.write_doc(&rows1024, norms)?;
         }
         if bi % 20 == 0 {
             tracing::info!(
@@ -444,6 +483,9 @@ async fn embed(
     let mut qw = BinWriter {
         f1024: std::fs::File::create(out.join("qrows1024.bin"))?,
         f128: std::fs::File::create(out.join("qrows128.bin"))?,
+        // query norms are not needed downstream (queries keep all
+        // rows — R2.3 policy) but keep the format symmetric
+        fnorms: std::fs::File::create(out.join("qnorms.bin"))?,
     };
     for chunk in qtexts.chunks(batch) {
         let rows = tokio::task::spawn_blocking({
@@ -452,9 +494,9 @@ async fn embed(
             move || runner.embed_batch(&texts)
         })
         .await??;
-        for rows1024 in rows {
+        for (rows1024, norms) in rows {
             qmanifest.push(serde_json::json!({"n_rows": rows1024.len()}));
-            qw.write_doc(&rows1024)?;
+            qw.write_doc(&rows1024, &norms)?;
         }
     }
     std::fs::write(

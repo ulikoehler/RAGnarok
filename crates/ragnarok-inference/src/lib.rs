@@ -20,6 +20,7 @@ pub mod provision;
 pub mod remote;
 pub mod rerank;
 mod tokenizer;
+pub mod tokenselect;
 
 #[cfg(feature = "onnx")]
 pub mod ep;

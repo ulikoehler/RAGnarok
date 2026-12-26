@@ -20,6 +20,21 @@ pub struct RagnarokConfig {
     pub sources: Vec<Source>,
 }
 
+/// Which token rows survive the row budget (R2.3). See
+/// `ragnarok_inference::tokenselect` for semantics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenSelection {
+    /// First `row_budget` rows — the control group.
+    First,
+    /// Evenly-spaced rows — coverage without a model signal. Default:
+    /// the R2.1/R2.3 sweeps pick the shipped default from measurements.
+    #[default]
+    Uniform,
+    /// Top rows by pre-normalization hidden-state L2 norm.
+    Attention,
+}
+
 /// Multi-token (late-interaction) representation settings (`[multivec]`,
 /// epic R2). `enabled` is the master switch: when false, embedders skip
 /// token-row computation entirely (real savings — the ONNX forward pass
@@ -27,10 +42,25 @@ pub struct RagnarokConfig {
 /// backends are unaffected. Opt-in until R2.4/R2.5 land the storage and
 /// rescore paths; `enabled = true` + a remote embedder is refused at
 /// boot (remote APIs return dense only).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MultivecConfig {
     pub enabled: bool,
+    /// Row-selection strategy for document token rows (R2.3).
+    pub selection: TokenSelection,
+    /// Rows kept per document after selection. Minimum 8 — below that
+    /// late interaction degenerates toward a single-vector model.
+    pub row_budget: usize,
+}
+
+impl Default for MultivecConfig {
+    fn default() -> Self {
+        MultivecConfig {
+            enabled: false,
+            selection: TokenSelection::default(),
+            row_budget: 64,
+        }
+    }
 }
 
 /// External storage backends. `[storage.postgres]` is REQUIRED —
@@ -284,7 +314,9 @@ pub struct InferenceConfig {
     pub workers: usize,
     /// Maximum texts per internal batch.
     pub batch_size: usize,
-    /// Cap on ColBERT token vectors per text.
+    /// Cap on candidate token rows materialized per text — the pool
+    /// `[multivec] row_budget` selects from (R2.3). Must be >=
+    /// `multivec.row_budget` when multivec is enabled.
     pub max_colbert_tokens: usize,
 }
 
@@ -598,7 +630,7 @@ impl Default for InferenceConfig {
             remote_document_prefix: None,
             workers: 2,
             batch_size: 8,
-            max_colbert_tokens: 64,
+            max_colbert_tokens: 512,
         }
     }
 }
@@ -718,6 +750,16 @@ impl RagnarokConfig {
                 "retrieval.bm25.language '{lang}' is not a supported Snowball \
                  stemmer ({})",
                 SNOWBALL_LANGUAGES.join(", ")
+            )));
+        }
+        if self.multivec.enabled
+            && (self.multivec.row_budget > self.inference.max_colbert_tokens
+                || self.multivec.row_budget < 8)
+        {
+            return Err(Error::Config(format!(
+                "multivec.row_budget {} outside 8..={} \
+                 (>= 8 sane minimum; <= inference.max_colbert_tokens candidate pool)",
+                self.multivec.row_budget, self.inference.max_colbert_tokens
             )));
         }
         Ok(())
@@ -844,6 +886,48 @@ mod tests {
         let mut cfg = RagnarokConfig::default();
         cfg.crawler.chunk_overlap = 1.5;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn multivec_row_budget_bounds() {
+        // disabled: budget is irrelevant
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.row_budget = 0;
+        assert!(cfg.validate().is_ok());
+
+        // enabled: below the sane minimum fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.row_budget = 4;
+        assert!(cfg.validate().is_err());
+
+        // enabled: above the candidate pool fails
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.row_budget = 4096;
+        assert!(cfg.validate().is_err());
+
+        // enabled: in-range passes
+        let mut cfg = RagnarokConfig::default();
+        cfg.multivec.enabled = true;
+        cfg.multivec.row_budget = 64;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn multivec_unknown_selection_fails_parse() {
+        let err = toml::from_str::<RagnarokConfig>(
+            r#"
+            [multivec]
+            enabled = true
+            selection = "bogus"
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bogus") || err.to_string().contains("selection"),
+            "{err}"
+        );
     }
 
     #[test]

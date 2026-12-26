@@ -160,7 +160,10 @@ philosophy as the rerank stage).
 
 ```toml
 [multivec]
-enabled = false   # default: off — opt-in until R2.4/R2.5 land storage+rescore
+enabled = false          # default: off — opt-in until R2.4/R2.5 land storage+rescore
+selection = "uniform"    # first | uniform | attention (R2.3)
+row_budget = 64          # rows kept per document after selection (>= 8,
+                         # must be <= inference.max_colbert_tokens)
 ```
 
 When enabled, embedders produce per-token embedding rows
@@ -170,6 +173,15 @@ rows from hidden states, capped at `inference.max_colbert_tokens`;
 the hashing embedder produces deterministic pseudo-rows for tests.
 With `enabled = false` the row extraction is skipped entirely —
 that is the cost saving the switch exists for.
+
+`selection` picks which candidate rows survive `row_budget` on
+documents: `first` (prefix), `uniform` (evenly spaced), or
+`attention` (top rows by pre-normalization hidden-state L2 norm —
+the salience proxy measured in the R2.1/R2.3 sweeps). Query rows
+are never selected: all candidates are kept (queries are short,
+MaxSim is query-row-sensitive, and query rows are never stored).
+`inference.max_colbert_tokens` is the candidate pool ceiling
+selection draws from (default 512).
 
 `enabled = true` + `inference.backend = "remote"` is **refused at
 boot**: remote embedding APIs return dense vectors only, so token

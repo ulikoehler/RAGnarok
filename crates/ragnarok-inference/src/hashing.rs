@@ -1,7 +1,9 @@
 use crate::embedder::Embedder;
 use crate::tokenizer::{splitmix64, token_id, token_seed, Tokenizer};
+use crate::tokenselect::{select_indices, SelectionAux};
 use crate::{COLBERT_DIM, DENSE_DIM};
 use async_trait::async_trait;
+use ragnarok_core::config::MultivecConfig;
 use ragnarok_core::{EmbeddingOutput, TokenEmbeddings};
 
 const DENSE_DOMAIN: u64 = 0x64_65_6e_73_65; // "dense"
@@ -17,15 +19,15 @@ const COLBERT_DOMAIN: u64 = 0x63_6f_6c_62_65_72_74; // "colbert"
 /// without a multi-GB model download.
 pub struct HashingEmbedder {
     tokenizer: Tokenizer,
-    /// Cap on token vectors per text.
+    /// Cap on candidate token vectors per text.
     max_colbert_tokens: usize,
-    /// `[multivec] enabled` — when false, `tokens` is `None` and no
-    /// per-token vectors are produced.
-    multivec: bool,
+    /// `[multivec]` settings — `enabled` gates row production,
+    /// `selection`/`row_budget` shape document rows (R2.3).
+    multivec: MultivecConfig,
 }
 
 impl HashingEmbedder {
-    pub fn new(max_colbert_tokens: usize, multivec: bool) -> Self {
+    pub fn new(max_colbert_tokens: usize, multivec: MultivecConfig) -> Self {
         HashingEmbedder {
             tokenizer: Tokenizer::new(),
             max_colbert_tokens: max_colbert_tokens.max(1),
@@ -56,7 +58,13 @@ fn l2_normalize(v: &mut [f32]) {
 
 impl Default for HashingEmbedder {
     fn default() -> Self {
-        Self::new(64, true)
+        Self::new(
+            64,
+            MultivecConfig {
+                enabled: true,
+                ..MultivecConfig::default()
+            },
+        )
     }
 }
 
@@ -67,12 +75,24 @@ impl Embedder for HashingEmbedder {
     }
 
     async fn embed(&self, text: &str) -> ragnarok_core::Result<EmbeddingOutput> {
+        self.embed_inner(text, false).await
+    }
+
+    /// Query rows are never selected (R2.3 policy): all candidate rows
+    /// survive, capped only by `max_colbert_tokens`.
+    async fn embed_query(&self, text: &str) -> ragnarok_core::Result<EmbeddingOutput> {
+        self.embed_inner(text, true).await
+    }
+}
+
+impl HashingEmbedder {
+    async fn embed_inner(&self, text: &str, query: bool) -> ragnarok_core::Result<EmbeddingOutput> {
         let tokens = self.tokenizer.token_strings(text);
         if tokens.is_empty() {
             // Keep the contract: return zero-ish but well-formed vectors.
             return Ok(EmbeddingOutput {
                 dense: vec![0.0; DENSE_DIM],
-                tokens: self.multivec.then(|| TokenEmbeddings {
+                tokens: self.multivec.enabled.then(|| TokenEmbeddings {
                     rows: vec![vec![0.0; COLBERT_DIM]],
                 }),
             });
@@ -102,27 +122,45 @@ impl Embedder for HashingEmbedder {
         l2_normalize(&mut dense);
 
         // token rows: one deterministic pseudo-vector per token
-        // (position salted), capped at max_colbert_tokens. These are
-        // structurally correct but semantically meaningless — plumbing
-        // tests only; quality paths never run on the hashing embedder.
-        let rows = if self.multivec {
-            tokens
+        // (position salted). Structurally correct but semantically
+        // meaningless — plumbing tests only; quality paths never run on
+        // the hashing embedder. Pseudo-norms exercise the attention
+        // selection path deterministically.
+        let rows = if self.multivec.enabled {
+            let cands: Vec<(Vec<f32>, f32)> = tokens
                 .iter()
                 .take(self.max_colbert_tokens)
                 .enumerate()
                 .map(|(pos, t)| {
                     let mut v = Self::basis_vector(t, COLBERT_DIM, COLBERT_DOMAIN, pos as u64);
                     l2_normalize(&mut v);
-                    v
+                    // deterministic pseudo-salience: varies per token so
+                    // Attention selection is exercised, carries no meaning
+                    let norm = 1.0 + (token_id(t) % 97) as f32 * 0.01;
+                    (v, norm)
                 })
-                .collect()
+                .collect();
+            let keep = if query {
+                (0..cands.len()).collect()
+            } else {
+                let norms: Vec<f32> = cands.iter().map(|(_, n)| *n).collect();
+                select_indices(
+                    cands.len(),
+                    self.multivec.row_budget,
+                    self.multivec.selection,
+                    &SelectionAux {
+                        norms: Some(&norms),
+                    },
+                )
+            };
+            keep.into_iter().map(|i| cands[i].0.clone()).collect()
         } else {
             Vec::new()
         };
 
         Ok(EmbeddingOutput {
             dense,
-            tokens: self.multivec.then_some(TokenEmbeddings { rows }),
+            tokens: self.multivec.enabled.then_some(TokenEmbeddings { rows }),
         })
     }
 }
@@ -130,6 +168,13 @@ impl Embedder for HashingEmbedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hashing_cfg() -> MultivecConfig {
+        MultivecConfig {
+            enabled: true,
+            ..MultivecConfig::default()
+        }
+    }
 
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -183,7 +228,8 @@ mod tests {
 
     #[tokio::test]
     async fn colbert_cap() {
-        let e = HashingEmbedder::new(4, true);
+        // budget >= candidates → every candidate row survives
+        let e = HashingEmbedder::new(4, hashing_cfg());
         let t = e
             .embed("one two three four five six seven eight")
             .await
@@ -203,7 +249,13 @@ mod tests {
 
     #[tokio::test]
     async fn multivec_off_skips_token_rows() {
-        let e = HashingEmbedder::new(64, false);
+        let e = HashingEmbedder::new(
+            64,
+            MultivecConfig {
+                enabled: false,
+                ..MultivecConfig::default()
+            },
+        );
         let t = e.embed("some text with tokens").await.unwrap();
         assert!(t.tokens.is_none(), "multivec disabled → no token rows");
         assert!(!t.dense.is_empty(), "dense still produced");
@@ -211,12 +263,41 @@ mod tests {
 
     #[tokio::test]
     async fn multivec_on_row_count_matches_tokens() {
-        let e = HashingEmbedder::new(64, true);
+        let e = HashingEmbedder::new(64, hashing_cfg());
         let t = e.embed("one two three").await.unwrap();
         let rows = &t.tokens.as_ref().unwrap().rows;
         assert_eq!(rows.len(), 3, "one row per token");
         for row in rows {
             assert_eq!(row.len(), COLBERT_DIM);
         }
+    }
+
+    #[tokio::test]
+    async fn row_budget_limits_doc_rows() {
+        let e = HashingEmbedder::new(
+            64,
+            MultivecConfig {
+                enabled: true,
+                selection: ragnarok_core::config::TokenSelection::First,
+                row_budget: 3,
+            },
+        );
+        let t = e.embed("one two three four five").await.unwrap();
+        assert_eq!(t.tokens.as_ref().unwrap().rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn query_rows_are_never_selected() {
+        // same budget that truncates docs leaves query rows intact
+        let cfg = MultivecConfig {
+            enabled: true,
+            selection: ragnarok_core::config::TokenSelection::First,
+            row_budget: 2,
+        };
+        let e = HashingEmbedder::new(64, cfg);
+        let q = e.embed_query("one two three four five").await.unwrap();
+        assert_eq!(q.tokens.as_ref().unwrap().rows.len(), 5);
+        let d = e.embed("one two three four five").await.unwrap();
+        assert_eq!(d.tokens.as_ref().unwrap().rows.len(), 2);
     }
 }
