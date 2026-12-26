@@ -99,33 +99,32 @@ pub async fn metrics(State(st): State<Arc<AppState>>, _a: SessionAuth) -> impl I
         s.uptime_secs as f64,
     );
 
-    // postgres pool occupancy (S8) — only on the postgres backend
-    if let Some(p) = st.engine.meta.pg_pool_stats() {
-        gauge(
-            &mut b,
-            "ragnarok_pg_pool_size",
-            "Postgres pool connections",
-            p.size as f64,
-        );
-        gauge(
-            &mut b,
-            "ragnarok_pg_pool_available",
-            "Postgres pool idle connections",
-            p.available as f64,
-        );
-        gauge(
-            &mut b,
-            "ragnarok_pg_pool_waiting",
-            "Postgres pool waiters",
-            p.waiting as f64,
-        );
-        gauge(
-            &mut b,
-            "ragnarok_pg_pool_max_size",
-            "Postgres pool max connections",
-            p.max_size as f64,
-        );
-    }
+    // postgres pool occupancy (S8) — postgres is the only backend since S9
+    let p = st.engine.meta.pg_pool_stats();
+    gauge(
+        &mut b,
+        "ragnarok_pg_pool_size",
+        "Postgres pool connections",
+        p.size as f64,
+    );
+    gauge(
+        &mut b,
+        "ragnarok_pg_pool_available",
+        "Postgres pool idle connections",
+        p.available as f64,
+    );
+    gauge(
+        &mut b,
+        "ragnarok_pg_pool_waiting",
+        "Postgres pool waiters",
+        p.waiting as f64,
+    );
+    gauge(
+        &mut b,
+        "ragnarok_pg_pool_max_size",
+        "Postgres pool max connections",
+        p.max_size as f64,
+    );
     // vector engine liveness — the derived index the backup excludes
     gauge(
         &mut b,

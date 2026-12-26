@@ -127,10 +127,9 @@ enum Command {
     /// Restore a metadata backup — DESTRUCTIVE: every metadata table is
     /// wiped and rebuilt from the file. Vectors are not part of the
     /// backup; reindex afterwards. Format is auto-detected:
-    /// `*.pgdump.gz` → postgres logical restore (runs live, but stop the
-    /// daemon first to avoid racing writers); `*.db` → sqlite file
-    /// replacement (daemon MUST be stopped). Confirmation prompt unless
-    /// --yes.
+    /// `*.pgdump.gz` → postgres logical restore (stop the daemon first
+    /// to avoid racing writers); sqlite `.db` images are rejected —
+    /// the backend was removed in S9. Confirmation prompt unless --yes.
     RestoreBackup {
         /// Backup file produced by `POST /api/v1/admin/backup`
         file: PathBuf,
@@ -199,7 +198,8 @@ async fn main() -> Result<()> {
 }
 
 /// `ragnarok restore-backup` — see the subcommand docs. The backup
-/// format is sniffed from magic bytes, not the extension.
+/// format is sniffed from magic bytes, not the extension; only the
+/// postgres `.pgdump.gz` format is restorable since S9.
 async fn restore_backup(file: PathBuf, yes: bool, cfg: &RagnarokConfig) -> Result<()> {
     use std::io::Read;
     let mut head = [0u8; 16];
@@ -225,64 +225,34 @@ async fn restore_backup(file: PathBuf, yes: bool, cfg: &RagnarokConfig) -> Resul
             "aborted"
         );
         let meta = open_metadata(cfg).await?;
-        match &*meta {
-            ragnarok_store::MetadataStore::Postgres(m) => {
-                let rep = m.restore_from(&file).await?;
-                let total: u64 = rep.tables.iter().map(|(_, n)| n).sum();
-                println!(
-                    "restored {total} rows across {} tables (schema v{})",
-                    rep.tables.len(),
-                    rep.schema_version
-                );
-                for (t, n) in &rep.tables {
-                    println!("  {t}: {n}");
-                }
-                for t in &rep.missing_tables {
-                    println!("  warning: table {t} absent from backup — left empty");
-                }
-                println!("note: vectors are not backed up — run a reindex to rebuild the index");
-            }
-            _ => anyhow::bail!("metadata store is not postgres"),
+        let rep = meta.restore_from(&file).await?;
+        let total: u64 = rep.tables.iter().map(|(_, n)| n).sum();
+        println!(
+            "restored {total} rows across {} tables (schema v{})",
+            rep.tables.len(),
+            rep.schema_version
+        );
+        for (t, n) in &rep.tables {
+            println!("  {t}: {n}");
         }
+        for t in &rep.missing_tables {
+            println!("  warning: table {t} absent from backup — left empty");
+        }
+        println!("note: vectors are not backed up — run a reindex to rebuild the index");
         return Ok(());
     }
 
     anyhow::ensure!(
         is_sqlite,
         "unrecognized backup format — expected a .pgdump.gz postgres dump \
-         or a .db sqlite image (got {})",
+         (got {})",
         file.display()
     );
-    anyhow::ensure!(
-        pg_url.is_none(),
-        "{} is a sqlite image but [storage.postgres] is configured",
-        file.display()
+    anyhow::bail!(
+        "sqlite backups are no longer supported — the sqlite backend was \
+         removed in S9 and v1 data is not migrated (fresh-install only). \
+         See docs/deployment.md"
     );
-    println!(
-        "warning: sqlite restore replaces {} — make sure the daemon is STOPPED",
-        cfg.data_dir.join("ragnarok.db").display()
-    );
-    anyhow::ensure!(
-        yes || confirm_restore("replace the sqlite metadata database")?,
-        "aborted"
-    );
-    let db = cfg.data_dir.join("ragnarok.db");
-    if db.exists() {
-        let safety = cfg.data_dir.join("ragnarok.db.pre-restore");
-        std::fs::copy(&db, &safety)?;
-        println!("previous database copied to {}", safety.display());
-    }
-    let tmp = cfg.data_dir.join("ragnarok.db.restore-tmp");
-    std::fs::copy(&file, &tmp)?;
-    // drop WAL/SHM sidecars so the restored main file is authoritative
-    for suffix in ["-wal", "-shm"] {
-        let p = PathBuf::from(format!("{}{suffix}", db.display()));
-        let _ = std::fs::remove_file(p);
-    }
-    std::fs::rename(&tmp, &db)?;
-    println!("restored {}", db.display());
-    println!("note: vectors are not backed up — run a reindex to rebuild the index");
-    Ok(())
 }
 
 /// Interactive gate for destructive restores — requires typing the
@@ -362,20 +332,39 @@ fn resolve_backend(
     }
 }
 
-/// Open the configured metadata backend — postgres when
-/// `[storage.postgres]` is set *or* `RAGNAROK_PG_URL` is in the
-/// environment (env alone opts in: compose sets no config file),
-/// sqlite otherwise.
+/// Open the metadata backend — postgres is the ONLY store since S9.
+/// `[storage.postgres] url` or `RAGNAROK_PG_URL` must resolve; a legacy
+/// v1 sqlite database in the data dir is detected and reported (v1 data
+/// is never migrated — fresh installs only, per the ratified decision).
 async fn open_metadata(cfg: &RagnarokConfig) -> Result<Arc<ragnarok_store::MetadataStore>> {
     let pg = cfg.storage.postgres.clone().unwrap_or_default();
-    if let Some(url) = pg.resolved_url() {
-        return Ok(Arc::new(
-            ragnarok_store::MetadataStore::postgres(&url, pg.pool_size).await?,
-        ));
+    let legacy_db = cfg.data_dir.join("ragnarok.db");
+    let Some(url) = pg.resolved_url() else {
+        if legacy_db.exists() {
+            anyhow::bail!(
+                "found a legacy sqlite database at {} — v1 data is NOT \
+                 migrated (fresh-install only). Configure [storage.postgres] \
+                 url or RAGNAROK_PG_URL for a fresh postgres database; see \
+                 docs/deployment.md",
+                legacy_db.display()
+            );
+        }
+        anyhow::bail!(
+            "postgres metadata store is required — set [storage.postgres] url \
+             in the config or the RAGNAROK_PG_URL environment variable \
+             (see docs/deployment.md)"
+        );
+    };
+    if legacy_db.exists() {
+        tracing::warn!(
+            path = %legacy_db.display(),
+            "legacy sqlite database present — ignored (postgres is the only \
+             backend; v1 data is not migrated)"
+        );
     }
-    Ok(Arc::new(ragnarok_store::MetadataStore::sqlite(
-        &cfg.data_dir.join("ragnarok.db"),
-    )?))
+    Ok(Arc::new(
+        ragnarok_store::MetadataStore::connect(&url, pg.pool_size).await?,
+    ))
 }
 
 /// Build the embedder for the resolved backend — provisioning the ONNX
@@ -658,8 +647,8 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         .await
         .unwrap_or_else(|_| "?".to_string());
     tracing::info!(
-        metadata = meta.backend_name(),
-        pg_version = meta.pg_server_version().unwrap_or("-"),
+        metadata = "postgres",
+        pg_version = meta.pg().server_version(),
         qdrant = %format!("{}@{}", qdrant_version, qdrant_cfg.endpoint_label()),
         collection = %qdrant_cfg.resolved_collection(),
         "storage backends validated"

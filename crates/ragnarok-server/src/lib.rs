@@ -212,14 +212,24 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataStore, SearchEngine};
+    use ragnarok_store::SearchEngine;
     use std::path::Path;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     pub(crate) async fn app(dir: &Path) -> (Arc<AppState>, Router, CancellationToken) {
-        let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
+        // postgres is the only metadata backend — one throwaway database
+        // per app(); the guard is forgotten like the qdrant collection
+        // (both are wiped when the test process exits)
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("server_app")
+            .await
+            .unwrap();
+        let url = pg.url().to_string();
+        std::mem::forget(pg);
+        let meta = Arc::new(ragnarok_store::MetadataDb::connect(&url, 4).await.unwrap());
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve("server_app");
         let qcfg = ragnarok_core::QdrantConfig {
@@ -252,7 +262,8 @@ mod tests {
             tx,
             cancel.clone(),
             std::time::Duration::from_millis(50),
-        );
+        )
+        .with_data_dir(dir.to_path_buf());
         auth::seed_test_session(&st).await;
         (st.clone(), router(st), cancel)
     }
@@ -278,7 +289,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_settings_roundtrip_and_poll_override() {
         let dir = tempfile::tempdir().unwrap();
-        let (_st, app, _c) = app(dir.path()).await;
+        let (st, app, _c) = app(dir.path()).await;
 
         // GET reflects the boot defaults
         let (code, v) = json_get(&app, "/api/v1/settings/runtime").await;
@@ -326,9 +337,8 @@ mod tests {
         assert_eq!(v2["chunk_max_tokens"], 300);
         assert_eq!(v2["ocr_enabled"], false);
         assert_eq!(v2["base_permits"], 2);
-        // persisted blob survives — reload through meta
-        let meta = ragnarok_store::MetadataStore::sqlite(&dir.path().join("m.db")).unwrap();
-        let blob = meta.get_setting("runtime").await.unwrap().unwrap();
+        // persisted blob survives — read through the live store
+        let blob = st.engine.meta.get_setting("runtime").await.unwrap().unwrap();
         assert!(blob.contains("\"chunk_max_tokens\":300"));
 
         // poll override: register a feed source, set its interval
@@ -342,7 +352,7 @@ mod tests {
             },
         );
         src.id = ragnarok_core::SourceId::from(sid);
-        meta.upsert_source(&src).await.unwrap();
+        st.engine.meta.upsert_source(&src).await.unwrap();
         let (code, _) = post_j(
             &app,
             &format!("/api/v1/sources/{sid}/poll"),
@@ -361,7 +371,9 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["poll_interval_secs"], 45);
         // persisted into the stored config
-        let stored = meta
+        let stored = st
+            .engine
+            .meta
             .list_sources()
             .await
             .unwrap()
@@ -414,10 +426,18 @@ mod tests {
         assert_eq!(code, StatusCode::CREATED, "{v}");
         let name = v["name"].as_str().unwrap().to_owned();
         assert!(name.starts_with("ragnarok-backup-"));
+        assert!(name.ends_with(".pgdump.gz"), "{name}");
 
-        // the snapshot is a valid, queryable SQLite file
-        let snap =
-            ragnarok_store::MetadataStore::sqlite(&dir.path().join("backups").join(&name)).unwrap();
+        // the snapshot restores into a scratch postgres database
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("backup_restore")
+            .await
+            .unwrap();
+        let snap = ragnarok_store::MetadataDb::connect(pg.url(), 2).await.unwrap();
+        snap.restore_from(&dir.path().join("backups").join(&name))
+            .await
+            .unwrap();
         assert!(snap.doc_count().await.unwrap() >= 1);
 
         // list
@@ -429,7 +449,7 @@ mod tests {
             .iter()
             .any(|b| b["name"] == name));
 
-        // download carries sqlite magic bytes
+        // download carries gzip magic bytes
         let res = app
             .clone()
             .oneshot(
@@ -442,7 +462,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = to_bytes(res.into_body(), 1 << 24).await.unwrap();
-        assert_eq!(&body[..15], b"SQLite format 3");
+        assert_eq!(&body[..2], &[0x1f, 0x8b]);
 
         // traversal / foreign names rejected
         let (code, _) = get_auth(&app, "/api/v1/admin/backup/..%2Fragnarok.db", &admin).await;
@@ -490,11 +510,12 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
-        // create + upsert same name
+        // create + upsert same name (hybrid mode — the lexical/BM25
+        // channel is a stub returning no candidates until epic R1)
         let (code, v) = post_j(
             &app,
             "/api/v1/saved-searches",
-            serde_json::json!({"name": "invoices", "request": {"query": "Rechnung", "mode": "lexical"}}),
+            serde_json::json!({"name": "invoices", "request": {"query": "Rechnung"}}),
             &alice,
         )
         .await;
@@ -503,7 +524,7 @@ mod tests {
         let (code, _) = post_j(
             &app,
             "/api/v1/saved-searches",
-            serde_json::json!({"name": "invoices", "request": {"query": "RE-42", "mode": "lexical"}}),
+            serde_json::json!({"name": "invoices", "request": {"query": "Rechnung netto"}}),
             &alice,
         )
         .await;
@@ -2952,7 +2973,8 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
             .any(|h| h["path"] == "j/invoice.txt"));
         assert!(hits[0]["chunk_index"].is_u64(), "chunk_index exposed");
 
-        // --- lexical FTS mode: AND-combined, no embedder -------------
+        // --- lexical mode: accepted, but the BM25 channel is a stub
+        // until epic R1 — no candidates, so no hits -------------
         let (code, hits) = post_j(
             &app,
             "/api/v1/search",
@@ -2961,9 +2983,7 @@ YXR0YWNobWVudCBib2R5\r\n--BB--\r\n";
         )
         .await;
         assert_eq!(code, StatusCode::OK);
-        let arr = hits.as_array().unwrap();
-        assert_eq!(arr.len(), 1, "{hits}");
-        assert_eq!(arr[0]["path"], "j/invoice.txt");
+        assert!(hits.as_array().unwrap().is_empty(), "{hits}");
 
         // --- context endpoint ----------------------------------------
         let doc = st

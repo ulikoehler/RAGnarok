@@ -1107,11 +1107,18 @@ mod tests {
     use super::*;
     use ragnarok_core::{CrawlerConfig, DocType, ResourceConfig};
     use ragnarok_inference::HashingEmbedder;
-    use ragnarok_store::{MetadataStore, SearchEngine};
+    use ragnarok_store::SearchEngine;
     use std::fs;
 
     pub(super) async fn pipeline(dir: &Path) -> Arc<IngestPipeline> {
-        let meta = Arc::new(MetadataStore::sqlite(&dir.join("m.db")).unwrap());
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("pipeline")
+            .await
+            .unwrap();
+        let url = pg.url().to_string();
+        std::mem::forget(pg);
+        let meta = Arc::new(ragnarok_store::MetadataDb::connect(&url, 4).await.unwrap());
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve("pipeline");
         let qcfg = ragnarok_core::QdrantConfig {

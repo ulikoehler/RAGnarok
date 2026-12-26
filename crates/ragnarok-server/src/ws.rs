@@ -57,7 +57,7 @@ mod tests {
     use ragnarok_crawler::IngestPipeline;
     use ragnarok_inference::{HashingEmbedder, InferencePool};
     use ragnarok_resource::{BackpressureController, ResourceMonitor};
-    use ragnarok_store::{MetadataStore, SearchEngine};
+    use ragnarok_store::SearchEngine;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -66,7 +66,14 @@ mod tests {
     #[tokio::test]
     async fn ws_pushes_stats_and_events() {
         let dir = tempfile::tempdir().unwrap();
-        let meta = Arc::new(MetadataStore::sqlite(&dir.path().join("m.db")).unwrap());
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("ws")
+            .await
+            .unwrap();
+        let url = pg.url().to_string();
+        std::mem::forget(pg);
+        let meta = Arc::new(ragnarok_store::MetadataDb::connect(&url, 4).await.unwrap());
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve("ws");
         let qcfg = ragnarok_core::QdrantConfig {

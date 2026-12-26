@@ -1,7 +1,7 @@
 //! Multi-user authentication and authorization.
 //!
 //! * Passwords are hashed with **argon2id** (PHC string) — the hash never
-//!   leaves [`SqliteMetadataDb`]; `UserRow` carries no secret material.
+//!   leaves `MetadataDb`; `UserRow` carries no secret material.
 //! * Sessions are opaque bearer tokens (`Authorization: Bearer …` or a
 //!   `?token=` query param for transports that cannot set headers, i.e.
 //!   WebSocket/EventSource) with sliding expiry.

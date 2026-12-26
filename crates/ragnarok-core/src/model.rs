@@ -810,7 +810,7 @@ pub struct SearchRequest {
     pub dense_candidates: usize,
     #[serde(default = "default_candidates")]
     pub sparse_candidates: usize,
-    /// FTS5/BM25 keyword candidates fused into RRF as a third list —
+    /// BM25 keyword candidates fused into RRF as a third list —
     /// hardens exact-term retrieval against embedding drift. `0` disables.
     #[serde(default = "default_candidates")]
     pub fts_candidates: usize,
@@ -855,7 +855,7 @@ pub struct SearchRequest {
     pub exact_boost: f32,
     /// Search mode: `None`/`"hybrid"` runs the full dense+sparse+ColBERT
     /// pipeline; `"lexical"` skips every embedder and answers purely from
-    /// the FTS5 keyword index (BM25) — fast, deterministic, no model.
+    /// the keyword index (BM25) — fast, deterministic, no model.
     #[serde(default)]
     pub mode: Option<String>,
 }

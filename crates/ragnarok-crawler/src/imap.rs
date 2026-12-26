@@ -149,7 +149,7 @@ where
 
 /// Fetch all messages with `uid > last_uid` (max `limit`), read-only.
 /// Returns `(messages, highest_uid_seen)` — pass the latter to
-/// `SqliteMetadataDb::imap_update` so the next cycle is incremental.
+/// `MetadataDb::imap_update` so the next cycle is incremental.
 pub async fn fetch_since<S>(
     session: &mut Session<S>,
     last_uid: u32,

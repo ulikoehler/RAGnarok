@@ -1024,7 +1024,7 @@ pub async fn put_inference(
 /// `GET /api/v1/documents/{document_id}/stream`
 ///
 /// Streams the raw document bytes: from the filesystem for FS sources,
-/// from the SQLite blob table for virtual documents (IMAP messages).
+/// from the metadata blob table for virtual documents (IMAP messages).
 /// Out-of-scope documents answer 404 — the id must not leak existence.
 pub async fn stream_document(
     State(st): State<Arc<AppState>>,
@@ -1079,7 +1079,7 @@ pub async fn stream_document(
 }
 
 /// Three-tier byte resolution shared by `stream_document` and `#att:`
-/// parent lookups: SQLite blob → filesystem → remote on-demand fetch.
+/// parent lookups: metadata blob → filesystem → remote on-demand fetch.
 async fn fetch_document_bytes(
     st: &AppState,
     rec: &ragnarok_core::model::DocumentRecord,

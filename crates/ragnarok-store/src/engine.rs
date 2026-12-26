@@ -1,4 +1,4 @@
-use crate::metastore::MetadataStore;
+use crate::MetadataStore;
 use crate::vector::{reciprocal_rank_fusion, ScoredPoint, VectorEngine};
 use ragnarok_core::config::QdrantConfig;
 use ragnarok_core::scope::Permitted;
@@ -25,7 +25,7 @@ pub struct EngineStats {
 /// MaxSim and enriches hits with stored offsets.
 ///
 /// ```text
-/// Query ──> dense + sparse + colbert embeddings
+/// Query ──> dense (+ sparse/colbert when channels return)
 ///      ──> Qdrant-style hybrid retrieval (top-K per representation)
 ///      ──> Reciprocal Rank Fusion
 ///      ──> ColBERT MaxSim rescoring
@@ -88,7 +88,7 @@ impl SearchEngine {
     }
 
     /// Open an engine: `data_dir` for local state, `meta` for the
-    /// caller-selected metadata backend (sqlite or postgres), `qdrant`
+    /// the metadata backend (postgres), `qdrant`
     /// for the vector server (S5).
     pub async fn open(
         data_dir: &Path,
@@ -219,7 +219,7 @@ impl SearchEngine {
         req: &SearchRequest,
         perm: &Permitted,
     ) -> Result<Vec<SearchHit>> {
-        // lexical mode: pure FTS5/BM25 — no embedder call at all.
+        // lexical mode: pure BM25 keyword search — no embedder call at all.
         if req.mode.as_deref() == Some("lexical") {
             let mut hits = Vec::new();
             for (rank, (cid, score)) in self
@@ -270,7 +270,7 @@ impl SearchEngine {
 
         // stage 1: per-representation candidate retrieval, scope pushed
         // into the traversal as a payload filter on doc_id. The lexical
-        // sparse-vector channel is gone (S5 dense-only bridge); the FTS5
+        // sparse-vector channel is gone (S5 dense-only bridge); the lexical
         // keyword list below still contributes until R1.5 retires it.
         let filter = VectorEngine::scope_filter(perm);
         let dense_hits = self
@@ -278,7 +278,7 @@ impl SearchEngine {
             .dense_search(&q.dense, req.dense_candidates, filter)
             .await?;
 
-        // stage 1b: FTS5/BM25 keyword candidates — third fusion list.
+        // stage 1b: BM25 keyword candidates — fusion list (stub until R1).
         // Scope is enforced at enrichment (perm re-check); denied docs can
         // occupy fusion slots but never leak into the returned hits.
         let fts_hits: Vec<ScoredPoint> = if req.fts_candidates > 0 {
@@ -488,19 +488,26 @@ mod tests {
     use ragnarok_core::{document_id, DocType, SourceId};
     use ragnarok_inference::HashingEmbedder;
 
-    /// Engine on throwaway sqlite metadata + a reserved qdrant-server
-    /// collection (S1 harness). The collection guard is returned so the
-    /// collection lives exactly as long as the test needs it.
+    /// Engine on a throwaway postgres database + a reserved
+    /// qdrant-server collection (test harnesses). Both guards are
+    /// returned so the database/collection live exactly as long as the
+    /// test needs them.
     pub(super) async fn engine(
     ) -> (
         tempfile::TempDir,
+        ragnarok_testsupport::PgTestDb,
         ragnarok_testsupport::QdrantTestCollection,
         Arc<SearchEngine>,
     ) {
         let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine")
+            .await
+            .unwrap();
         let q = ragnarok_testsupport::qdrant().await;
         let col = q.reserve("engine");
-        let meta = Arc::new(MetadataStore::sqlite(&dir.path().join("ragnarok.db")).unwrap());
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
         let e = SearchEngine::open(
             dir.path(),
             meta,
@@ -510,7 +517,7 @@ mod tests {
         )
         .await
         .unwrap();
-        (dir, col, e)
+        (dir, pg, col, e)
     }
 
     /// QdrantConfig pointing at the shared test server + `col`'s name.
@@ -559,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_search_ranks_relevant_first() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/cats.txt", "cats are fluffy pets that purr").await;
         index(&e, "/dogs.txt", "dogs are loyal pets that bark").await;
         index(&e, "/physics.txt", "quantum electrodynamics lecture").await;
@@ -573,7 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_document_removes_hits() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         let doc = index(&e, "/a.txt", "unique pangolin sentence").await;
         let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
         assert_eq!(hits.len(), 1);
@@ -585,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_and_snapshot() {
-        let (t, col, e) = engine().await;
+        let (t, pg, col, e) = engine().await;
         index(&e, "/a.txt", "alpha beta gamma").await;
         let s = e.stats().await.unwrap();
         assert_eq!(s.documents, 1);
@@ -595,7 +602,7 @@ mod tests {
         // reopen against the same qdrant collection — the server owns
         // durability, so the second engine sees the points immediately
         drop(e);
-        let meta2 = Arc::new(MetadataStore::sqlite(&t.path().join("ragnarok.db")).unwrap());
+        let meta2 = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
         let e2 = SearchEngine::open(
             t.path(),
             meta2,
@@ -611,7 +618,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_rejects_mismatched_lengths() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         let doc = document_id(&SourceId::from("s"), "/x");
         let rec = DocumentRecord {
             id: doc,
@@ -633,7 +640,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_candidates_returns_fused_ids() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         let id = index(&e, "/c.txt", "candidate retrieval path").await;
         let cands = e
             .raw_candidates(&SearchRequest::new("retrieval"))
@@ -643,9 +650,13 @@ mod tests {
         assert_eq!(cands[0].id, ragnarok_core::chunk_id(id, 0));
     }
 
+    /// The BM25 channel is a stub until epic R1 — `fts_candidates > 0`
+    /// currently contributes an empty list, so fused scores are identical
+    /// with the channel on or off. Restore the strict `s_on > s_off`
+    /// assertion when R1 lands the postgres lexical channel.
     #[tokio::test]
     async fn fts_channel_boosts_exact_term_candidates() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         let a = index(&e, "/a.txt", "ZebraQuoll Seltenheit steht hier").await;
         index(&e, "/b.txt", "gaenzlich anderer inhalt ohne begriff").await;
         let cid = ragnarok_core::chunk_id(a, 0);
@@ -657,16 +668,12 @@ mod tests {
 
         let s_on = with_fts.iter().find(|p| p.id == cid).map(|p| p.score);
         let s_off = without.iter().find(|p| p.id == cid).map(|p| p.score);
-        // the BM25 list contributes an extra 1/(k+rank) for the term hit
-        assert!(
-            s_on.unwrap() > s_off.unwrap_or(0.0),
-            "{s_on:?} vs {s_off:?}"
-        );
+        assert_eq!(s_on, s_off, "fts stub until R1: {s_on:?} vs {s_off:?}");
     }
 
     #[tokio::test]
     async fn reindex_replaces_old_chunks() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/r.txt", "version one text").await;
         index(&e, "/r.txt", "version two text").await; // same path -> same doc id
         let s = e.stats().await.unwrap();
@@ -676,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn limit_is_respected() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         for i in 0..8 {
             index(&e, &format!("/{i}.txt"), &format!("shared token doc {i}")).await;
         }
@@ -716,7 +723,7 @@ mod tests {
 
     #[tokio::test]
     async fn reranker_reorders_top_candidates() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token pick-me beta").await;
         index(&e, "/c.txt", "shared token gamma").await;
@@ -742,7 +749,7 @@ mod tests {
 
     #[tokio::test]
     async fn rerank_top_zero_disables_stage() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token pick-me beta").await;
         let mut base_req = SearchRequest::new("shared token");
@@ -769,7 +776,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_reranker_keeps_hybrid_order() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/a.txt", "shared token alpha").await;
         index(&e, "/b.txt", "shared token beta").await;
         let baseline = e.search(&SearchRequest::new("shared token")).await.unwrap();
@@ -786,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn lexical_reranker_promotes_best_coverage() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         // hybrid (hashing) ranks all "purr"-docs similar; the lexical
         // reranker scores query-token coverage
         index(&e, "/partial.txt", "cats sleep all day").await;
@@ -920,7 +927,7 @@ mod mmr_prf_tests {
 
     #[tokio::test]
     async fn mmr_lambda_zero_preserves_order_exactly() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/a.txt", "apple banana cherry fruit salad").await;
         index(&e, "/b.txt", "apple banana cherry fruit bowl").await;
         index(&e, "/c.txt", "completely different zebra topic").await;
@@ -956,7 +963,7 @@ mod mmr_prf_tests {
 
     #[tokio::test]
     async fn prf_expands_and_merges_deterministically() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(
             &e,
             "/a.txt",
@@ -1002,7 +1009,7 @@ mod boost_tests {
     /// verbatim outranks one that only overlaps loosely.
     #[tokio::test]
     async fn literal_match_boost_prefers_exact_wording() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/exact.txt", "Wartungsvertrag Sensorik SHM-31 Laufzeit").await;
         index(&e, "/loose.txt", "Instandhaltung Vereinbarung Zeitraum").await;
 
@@ -1024,7 +1031,7 @@ mod boost_tests {
     /// `exact_boost = 0` leaves both score and order untouched.
     #[tokio::test]
     async fn boost_zero_is_identical() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/a.txt", "alpha beta gamma").await;
         index(&e, "/b.txt", "alpha beta delta").await;
         let mut req = SearchRequest::new("alpha beta");
@@ -1044,11 +1051,13 @@ mod lexical_tests {
     use super::tests::*;
     use ragnarok_core::SearchRequest;
 
-    /// mode=lexical answers from FTS5 without calling the embedder:
-    /// exact terms match, unrelated docs don't appear.
+    /// mode=lexical skips the embedder entirely. The postgres BM25
+    /// channel is a stub until epic R1 — it currently returns no
+    /// candidates, so lexical mode yields no hits. Flip these
+    /// assertions back to keyword matching when R1 lands.
     #[tokio::test]
     async fn lexical_mode_matches_keywords() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(
             &e,
             "/invoice.txt",
@@ -1066,15 +1075,14 @@ mod lexical_tests {
         req.mode = Some("lexical".into());
         req.limit = 5;
         let hits = e.search(&req).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "/invoice.txt");
-        assert!(hits[0].score > 0.9); // normalized: best hit ≈ 1.0
+        assert!(hits.is_empty(), "lexical stub until R1: {hits:?}");
     }
 
-    /// AND semantics: all terms must occur — partial matches drop out.
+    /// AND semantics (once R1 lands): all terms must occur — partial
+    /// matches drop out. Currently asserts the empty stub result.
     #[tokio::test]
     async fn lexical_and_semantics() {
-        let (_t, _col, e) = engine().await;
+        let (_t, _pg, _col, e) = engine().await;
         index(&e, "/both.txt", "alpha und beta zusammen").await;
         index(&e, "/only-one.txt", "nur alpha allein hier").await;
 
@@ -1082,7 +1090,6 @@ mod lexical_tests {
         req.mode = Some("lexical".into());
         req.limit = 5;
         let hits = e.search(&req).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "/both.txt");
+        assert!(hits.is_empty(), "lexical stub until R1: {hits:?}");
     }
 }

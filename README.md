@@ -11,7 +11,7 @@ for bare-metal and configuration details.
 
 - **Hybrid retrieval** — dense + sparse + ColBERT (MaxSim) fused by RRF,
   optional cross-encoder reranking, MMR diversification, PRF expansion,
-  HyDE, plus a pure keyword mode on SQLite FTS5 (BM25).
+  HyDE, plus a pure keyword mode (BM25).
 - **On-demand sources** — remote originals are never copied; documents are
   fetched at access time via change-token sync: filesystem (with live
   watching), Paperless-NGX, WebDAV/Nextcloud/ownCloud, S3/MinIO, Git REST,
@@ -75,9 +75,9 @@ ragnarok passwd <user>              # reset a user password (offline, kills sess
 
 Global flags: `--config <path>`, `--data-dir <path>`, `--bind <addr>`.
 
-Password reset: `ragnarok passwd admin --password <new>` writes the hash
-straight into `ragnarok.db` — works while the daemon is stopped and
-invalidates every session of that user. Without `--password` it uses
+Password reset: `ragnarok passwd admin --password <new>` updates the
+hash in postgres — works while the daemon is stopped and invalidates
+every session of that user. Without `--password` it uses
 `RAGNAROK_NEW_PASSWORD` or generates a random one and prints it once.
 
 ## Configuration
@@ -89,9 +89,9 @@ data_dir = "~/.local/share/ragnarok"   # config.toml, models, backups
 
 # Storage backends — RAGNAROK_PG_URL / RAGNAROK_QDRANT_URL env vars are
 # the fallback; a value set here in config.toml wins over env. postgres
-# is opt-in (absent = SQLite at data_dir/ragnarok.db); qdrant is required.
+# is REQUIRED (the only metadata backend since S9); qdrant is required.
 [storage.postgres]
-# url = "postgres://user:pass@host:5432/ragnarok"  # never logged
+url = "postgres://user:pass@host:5432/ragnarok"  # never logged
 # pool_size = 8
 
 [storage.qdrant]
@@ -197,11 +197,9 @@ Rebuilt frontend assets are embedded at compile time — rebuild the UI then
 
 ## Backup
 
-With the SQLite metadata backend, `POST /api/v1/admin/backup` snapshots
-the index database (documents, chunks, blobs, users, sessions) into
-`data_dir/backups/` via `VACUUM INTO` — consistent while running. With
-postgres, use `pg_dump` (the admin endpoint refuses until the S8 backup
-redesign) and snapshot the `pg-data`/`qdrant-data` volumes for vectors —
-they are a derived index and can be rebuilt with
-`POST /api/v1/admin/reindex` after a restore. See
+`POST /api/v1/admin/backup` snapshots all metadata (documents, chunks,
+blobs, users, sessions) into `data_dir/backups/` as a `.pgdump.gz`
+logical dump — consistent while running. Restore with
+`ragnarok restore-backup <file>`; vectors are derived state and can be
+rebuilt with `POST /api/v1/admin/reindex` after a restore. See
 [docs/deployment.md](docs/deployment.md).

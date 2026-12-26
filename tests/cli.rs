@@ -51,17 +51,37 @@ fn collection_name(data: &tempfile::TempDir) -> String {
     format!("cli_{raw}")
 }
 
+/// Isolated postgres database for tests that exercise the metadata
+/// store (S9: postgres is the only backend). Returns the guard — drop
+/// deletes the database — plus its connection URL.
+fn pg_db(prefix: &str) -> (ragnarok_testsupport::PgTestDb, String) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let db = ragnarok_testsupport::postgres()
+            .await
+            .database(prefix)
+            .await
+            .unwrap();
+        let url = db.url().to_string();
+        (db, url)
+    })
+}
+
 /// Write a minimal isolated config (`data_dir` + hashing backend) and
 /// return its path as a String for `--config`. Without this, bare
 /// `--data-dir` runs fall back to the real `~/.config/ragnarok/config.toml`
 /// of the developer machine — e.g. `backend = "onnx"` would trigger a
 /// multi-GB model provisioning inside the test.
-fn iso_cfg(data: &tempfile::TempDir) -> String {
+fn iso_cfg_pg(data: &tempfile::TempDir, pg_url: &str) -> String {
+    let pg = format!("\n[storage.postgres]\nurl = \"{pg_url}\"\n");
     let p = data.path().join("test-config.toml");
     std::fs::write(
         &p,
         format!(
-            "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n[storage.qdrant]\ncollection = \"{}\"\n",
+            "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n[storage.qdrant]\ncollection = \"{}\"\n{pg}",
             data.path().display(),
             collection_name(data)
         ),
@@ -97,7 +117,8 @@ fn index_then_search_then_sources() {
     let data = tempfile::tempdir().unwrap();
     let docs = tempfile::tempdir().unwrap();
     fixture_docs(docs.path());
-    let cfg = iso_cfg(&data);
+    let (_pg, pg_url) = pg_db("cli_index");
+    let cfg = iso_cfg_pg(&data, &pg_url);
 
     // index
     let out = bin_engine()
@@ -152,6 +173,7 @@ fn serve_serves_http_and_shuts_down() {
     let data = tempfile::tempdir().unwrap();
     let docs = tempfile::tempdir().unwrap();
     fixture_docs(docs.path());
+    let (_pg, pg_url) = pg_db("cli_serve");
     let dd = data.path().to_str().unwrap().to_string();
 
     // pick a free port
@@ -174,6 +196,9 @@ telemetry_interval_ms = 50
 [storage.qdrant]
 collection = "{}"
 
+[storage.postgres]
+url = "{}"
+
 [[sources]]
 name = "cfg-docs"
 id = "cfg_src"
@@ -183,6 +208,7 @@ path = "{}"
 watch = false
 "#,
             collection_name(&data),
+            pg_url,
             docs.path().display()
         ),
     )
@@ -352,6 +378,7 @@ fn mcp_requires_token_env() {
 #[test]
 fn bind_flag_overrides_config() {
     let data = tempfile::tempdir().unwrap();
+    let (_pg, pg_url) = pg_db("cli_bind");
     let dd = data.path().to_str().unwrap().to_string();
     // config binds to an address that will definitely be refused validation-wise
     // only via actual bind; use --bind to pick a real free port instead
@@ -369,8 +396,12 @@ bind = "127.0.0.1:1"
 
 [storage.qdrant]
 collection = "{}"
+
+[storage.postgres]
+url = "{}"
 "#,
-            collection_name(&data)
+            collection_name(&data),
+            pg_url
         ),
     )
     .unwrap();
@@ -404,12 +435,61 @@ collection = "{}"
 #[test]
 fn search_on_empty_index_succeeds_with_no_hits() {
     let data = tempfile::tempdir().unwrap();
-    let cfg = iso_cfg(&data);
+    let (_pg, pg_url) = pg_db("cli_search");
+    let cfg = iso_cfg_pg(&data, &pg_url);
     let out = bin_engine()
         .args(["--config", &cfg, "search", "anything"])
         .output()
         .unwrap();
     assert!(out.status.success());
+}
+
+/// S9: postgres is the only metadata backend — booting without
+/// `[storage.postgres]`/`RAGNAROK_PG_URL` fails with a targeted error,
+/// and a leftover v1 sqlite database gets the no-migration message.
+#[test]
+fn boot_without_postgres_fails_with_targeted_error() {
+    let data = tempfile::tempdir().unwrap();
+    let cfg = data.path().join("cfg.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "data_dir = \"{}\"\n[inference]\nbackend = \"hashing\"\n",
+            data.path().display()
+        ),
+    )
+    .unwrap();
+
+    // no postgres config, no legacy db → required-backend error
+    let out = bin()
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["search", "x"])
+        .env_remove("RAGNAROK_PG_URL")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("postgres metadata store is required"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // legacy v1 sqlite file present → detected, not migrated
+    std::fs::write(data.path().join("ragnarok.db"), b"not really sqlite").unwrap();
+    let out = bin()
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["search", "x"])
+        .env_remove("RAGNAROK_PG_URL")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("legacy sqlite database"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -426,14 +506,22 @@ fn unknown_subcommand_and_help_parse() {
 #[test]
 fn passwd_resets_password_and_kills_sessions() {
     let data = tempfile::tempdir().unwrap();
-    let cfg = iso_cfg(&data);
+    let (_pg, pg_url) = pg_db("cli_passwd");
+    let cfg = iso_cfg_pg(&data, &pg_url);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
 
     // seed a user + a live session directly in the metadata store
-    let meta = ragnarok_store::SqliteMetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
-    meta.create_user("u-cli", "cli-admin", "old-hash", "admin")
+    let meta = rt
+        .block_on(ragnarok_store::MetadataStore::connect(&pg_url, 4))
         .unwrap();
-    meta.create_session("tok-old", "u-cli", 3600).unwrap();
-    assert!(meta.session_user("tok-old").unwrap().is_some());
+    rt.block_on(meta.create_user("u-cli", "cli-admin", "old-hash", "admin"))
+        .unwrap();
+    rt.block_on(meta.create_session("tok-old", "u-cli", 3600))
+        .unwrap();
+    assert!(rt.block_on(meta.session_user("tok-old")).unwrap().is_some());
     drop(meta);
 
     // explicit --password
@@ -456,10 +544,16 @@ fn passwd_resets_password_and_kills_sessions() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("updated"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("session"));
 
-    let meta = ragnarok_store::SqliteMetadataDb::open(&data.path().join("ragnarok.db")).unwrap();
-    let (_, hash) = meta.user_by_username("cli-admin").unwrap().unwrap();
+    let meta = rt
+        .block_on(ragnarok_store::MetadataStore::connect(&pg_url, 4))
+        .unwrap();
+    let (_, hash) = rt
+        .block_on(meta.user_by_username("cli-admin"))
+        .unwrap()
+        .unwrap();
     assert_ne!(hash, "old-hash");
-    assert!(meta.session_user("tok-old").unwrap().is_none());
+    assert!(rt.block_on(meta.session_user("tok-old")).unwrap().is_none());
+    drop(meta);
 
     // generated password printed once; env var also honored
     let out = bin()
