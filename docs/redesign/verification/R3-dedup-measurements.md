@@ -225,9 +225,12 @@ the current corpus:
   100 %, `outlook` 100 %, `inline_marker` 100 %, bare `inline` 0 %
   (documented limitation).
 - **Chunk-level audit** (`dedup_chunk_audit.rs`, #61/#67): 1500 docs →
-  1520 chunks; 5734 own truth fragments checked, **0 lost**; 13026
-  deduped quote fragments checked, **0 leaked** into chunk embed input
-  outside `» ` excerpts; `inline_marker` 113 docs → 77 excerpts (bare
+  1520 chunks; chunk-embed token stream **token-exact** vs the
+  transformed blocks (**0 fidelity mismatches**), paragraph mask
+  line-exact (**0 violations**, both under- and over-masking excluded);
+  5734 own truth fragments hash-resolved, **0 lost**; 13026 deduped
+  quote fragments, **0 leaked**; 0 unmapped;
+  `inline_marker` 113 docs → 77 excerpts (bare
   inline 133 docs remain undetectable).
 - **Token savings** (`dedup_measurement.rs`, #67): the whitespace-word
   **estimate** is 271,341 → 78,940 embed tokens (**70.9 % less**);

@@ -136,7 +136,13 @@ This is the honest headline and it needs mechanistic explanation:
 3. **Multivec's marginal cost is modest and policy-controlled:**
    +19 % total-store (adaptive) to +32 % (fixed-64) over the
    multivec-off floor — 72 B/row × ≤64 rows ≈ ≤4.6 KB/chunk worst
-   case, ~2.6 KB/chunk typical at adaptive budgets.
+   case, ~2.6 KB/chunk typical at adaptive budgets. **Width caveat:**
+   all R2 storage numbers were measured with the synthetic hashing
+   embedder's 128d token rows; production ONNX rows are native hidden
+   width (1024d for bge-m3) at ~520 B/row turbo4 — ~7.2× larger per
+   row. The #67 ONNX measurement (`verification/R67-verification-gaps.md`)
+   puts the colbert share at 26.65 MB vs the 128d-estimated equivalent;
+   quote the ONNX figures for production sizing.
 4. **The README targets were pre-measurement estimates.** "≤0.35 GiB
    with multivec off" is unreachable under the shipped 1024d model +
    fp32-retained qdrant layout at this chunk size — it assumed a
@@ -228,12 +234,17 @@ rescore_factor = 4         # fused candidates rescored per hit
 rescore_min = 32           # minimum rescore window
 ```
 
-- **Recommended production config: the shipped defaults** —
-  `enabled=true`, uniform selection, adaptive 25/8/64. It captures
+- **Recommended production config: opt in deliberately** — the
+  shipped default is `enabled = false` (remote-backend safety + the
+  #67 native-width storage measurement: 1024d ONNX token rows cost
+  ~520 B/row, ~7.2× the 128d hashing figures above). When enabling,
+  use uniform selection with the adaptive 25/8/64 budgets: it captures
   ~60–70 % of the fixed-64 quality gain at ~60 % of its row cost
-  (§2–3). Choose `budget_ratio_percent=100, min_rows=row_budget`
-  (fixed mode) only where maximum late-interaction quality justifies
-  ~32 % more store — the measured r@10 delta is +1.0–1.3 pp.
+  (§2–3, hashing arms). Choose `budget_ratio_percent=100,
+  min_rows=row_budget` (fixed mode) only where maximum late-
+  interaction quality justifies ~32 % more store — the measured
+  r@10 delta is +1.0–1.3 pp. Absolute ONNX storage/quality evidence:
+  `verification/R67-verification-gaps.md`.
 - **When to leave disabled:** remote-embedding deployments (remote
   APIs return dense only — boot refuses the combination rather than
   silently degrading), extreme storage constraint, or latency-sensitive

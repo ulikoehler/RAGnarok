@@ -406,16 +406,25 @@ ingest pipeline segments each email body (`>`/`»`/Outlook/forward
 styles, EN+DE), normalizes each paragraph conservatively, and hashes
 it (`dedup_v1` sha-256). A quoted paragraph whose hash is already
 registered to a **different** document is masked out of the embedding
-input — the chunk text stays stored for display and context, but the
-chunk produces no vector points on any channel (dense, BM25 sparse,
-fulltext, ColBERT).
+input — the chunk text stays stored for display and context. Only a
+chunk whose *entire* embed input is deduplicated content produces no
+vector points on any channel (dense, BM25 sparse, fulltext, ColBERT);
+partially masked chunks still write all channels from their remaining
+unmasked text (`SearchEngine::index_document` skips only chunks whose
+`embed_source()` is empty).
 
 The safety invariant: **only exact-duplicate normalized paragraphs are
 ever skipped** — unregistered ("orphan") content, the sender's own
 text, and anything the classifier is unsure about is always indexed.
-Registry claims/refs commit in the same transaction as the chunk rows,
-so a crash can't leave the registry claiming content that isn't
-indexed. On document deletion the doc's owned hashes are released
+Registry **refs** (the "this doc skipped hash X" rows) commit in the
+same transaction as the chunk rows, so a crash can't leave refs
+claiming content that isn't indexed. **Claims** are different:
+`claim_dedup` commits ownership in its own transaction *before*
+embedding, so a crash between claim and index can leave a hash owned
+by a document that was never indexed — the R3.4 orphan rule
+(`NOT EXISTS documents` steal + `DEAD_OWNER_GRACE_SECS`) and the
+`/admin/dedup/audit` + `/admin/dedup/heal` endpoints cover that
+window. On document deletion the doc's owned hashes are released
 (unregistered content is re-indexed by the orphan rule — the safe
 direction); refs other docs hold feed the R3.4 owner-deletion healing
 queue. Owner **modification** releases ownership with the same

@@ -29,17 +29,44 @@ cargo run -q -p ragnarok-eval --bin ragnarok-eval -- \
   --multivec --out docs/redesign/verification/r67-onnx-bge-m3-int8-multivec.json
 ```
 
+Control arm (identical but `--multivec` omitted):
+
+```bash
+RAGNAROK_TEST_EXTERNAL=postgres://…,http://127.0.0.1:6333,http://127.0.0.1:6334 \
+cargo run -q -p ragnarok-eval --bin ragnarok-eval -- \
+  --target inprocess --corpus /tmp/r67corpus \
+  --golden crates/ragnarok-eval/golden/golden-ci.jsonl \
+  --label r67-onnx-bge-m3-int8-multivec-off \
+  --onnx-model bge-m3-int8 --onnx-provider cpu --onnx-workers 1 \
+  --out docs/redesign/verification/r67-onnx-bge-m3-int8-multivec-off.json
+```
+
 **Result (real bge-m3-int8 ONNX, native 1024d token rows + multivec
 rescore; artifact committed alongside this document):**
 
-| Metric | Value |
-|---|---:|
-| queries | 120 |
-| recall@5 | 0.0361 |
-| recall@10 | 0.0639 |
-| recall@20 | 0.1107 |
-| MRR@10 | 0.3136 |
-| nDCG@10 | 0.1700 |
+| Metric | multivec ON | multivec OFF (control) | Δ |
+|---|---:|---:|---:|
+| recall@5 | 0.0361 | 0.0340 | +0.0021 |
+| recall@10 | 0.0639 | 0.0617 | +0.0022 |
+| recall@20 | 0.1107 | 0.1252 | **−0.0145** |
+| MRR@10 | 0.3136 | 0.2993 | +0.0143 |
+| nDCG@10 | 0.1700 | 0.1658 | +0.0042 |
+
+The control arm is the **same corpus (ci profile, seed 1386232846),
+same golden set, same ONNX bge-m3-int8 CPU pipeline with
+`--multivec` omitted** — artifact
+`r67-onnx-bge-m3-int8-multivec-off.json` (ingest 640.2 s vs 766.1 s
+with row production). Reading: the shipped multivec policy buys a
+small top-rank precision gain (MRR +0.014, nDCG +0.004, r@5/r@10
++~0.002) but **regresses recall@20 by ~1.5 pp** — the MaxSim blend
+re-orders the fused window and demotes some relevant documents out
+of the top-20 on this corpus. Per-tag r@10 (on vs off): de +0.010,
+fs-doc +0.006, exact-term +0.005, semantic +0.003, en ~flat,
+email-metadata −0.002, quoted-thread −0.003. Net: multivec is **not a
+clear production-ONNX win at shipped defaults** — consistent with
+`[multivec] enabled = false` remaining the default; enabling is a
+deliberate per-deployment trade (late-interaction top-rank precision
+vs recall@20 and ~520 B/row storage), not a free upgrade.
 
 Per-tag recall@10: `exact-term` 0.124 (n=33), `semantic` 0.051
 (n=45), `quoted-thread` 0.013 (n=10), `fs-doc` 0.084 (n=8),
@@ -82,14 +109,33 @@ storage report.
 `crates/ragnarok-corpusgen/tests/dedup_chunk_audit.rs` runs the full
 email transform — dedup mask → inline context → chunker — over all
 1500 ci-corpus emails and audits the **final `Chunk::embed_source()`**
-values (not paragraph plans):
+values (not paragraph plans) with three exact, position-aware checks:
 
-- **Own content:** 5734 own truth fragments checked by first+last
-  token presence in the document's chunk embedding inputs — **0 lost**
-  (covers hard-split offset drift and mixed-block assembly, #61).
-- **Deduped quotes:** 13026 deduped quote fragments checked against the
-  chunk embed inputs after stripping `» ` excerpt lines — **0 leaked**
-  (masking survives chunking, overlap and multi-block packing).
+1. **Chunk fidelity (token-exact).** Each chunk's embed token stream
+   is merged back into a document stream — removing the chunker's
+   trailing-word overlap carry between same-page neighbours — and
+   compared token-for-token against the expected stream built from the
+   transformed blocks' `embed_text`. Result: **0 mismatches across
+   1500 docs / 1520 chunks** — no embed content is dropped, reordered,
+   duplicated or misaligned by hard-splitting, mixed-block assembly,
+   offsets or overlap (#61/#63 at chunk level).
+2. **Paragraph mask exactness (line level).** Pipeline paragraphs are
+   re-derived with the public `quotes` API *before* inline excerpts
+   attach, and every paragraph's fate is verified against the masked
+   `embed_text`: each deduped (registry-skipped) paragraph must be
+   whitespace-only on every covered line, every other paragraph's
+   lines must be byte-identical to display text, and every masked
+   line must be covered by a deduped span or be quote-marker
+   scaffolding. Result: **0 violations** — under-masking (leaks) and
+   over-masking (own-content loss) are both excluded exactly, not just
+   at fragment edges.
+3. **Truth accounting (hash-resolved).** Every truth fragment resolves
+   to pipeline paragraphs by `dedup_v1` hash: an own fragment counts
+   as lost only when *all* its pipeline occurrences are masked; a
+   deduped quote fragment counts as leaked when any non-own pipeline
+   occurrence stays embedded. Result: **5734 own fragments checked —
+   0 lost; 13026 deduped quote fragments checked — 0 leaked;
+   0 unmapped** (every truth fragment reached the pipeline).
 - **Marker-based inline replies:** 113 `inline_marker` docs → **77**
   bounded `» ` excerpts at corpus scale (R3.5 exercised on the real
   corpus, not only unit fixtures); bare `inline` (133 docs) remains
@@ -160,6 +206,8 @@ accounting for ONNX backends (`None` for synthetic hashing/remote).
 - **ONNX quality measurements** use the provisioned bge-m3-int8 int8
   graph on CPU; the fp32 `bge-m3` export should show slightly better
   absolute quality at ~4× cost — rerun the same command with
-  `--onnx-model bge-m3` when that model is provisioned.
+  `--onnx-model bge-m3` when that model is provisioned. The committed
+  control arm is multivec-off only; a fp32 control pair would tighten
+  the ON-vs-OFF comparison further.
 - `inference.max_colbert_tokens` and `[crawler]` chunking knobs still
   carry no staleness stamp (see `breaking-changes.md` known gaps).

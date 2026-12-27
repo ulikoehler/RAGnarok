@@ -63,6 +63,25 @@ def main() -> int:
     require("docs/deployment.md", "reset-index-locks", "lock recovery runbook")
     require("docs/deployment.md", "native token width", "multivec schema native dim")
     forbid("docs/deployment.md", "multivector to\nthe chunks collection (128d rows", "stale 128d schema claim")
+    # #68 second pass: dedup masking is per-chunk-partial, claims and
+    # refs have different commit timing — both were previously
+    # overstated as absolute invariants.
+    forbid(
+        "docs/deployment.md",
+        "the\nchunk produces no vector points on any channel",
+        "only fully-deduped chunks skip all vector channels",
+    )
+    require(
+        "docs/deployment.md",
+        "partially masked chunks still write all channels",
+        "partial-mask vector behavior documented",
+    )
+    forbid(
+        "docs/deployment.md",
+        "Registry claims/refs commit in the same transaction",
+        "claims commit pre-embedding in their own transaction",
+    )
+    require("docs/deployment.md", "claim_dedup", "claim/commit split documented")
 
     # ADR-1 — spike quarantined, env redirection removed
     require("docs/redesign/ADR-1-bm25-implementation.md", "Quarantine note (#70)", "spike quarantine note")
@@ -71,6 +90,53 @@ def main() -> int:
     # R2 closeout — correction note for strided resampling
     require("docs/redesign/closeouts/R2-multivec.md", "#60 correction", "R2 closeout wording corrected")
     require("docs/redesign/closeouts/R2-multivec.md", "native hidden-dim", "R2 closeout native rows")
+    # #68 second pass: shipped default is enabled=false; the 72 B/row
+    # storage figure is the synthetic 128d width only.
+    forbid(
+        "docs/redesign/closeouts/R2-multivec.md",
+        "Recommended production config: the shipped defaults** —\n  `enabled=true`",
+        "shipped default is enabled=false — opt-in is deliberate",
+    )
+    require(
+        "docs/redesign/closeouts/R2-multivec.md",
+        "shipped default is `enabled = false`",
+        "default-off multivec documented",
+    )
+    require(
+        "docs/redesign/closeouts/R2-multivec.md",
+        "Width caveat",
+        "hashing-128d storage figures qualified vs native ONNX width",
+    )
+    require(
+        "docs/redesign/closeouts/R2-multivec.md",
+        "520 B/row",
+        "native-width per-row cost cited",
+    )
+
+    # SERIES.md — turbo4 per-row cost must be width-qualified
+    forbid(
+        "docs/redesign/closeouts/SERIES.md",
+        "turbo4-quantized (~72 B/row vs ~512 B/row fp32-128d); dense already int8",
+        "72 B/row is synthetic-128d only — qualify vs native ONNX width",
+    )
+    require(
+        "docs/redesign/closeouts/SERIES.md",
+        "synthetic hashing 128d",
+        "SERIES row 4 width qualification present",
+    )
+
+    # breaking-changes.md — pre-v6 dedup carriers need an explicit
+    # stale/reindex path, not "no action"
+    require(
+        "docs/redesign/breaking-changes.md",
+        "Operator action for deduped content",
+        "lex_text migration path spelled out (#62/#68)",
+    )
+    require(
+        "docs/redesign/breaking-changes.md",
+        "lex_input_v",
+        "pre-v6 carrier stamp documented",
+    )
 
     # #67 verification doc + mbox drill fixture exist
     require(
@@ -92,6 +158,18 @@ def main() -> int:
         "scripts/fresh-install-drill.py",
         "ZZ-DRILL-MBOX.mbox",
         "fresh-install drill includes .mbox fixture (#67)",
+    )
+    # #67 second pass: the chunk-level dedup audit must stay exact —
+    # token-fidelity + line-level mask checks, not edge-token probes.
+    require(
+        "crates/ragnarok-corpusgen/tests/dedup_chunk_audit.rs",
+        "fidelity_mismatch",
+        "chunk embed token-exactness check present (#67)",
+    )
+    forbid(
+        "crates/ragnarok-corpusgen/tests/dedup_chunk_audit.rs",
+        "embed_tokens.contains(first)",
+        "first/last-token probe replaced by exact checks (#67)",
     )
 
     # Production spike module must not exist; quarantined copy must.
