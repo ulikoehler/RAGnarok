@@ -221,6 +221,9 @@ mod tests {
                 .get(0);
             assert_eq!(got.as_deref(), want, "doc {id}");
         }
+        // the still-open client connection would block DROP DATABASE
+        // on the spawned backend (no FORCE) — release it first
+        drop(client);
         db.close().await.unwrap();
     }
 }
