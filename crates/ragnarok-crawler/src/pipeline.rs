@@ -396,6 +396,32 @@ impl IngestPipeline {
             .await
             .ok_or_else(|| Error::ResourceExhausted("shutting down".into()))?;
 
+        // R3.8: `.mbox` fans out into per-message child documents —
+        // `mail-parser` would otherwise index only the first message.
+        // A file with no `From ` separators falls back to the normal
+        // single-document parse below.
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mbox"))
+        {
+            if let Some(out) = self
+                .ingest_mbox(
+                    source_id,
+                    path_str,
+                    bytes,
+                    &hash,
+                    std::fs::metadata(path_str)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .map(chrono::DateTime::<Utc>::from),
+                    force,
+                    None,
+                )
+                .await?
+            {
+                return Ok(out);
+            }
+        }
         let parsed = match parse_with(&self.parsers.read(), path, bytes) {
             Ok(p) => p,
             Err(Error::UnsupportedType(_)) => {
@@ -624,6 +650,21 @@ impl IngestPipeline {
                 }
             }
         }
+        // R3.8: an `.mbox` *attachment* would hit the same single-message
+        // misindexing — per-message splitting only fans out at the
+        // top-level ingest sites, so reject honestly here rather than
+        // silently index just the first message.
+        if Path::new(&att.filename)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mbox"))
+        {
+            tracing::warn!(
+                child_path,
+                "mbox attachment skipped — message splitting applies to top-level .mbox files only"
+            );
+            self.emit_ingest(source_id, &child_path, IngestStatus::Skipped);
+            return;
+        }
         // the inner extension decides DocType — unsupported members skip
         // individually without failing the whole container
         let mut child = match parse_with(&self.parsers.read(), Path::new(&att.filename), &att.bytes)
@@ -657,6 +698,191 @@ impl IngestPipeline {
             force,
         ))
         .await;
+    }
+
+    /// R3.8: `.mbox` is a container of RFC-822 messages separated by
+    /// `From ` envelope lines — NOT a single message. `mail-parser`
+    /// would index only the first (silent misindexing), so the file
+    /// fans out here instead: the container becomes a small manifest
+    /// document at its own path (anchor for deletes, remote sweeps
+    /// and byte re-fetch) and every message ingests as a
+    /// `{path}#msg:{n}` child — dedup-eligible, since it IS an email.
+    ///
+    /// Returns `Ok(None)` when the file has no `From ` separators —
+    /// callers fall back to the ordinary single-document parse (a
+    /// renamed `.eml` still indexes rather than erroring).
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_mbox(
+        &self,
+        source_id: &SourceId,
+        path_str: &str,
+        bytes: &[u8],
+        hash: &str,
+        modified: Option<chrono::DateTime<Utc>>,
+        force: bool,
+        // Remote-source metadata (remote_url, title, …) merged into
+        // the container doc — children resolve bytes through the
+        // parent, mirroring `#att:` semantics.
+        extra_meta: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<Option<IngestOutcome>> {
+        let messages = crate::mbox::split(bytes);
+        if messages.is_empty() {
+            return Ok(None);
+        }
+        let doc_id = ragnarok_core::document_id(source_id, path_str);
+
+        // Parse every message up front — the manifest reuses their
+        // headers, and per-message failures must not sink the rest.
+        let mut parsed_msgs: Vec<(usize, ParsedDocument)> = Vec::new();
+        let mut failed = 0usize;
+        for m in &messages {
+            // `.eml` suffix on the parse path picks EmailParser; the
+            // document path stays `{file}#msg:{n}`.
+            let parse_path = format!("{path_str}#msg:{}.eml", m.index);
+            match parse_with(&self.parsers.read(), Path::new(&parse_path), &m.bytes) {
+                Ok(mut p) => {
+                    p.metadata.insert("parent".into(), path_str.to_owned());
+                    p.metadata.insert("container".into(), "Mbox".to_string());
+                    p.metadata.insert("msg_idx".into(), m.index.to_string());
+                    parsed_msgs.push((m.index, p));
+                }
+                Err(e) => {
+                    failed += 1;
+                    self.emit_ingest(
+                        source_id,
+                        &format!("{path_str}#msg:{}", m.index),
+                        IngestStatus::Failed,
+                    );
+                    tracing::warn!(error = %e, "mbox message {} failed to parse", m.index);
+                }
+            }
+        }
+
+        // Container document: a one-line-per-message manifest so the
+        // mbox itself stays searchable ("which archive holds mail about
+        // X") without duplicating message bodies. Capped — huge mboxes
+        // don't inflate the parent.
+        const MANIFEST_CAP: usize = 500;
+        let shown = parsed_msgs.len().min(MANIFEST_CAP);
+        let mut manifest = String::new();
+        for (_, p) in parsed_msgs.iter().take(shown) {
+            let date = p.metadata.get("date").cloned().unwrap_or_default();
+            let from = p.metadata.get("from").cloned().unwrap_or_default();
+            let subj = p.metadata.get("subject").cloned().unwrap_or_default();
+            manifest.push_str(&format!("{date} | {from} | {subj}\n"));
+        }
+        if parsed_msgs.len() > shown {
+            manifest.push_str(&format!(
+                "… and {} more messages\n",
+                parsed_msgs.len() - shown
+            ));
+        }
+        let mut parent = ParsedDocument::new(path_str, ragnarok_core::DocType::Email);
+        parent
+            .metadata
+            .insert("container".into(), "mbox".to_string());
+        parent
+            .metadata
+            .insert("mbox_messages".into(), messages.len().to_string());
+        if failed > 0 {
+            parent
+                .metadata
+                .insert("mbox_failed".into(), failed.to_string());
+        }
+        if let Some(extra) = extra_meta {
+            parent.metadata.extend(extra.clone());
+        }
+        parent.blocks.push(ragnarok_core::TextBlock::plain(format!(
+            "mbox archive: {} messages\n{manifest}",
+            messages.len()
+        )));
+        self.emit_ingest(source_id, path_str, IngestStatus::Parsed);
+        let parent_out = self
+            .index_parsed(
+                source_id,
+                doc_id,
+                path_str,
+                parent,
+                bytes.len() as u64,
+                hash.to_string(),
+                modified,
+                force,
+            )
+            .await?;
+
+        // Children — same hash-skip semantics as `#att:` members.
+        // `parsed_msgs` is consumed here (manifest already built);
+        // per-child failures log + skip like attachments do — one bad
+        // message must not sink its siblings or the container.
+        let bytes_of: std::collections::HashMap<usize, &[u8]> = messages
+            .iter()
+            .map(|m| (m.index, m.bytes.as_slice()))
+            .collect();
+        let mut any_indexed = parent_out == IngestOutcome::Indexed;
+        for (idx, child) in parsed_msgs {
+            let child_path = format!("{path_str}#msg:{idx}");
+            let msg_bytes = bytes_of[&idx];
+            let child_hash = crate::scanner::hash_bytes(msg_bytes);
+            if !force {
+                if let Ok(Some(existing)) = self
+                    .engine
+                    .meta
+                    .get_document_by_path(source_id, &child_path)
+                    .await
+                {
+                    if existing.hash == child_hash {
+                        continue; // unchanged → silent dedup
+                    }
+                }
+            }
+            let child_id = ragnarok_core::document_id(source_id, &child_path);
+            match Box::pin(self.index_parsed(
+                source_id,
+                child_id,
+                &child_path,
+                child,
+                msg_bytes.len() as u64,
+                child_hash,
+                None,
+                force,
+            ))
+            .await
+            {
+                Ok(out) => any_indexed |= out == IngestOutcome::Indexed,
+                Err(e) => {
+                    self.emit_ingest(source_id, &child_path, IngestStatus::Failed);
+                    tracing::warn!(error = %e, "mbox child {child_path} ingest failed");
+                }
+            }
+        }
+
+        // Shrink sweep: `#msg:` children beyond the current message
+        // count are stale (a message was removed from the mbox).
+        // Indices are From-line ordinals, so a middle deletion renumbers
+        // later messages — positional identity, same tradeoff as
+        // `#att:` filenames.
+        let prefix = format!("{path_str}#msg:");
+        let max_idx = messages.iter().map(|m| m.index).max().unwrap_or(0);
+        for rec in self.engine.meta.list_documents(Some(source_id)).await? {
+            let Some(rest) = rec.path.strip_prefix(&prefix) else {
+                continue;
+            };
+            // grandchildren (`#msg:3#att:x`) die with their message via
+            // the engine's `#att:` cascade — only inspect `#msg:` rows
+            let idx: usize = match rest.split('#').next().unwrap_or("").parse() {
+                Ok(i) => i,
+                Err(_) => continue,
+            };
+            if idx > max_idx {
+                let _ = self.engine.delete_document(rec.id).await;
+            }
+        }
+
+        Ok(Some(if any_indexed {
+            IngestOutcome::Indexed
+        } else {
+            IngestOutcome::Skipped
+        }))
     }
 
     /// Drop a path from the index (file deleted/renamed away).
@@ -914,6 +1140,37 @@ impl IngestPipeline {
             }
         }
         let doc_id = ragnarok_core::document_id(source_id, &doc.vpath);
+        // R3.8: remote `.mbox` files fan out like local ones — fetch the
+        // original and split into `#msg:` children. A file with no
+        // `From ` separators falls through to the normal parse.
+        if Path::new(&doc.vpath)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mbox"))
+        {
+            let (bytes, _mime) = crate::remote::fetch_doc(cfg, doc).await?;
+            let hash = doc
+                .etag
+                .clone()
+                .unwrap_or_else(|| crate::scanner::hash_bytes(&bytes));
+            let mut meta = doc.metadata.clone();
+            if !doc.title.is_empty() {
+                meta.entry("title".into()).or_insert(doc.title.clone());
+            }
+            if let Some(out) = self
+                .ingest_mbox(
+                    source_id,
+                    &doc.vpath,
+                    &bytes,
+                    &hash,
+                    doc.modified,
+                    force,
+                    Some(&meta),
+                )
+                .await?
+            {
+                return Ok(out);
+            }
+        }
         // Cheap API text first (Paperless OCR, feed summary, web strip);
         // otherwise download the original and parse it.
         let (parsed, size, hash) = match crate::remote::index_text(cfg, doc).await? {
@@ -1057,16 +1314,22 @@ impl IngestPipeline {
             }
         }
         // remote deletions propagate: anything indexed under this source
-        // that the listing no longer advertises is dropped. Attachment
-        // children (`parent#att:*`) are never in the listing — they live
-        // or die with their parent (delete_document cascades), so a
-        // child whose parent is still advertised must NOT be swept.
+        // that the listing no longer advertises is dropped. Container
+        // children (`parent#att:*`, `parent#msg:*` and their own
+        // `#att:` grandchildren) are never in the listing — they live
+        // or die with their container (delete_document cascades), so a
+        // descendant whose ROOT path is still advertised must NOT be
+        // swept. The root is the path before the first `#`-marker.
         for rec in self.engine.meta.list_documents(Some(&source.id)).await? {
-            let child_of_seen = rec
+            let root = rec
                 .path
-                .split_once("#att:")
-                .map(|(parent, _)| seen.contains(parent))
-                .unwrap_or(false);
+                .find("#att:")
+                .into_iter()
+                .chain(rec.path.find("#msg:"))
+                .min()
+                .map(|i| &rec.path[..i])
+                .unwrap_or(rec.path.as_str());
+            let child_of_seen = root != rec.path && seen.contains(root);
             if !seen.contains(&rec.path) && !child_of_seen {
                 self.engine.delete_document(rec.id).await?;
                 self.emit_ingest(&source.id, &rec.path, IngestStatus::Deleted);
@@ -2548,5 +2811,192 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
         // and the surfaced hit shows the delimited context to the user
         let hit = hits_on.iter().find(|h| h.document_id == reply_id).unwrap();
         assert!(hit.text.contains("» Das Alpha-Szenario"));
+    }
+}
+
+#[cfg(test)]
+mod mbox_tests {
+    use super::tests::pipeline;
+    use ragnarok_core::SourceId;
+
+    /// Build a minimal mbox: `n` messages, each with a unique
+    /// Message-ID/Subject/body term for search assertions.
+    fn mbox_bytes(subjects: &[&str]) -> Vec<u8> {
+        let mut out = String::new();
+        for (i, s) in subjects.iter().enumerate() {
+            out.push_str(&format!(
+                "From someone{i}@example.com Sat Jan  1 00:00:0{i} 2022\n\
+                 Message-ID: <mbox-{i}@test>\n\
+                 From: Sender {i} <s{i}@x>\n\
+                 To: all@x\n\
+                 Subject: {s}\n\
+                 Date: Sat, 1 Jan 2022 00:00:0{i} +0000\n\
+                 \n\
+                 bodyterm{i} unique content for message {i}\n"
+            ));
+        }
+        out.into_bytes()
+    }
+
+    async fn doc_paths(p: &super::IngestPipeline, src: &SourceId) -> Vec<String> {
+        let mut v: Vec<String> = p
+            .engine
+            .meta
+            .list_documents(Some(src))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.path)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn mbox_splits_into_message_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let src = SourceId::from("s1");
+        let out = p
+            .ingest_virtual(
+                &src,
+                "/mail/archive.mbox",
+                &mbox_bytes(&["Alpha Topic", "Beta Topic"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, super::IngestOutcome::Indexed);
+
+        let paths = doc_paths(&p, &src).await;
+        assert_eq!(
+            paths,
+            vec![
+                "/mail/archive.mbox".to_string(),
+                "/mail/archive.mbox#msg:1".to_string(),
+                "/mail/archive.mbox#msg:2".to_string(),
+            ],
+            "{paths:?}"
+        );
+
+        // each message is independently searchable with its own content
+        for term in ["bodyterm0", "bodyterm1"] {
+            let hits = p
+                .engine
+                .search(&ragnarok_core::SearchRequest::new(term))
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().any(|h| h.path.contains("#msg:")),
+                "{term} should hit an mbox message child: {hits:?}"
+            );
+        }
+        // threading headers survive per-message (R3.1 extraction)
+        let m1 = p
+            .engine
+            .meta
+            .get_document_by_path(&src, "/mail/archive.mbox#msg:1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1.metadata["message_id"], "mbox-0@test");
+        assert_eq!(m1.metadata["msg_idx"], "1");
+        assert_eq!(m1.metadata["container"], "Mbox");
+        // the container doc carries the manifest
+        let mbox = p
+            .engine
+            .meta
+            .get_document_by_path(&src, "/mail/archive.mbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mbox.metadata["mbox_messages"], "2");
+        assert_eq!(mbox.metadata["container"], "mbox");
+    }
+
+    #[tokio::test]
+    async fn mbox_rescan_and_shrink_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let src = SourceId::from("s1");
+        p.ingest_virtual(&src, "/mail/a.mbox", &mbox_bytes(&["one", "two", "three"]))
+            .await
+            .unwrap();
+        assert_eq!(doc_paths(&p, &src).await.len(), 4);
+        // identical re-ingest: children hash-skip, doc count stable
+        p.ingest_virtual(&src, "/mail/a.mbox", &mbox_bytes(&["one", "two", "three"]))
+            .await
+            .unwrap();
+        assert_eq!(doc_paths(&p, &src).await.len(), 4);
+        // shrink to 1 message: stale #msg:2/#msg:3 are swept
+        p.ingest_virtual(&src, "/mail/a.mbox", &mbox_bytes(&["only"]))
+            .await
+            .unwrap();
+        let paths = doc_paths(&p, &src).await;
+        assert_eq!(
+            paths,
+            vec!["/mail/a.mbox".to_string(), "/mail/a.mbox#msg:1".to_string(),],
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mbox_delete_parent_cascades() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let src = SourceId::from("s1");
+        p.ingest_virtual(&src, "/mail/a.mbox", &mbox_bytes(&["x", "y"]))
+            .await
+            .unwrap();
+        let mbox = p
+            .engine
+            .meta
+            .get_document_by_path(&src, "/mail/a.mbox")
+            .await
+            .unwrap()
+            .unwrap();
+        p.engine.delete_document(mbox.id).await.unwrap();
+        assert!(doc_paths(&p, &src).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mbox_without_from_lines_falls_back_to_single_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let src = SourceId::from("s1");
+        // a plain .eml renamed .mbox — no `From ` envelope lines
+        let eml = b"From: a@x\nSubject: lone\n\nsingle body content\n";
+        let out = p
+            .ingest_virtual(&src, "/mail/notmbox.mbox", eml)
+            .await
+            .unwrap();
+        assert_eq!(out, super::IngestOutcome::Indexed);
+        let paths = doc_paths(&p, &src).await;
+        assert_eq!(paths, vec!["/mail/notmbox.mbox".to_string()], "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn mbox_message_with_attachment_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path()).await;
+        let src = SourceId::from("s1");
+        // message 2 carries a text attachment → `#msg:2#att:` grandchild
+        let mbox = "From someone0@example.com Sat Jan  1 00:00:00 2022\n\
+             Message-ID: <m0@test>\nFrom: A <a@x>\nSubject: plain\n\nbodyterm0\n\
+             From someone1@example.com Sat Jan  1 00:00:01 2022\n\
+             Message-ID: <m1@test>\nFrom: B <b@x>\nSubject: withatt\n\
+             MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"ZZ\"\n\n\
+             --ZZ\nContent-Type: text/plain\n\nsee attached\n\
+             --ZZ\nContent-Type: text/plain; name=\"notes.txt\"\n\
+             Content-Disposition: attachment; filename=\"notes.txt\"\n\
+             Content-Transfer-Encoding: base64\n\nZmlsZSBjb250ZW50\n--ZZ--\n"
+            .as_bytes()
+            .to_vec();
+        p.ingest_virtual(&src, "/mail/a.mbox", &mbox).await.unwrap();
+        let paths = doc_paths(&p, &src).await;
+        assert!(
+            paths.iter().any(|p| p.contains("#msg:2#att:notes.txt")),
+            "{paths:?}"
+        );
+        assert!(paths.iter().any(|p| p.ends_with("#msg:2")), "{paths:?}");
     }
 }

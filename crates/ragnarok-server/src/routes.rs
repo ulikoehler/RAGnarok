@@ -626,10 +626,22 @@ pub(crate) async fn reingest_record(
 ) -> ragnarok_core::Result<ragnarok_crawler::pipeline::IngestOutcome> {
     // R4.1: reindex must bypass content-hash dedupe — unchanged files
     // still need re-embedding when their index stamps are stale.
-    // Attachment children (`parent#att:name`) own no blob or file — the
-    // parent container re-derives every member on re-parse, so recurse
-    // into it (its path never contains `#att:`, so this terminates).
+    // Container children own no blob or file — the container re-derives
+    // every member on re-parse, so recurse into it (its path never
+    // contains a `#`-marker, so this terminates). `#att:` first so a
+    // `#msg:` grandchild walks up one level at a time.
     if let Some((parent_path, _)) = rec.path.split_once("#att:") {
+        if let Some(parent) = st
+            .engine
+            .meta
+            .get_document_by_path(&rec.source_id, parent_path)
+            .await?
+        {
+            return Box::pin(reingest_record(st, &parent)).await;
+        }
+    }
+    // `parent#msg:{n}` mbox-message children (R3.8) — same recursion.
+    if let Some((parent_path, _)) = rec.path.split_once("#msg:") {
         if let Some(parent) = st
             .engine
             .meta
@@ -1071,10 +1083,18 @@ pub async fn stream_document(
             .get_document_by_path(&rec.source_id, parent_path)
             .await?
             .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
-        let (_pm, parent_bytes) = fetch_document_bytes(&st, &parent).await?;
+        // the parent may itself be a `#msg:` child — resolve its bytes
+        // through the mbox container recursively
+        let parent_bytes = member_bytes(&st, &parent).await?;
+        // `#msg:` parents carry no extension — parse them as email
+        let parse_path = if parent_path.contains("#msg:") {
+            format!("{parent_path}.eml")
+        } else {
+            parent_path.to_string()
+        };
         let parsed = st
             .pipeline
-            .parse_bytes(std::path::Path::new(parent_path), &parent_bytes)
+            .parse_bytes(std::path::Path::new(&parse_path), &parent_bytes)
             .map_err(|_| Error::DocumentNotFound(id.clone()))?;
         let att = parsed
             .attachments
@@ -1089,8 +1109,65 @@ pub async fn stream_document(
         return Ok(stream_response(&inline_mime(&mime), att.bytes));
     }
 
+    // `parent#msg:{n}` mbox-message children (R3.8) store no bytes —
+    // re-split the container on demand, same lazy pattern as `#att:`.
+    if let Some((mbox_path, rest)) = rec.path.split_once("#msg:") {
+        let idx: usize = rest
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| Error::DocumentNotFound(id.clone()))?;
+        let mbox_rec = st
+            .engine
+            .meta
+            .get_document_by_path(&rec.source_id, mbox_path)
+            .await?
+            .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
+        let (_mime, mbox_bytes) = fetch_document_bytes(&st, &mbox_rec).await?;
+        let msg = ragnarok_crawler::mbox::split(&mbox_bytes)
+            .into_iter()
+            .find(|m| m.index == idx)
+            .ok_or_else(|| Error::DocumentNotFound(id.clone()))?;
+        return Ok(stream_response(&inline_mime("message/rfc822"), msg.bytes));
+    }
+
     let (mime, bytes) = fetch_document_bytes(&st, &rec).await?;
     Ok(stream_response(&inline_mime(&mime), bytes))
+}
+
+/// Byte resolution for container children that own no storage: `#msg:`
+/// members come out of the mbox split, `#att:` members out of a
+/// re-parse of their parent (which may itself be a `#msg:` child).
+async fn member_bytes(
+    st: &AppState,
+    rec: &ragnarok_core::model::DocumentRecord,
+) -> std::result::Result<Vec<u8>, ApiError> {
+    if rec.path.contains("#msg:") {
+        // resolve through the mbox container (the `#msg:` stream branch
+        // in stream_document does the same lookup)
+        if let Some((mbox_path, rest)) = rec.path.split_once("#msg:") {
+            let idx: usize = rest
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .parse()
+                .map_err(|_| Error::DocumentNotFound(rec.id.to_string()))?;
+            let mbox_rec = st
+                .engine
+                .meta
+                .get_document_by_path(&rec.source_id, mbox_path)
+                .await?
+                .ok_or_else(|| Error::DocumentNotFound(rec.id.to_string()))?;
+            let (_m, mbox_bytes) = fetch_document_bytes(st, &mbox_rec).await?;
+            return ragnarok_crawler::mbox::split(&mbox_bytes)
+                .into_iter()
+                .find(|m| m.index == idx)
+                .map(|m| m.bytes)
+                .ok_or_else(|| Error::DocumentNotFound(rec.id.to_string()).into());
+        }
+    }
+    fetch_document_bytes(st, rec).await.map(|(_m, b)| b)
 }
 
 /// Three-tier byte resolution shared by `stream_document` and `#att:`

@@ -18,7 +18,7 @@ for bare-metal and configuration details.
   Maildir (Dovecot/isync/KMail — `new`/`cur`/Maildir++ subfolders),
   CalDAV, CardDAV, websites/crawl, RSS/Atom, read-only IMAP.
 - **Broad parsing** — PDF (incl. scanned PDFs via OCR fallback), Office
-  formats, ePub, OpenDocument, CSV/TSV/JSONL, archives (ZIP/TAR), EML +
+  formats, ePub, OpenDocument, CSV/TSV/JSONL, archives (ZIP/TAR), EML/mbox +
   attachments as searchable child documents, images via Tesseract OCR.
 - **RAG without lock-in** — hybrid search needs no LLM at all; chat/agent
   uses any OpenAI-compatible endpoint when configured.

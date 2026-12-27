@@ -639,15 +639,19 @@ impl SearchEngine {
         if rec.is_none() {
             return Ok(false);
         }
-        // attachment children die with their parent — `parent#att:*`
-        // paths are deterministic so the prefix is exact
-        let prefix = format!("{}#att:", rec.unwrap().path);
+        // container children die with their parent — `parent#att:*`
+        // (attachments) and `parent#msg:*` (mbox messages, R3.8) paths
+        // are deterministic so the prefixes are exact. `#msg:` children
+        // may themselves own `#att:` grandchildren, caught by the same
+        // prefix rule when their message row is deleted below.
+        let rec = rec.unwrap();
+        let prefixes = [format!("{}#att:", rec.path), format!("{}#msg:", rec.path)];
         let orphans: Vec<DocumentId> = self
             .meta
             .list_documents(None)
             .await?
             .into_iter()
-            .filter(|d| d.path.starts_with(&prefix))
+            .filter(|d| prefixes.iter().any(|p| d.path.starts_with(p)))
             .map(|d| d.id)
             .collect();
         for oid in orphans {

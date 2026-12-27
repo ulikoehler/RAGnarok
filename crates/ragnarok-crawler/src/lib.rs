@@ -13,6 +13,7 @@ pub mod chunker;
 pub mod dedup;
 pub mod imap;
 pub mod inline;
+pub mod mbox;
 pub mod parsers;
 pub mod pipeline;
 pub mod preprocess;

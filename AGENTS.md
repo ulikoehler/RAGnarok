@@ -468,6 +468,28 @@ extension picks the DocType; unsupported members skip individually.
 Children carry `metadata.parent`/`container`/`attachment_idx` and die
 with the parent (path-prefix cascade in `engine.delete_document`).
 
+## mbox splitting (R3.8)
+
+`.mbox` is a container of RFC-822 messages, not a single message —
+`mail-parser` alone would index only the first. Top-level `.mbox`
+(fs path, virtual/blob, remote sources) fans out in
+`pipeline::ingest_mbox`: the file becomes a manifest doc at its own
+path (`metadata.container="mbox"`, `mbox_messages`, one
+subject/from/date line per message, capped at 500) and each message
+ingests as `{file}#msg:{n}` — dedup-eligible email docs whose own
+attachments become `{file}#msg:{n}#att:{name}` grandchildren.
+`mbox::split` cuts on `From ` envelope lines and restores `>From`
+escapes; indices are From-line ordinals so mid-file deletions
+renumber (positional identity, same tradeoff as `#att:` names) and
+the ingest sweep drops `#msg:` children beyond the current count.
+An `.mbox` with no `From ` lines falls back to ordinary single-doc
+parse; an `.mbox` *attachment* is skipped with a warning — splitting
+is top-level only. `#msg:` children own no bytes: streaming and
+reindex resolve them lazily through the container
+(`routes::member_bytes`), they cascade-delete with the parent
+(`#msg:` prefix alongside `#att:`), and remote sweeps keep them via
+root-path matching.
+
 ## Retrieval redesign (active)
 
 The v3 storage/retrieval redesign is a GitHub issue series:
@@ -481,8 +503,9 @@ R4 rollout (unified staleness framework, deprecation inventory,
 fresh-install + disaster drills, deployment guide —
 `docs/redesign/{drill,rollback,breaking-changes}.md`,
 `docs/deployment.md`). **Shipped, verification pending:** R3 email
-quote dedup (parallel work stream — #28–#32 landed; #33 measurements
-and #34 closeout still open). **Series closeout:**
+quote dedup (#28–#33 landed — R3.6 measurements in
+`docs/redesign/verification/R3-dedup-measurements.md`, maintainer
+sign-off pending on #33; #34 closeout open; #48 mbox splitting landed). **Series closeout:**
 `docs/redesign/closeouts/SERIES.md` — final grading report pending
 maintainer sign-off on #40.
 R4 detail: `staleness.rs` in
