@@ -2400,6 +2400,167 @@ mod bm25_refresh_tests {
         assert_eq!(stats.df.get("fully").copied().unwrap_or(0), 0);
     }
 
+    /// #62 upgrade path (schema v7): a database migrated only to v5
+    /// holding a deduped email chunk gets its carrier stamped stale by
+    /// migration v7; the prescribed `only_stale` reindex rewrites
+    /// `lex_text`, and `bm25_refresh` never reintroduces quoted terms.
+    #[tokio::test]
+    async fn pre_v6_dedup_carrier_is_stale_and_refresh_stays_masked() {
+        // --- v5-shaped database: one dedup carrier + one plain email --
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("lexup")
+            .await
+            .unwrap();
+        let mut client = pg.connect().await.unwrap();
+        for (v, sql) in crate::pgmigrate::MIGRATIONS.iter().filter(|(v, _)| *v <= 5) {
+            let tx = client.build_transaction().start().await.unwrap();
+            tx.batch_execute(sql).await.unwrap();
+            tx.execute("INSERT INTO _schema_migrations(version) VALUES ($1)", &[v])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let src = SourceId::from("s1");
+        let carrier = document_id(&src, "/carrier.eml");
+        let plain = document_id(&src, "/plain.eml");
+        let now = chrono::Utc::now().timestamp();
+        for (id, path, text) in [
+            (&carrier, "/carrier.eml", "newterm quotedsecret tail"),
+            (&plain, "/plain.eml", "plaindoc alpha beta"),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO documents(id, source_id, path, hash, doc_type,
+                        size, indexed_at, chunk_count, metadata)
+                     VALUES($1,'s1',$2,'h','email',100,$3,1,
+                        '{\"dedup.scheme\":\"dedup_v1\",\"embedder\":\"hashing\"}'::jsonb)",
+                    &[&id.to_string(), &path, &now],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO chunks(id, document_id, chunk_index, page,
+                        text, token_count)
+                     VALUES($1,$2,0,0,$3,3)",
+                    &[&format!("chunk-{path}"), &id.to_string(), &text],
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .execute(
+                "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id,
+                    first_seen_at) VALUES('h1','dedup_v1','owner-doc',$1)",
+                &[&now],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO dedup_refs(doc_id, para_hash) VALUES($1,'h1')",
+                &[&carrier.to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        // --- open the engine: migrations 6+7 apply on connect ---------
+        let dir = tempfile::tempdir().unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("lexup");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(ragnarok_inference::HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            sparse_retrieval(),
+            Default::default(),
+            // dedup enabled live: the scheme-stamped fixtures are
+            // policy-fresh, so only the lex_input_v marker can flag
+            true,
+        )
+        .await
+        .unwrap();
+
+        // migration v7 stamped exactly the pre-v6 dedup carrier
+        let m = e.meta.get_document(carrier).await.unwrap().unwrap();
+        assert_eq!(
+            m.metadata
+                .get(crate::staleness::LEX_INPUT_V_META_KEY)
+                .map(String::as_str),
+            Some(crate::staleness::LEX_INPUT_V_STALE)
+        );
+        assert!(!e
+            .meta
+            .get_document(plain)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .contains_key(crate::staleness::LEX_INPUT_V_META_KEY));
+
+        // the staleness report flags the carrier (Dedup dimension) —
+        // `only_stale` reindex is the prescribed recovery; the plain
+        // email stays fresh on every dimension
+        let report = e.staleness_report().await.unwrap();
+        let stale = report.docs.iter().find(|d| d.id == carrier).unwrap();
+        assert!(stale
+            .dimensions
+            .contains(&crate::staleness::StaleDimension::Dedup));
+        assert!(!report.docs.iter().any(|d| d.id == plain));
+
+        // --- recovery: reindex rewrites chunks with masked lex_text --
+        // (store-level equivalent of the pipeline rewrite — same masked
+        // embed_text, fresh metadata; upsert replaces metadata so the
+        // stamp clears itself)
+        let text = "newterm quotedsecret tail";
+        let masked = format!("newterm{}tail", " ".repeat(14));
+        assert_eq!(text.len(), masked.len());
+        let (_d, ids) = index_masked_chunks(&e, "/carrier.eml", &[(text, &masked)]).await;
+        let rec = e.meta.get_document(carrier).await.unwrap().unwrap();
+        assert!(!rec
+            .metadata
+            .contains_key(crate::staleness::LEX_INPUT_V_META_KEY));
+        let page = e.meta.bm25_chunks_page("", 100).await.unwrap();
+        let lex = page
+            .iter()
+            .find(|(id, _)| *id == ids[0])
+            .map(|(_, t)| t.clone())
+            .unwrap();
+        assert_eq!(lex, masked, "persisted lexical input must be masked");
+
+        // corrupt the stored vector, then refresh — quoted terms must
+        // not re-enter through lex_text
+        let bogus = vec![(bm25::term_index("quotedsecret"), 999.0f32)];
+        e.vectors
+            .update_bm25_vectors(&[(ids[0], bogus)])
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.applicable);
+        let vecs = e.vectors.bm25_vectors(&ids).await.unwrap();
+        assert_eq!(vecs.len(), 1);
+        assert!(
+            !vecs[0]
+                .1
+                .iter()
+                .any(|(i, _)| *i == bm25::term_index("quotedsecret")),
+            "refresh reintroduced deduped quote terms"
+        );
+        let stats = e
+            .meta
+            .bm25_stats(&["quotedsecret".into(), "newterm".into()])
+            .await
+            .unwrap();
+        assert_eq!(stats.df.get("quotedsecret").copied().unwrap_or(0), 0);
+        assert_eq!(stats.df["newterm"], 1);
+    }
+
     /// #62: a point deleted concurrently (present in postgres, gone
     /// from qdrant) must not abort the refresh batch — surviving
     /// points still get updated.

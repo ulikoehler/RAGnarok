@@ -159,7 +159,10 @@ interrupted run from its cursor on the next trigger. Since schema v6
 (masked lexical input — empty for fully-deduped chunks, which are
 skipped; points deleted concurrently are skipped instead of failing
 the pass), so deduped quoted text never re-enters lexical vectors or
-corpus statistics.
+corpus statistics. On upgrade from pre-v6, migration v7 stamps dedup
+carriers whose masked input cannot be reconstructed
+(`metadata.lex_input_v="0"`); they surface in the staleness report and
+`only_stale` reindex regenerates `lex_text` — see the reindex matrix.
 
 Admin API (AdminAuth):
 
@@ -366,6 +369,7 @@ always exact).
 | BM25 IDF drift (corpus growth) | not staleness | `POST /api/v1/admin/bm25/refresh` (or `auto_refresh_interval_hours`) |
 | `[email_dedup]` index-time knobs — `enabled` (enable→disable or disable→enable), `min_quote_depth`, `max_paragraph_chars`, `inline_context`, `inline_context_max_chars` | per-doc `metadata.dedup.fp` policy fingerprint (legacy docs: `dedup.scheme` + default-policy comparison) | `only_stale` reindex — disabling after masked indexing re-embeds quotes; enabling re-masks eligible quotes; gate/inline-context changes re-chunk/re-embed accordingly |
 | `[email_dedup]` scheme version bump | `dedup.scheme` / `dedup.fp` | full reindex (registry hashes invalidated) |
+| postgres schema v6→v7 upgrade | per-doc `metadata.lex_input_v="0"` stamp on pre-v6 dedup carriers (chunks predating `lex_text`) | `only_stale` reindex — regenerates the masked lexical input; the stamp clears when the document is rewritten. Non-carrier docs are untouched |
 | `[crawler]` chunking / preprocessing knobs | **no fingerprint** | full reindex — these change chunk boundaries, which no stamp tracks |
 | qdrant collection / postgres restore | n/a | full reindex after restore |
 

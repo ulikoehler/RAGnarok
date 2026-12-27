@@ -19,7 +19,9 @@ const MIGRATION_LOCK_KEY: i64 = 0x5241_474E_4152_4F4B;
 
 /// `(version, sql)` pairs in apply order — the file list is the source
 /// of truth; adding a migration means adding a file and a row here.
-const MIGRATIONS: &[(i32, &str)] = &[
+/// `pub(crate)` so in-crate tests can replay history up to a chosen
+/// version (upgrade-path regression tests).
+pub(crate) const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
     (2, include_str!("../migrations/0002_bm25_stats.sql")),
     (3, include_str!("../migrations/0003_chunk_colbert_rows.sql")),
@@ -29,11 +31,15 @@ const MIGRATIONS: &[(i32, &str)] = &[
         include_str!("../migrations/0005_dedup_reindex_queue.sql"),
     ),
     (6, include_str!("../migrations/0006_chunk_lex_text.sql")),
+    (
+        7,
+        include_str!("../migrations/0007_dedup_lex_stale_stamp.sql"),
+    ),
 ];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 6;
+pub const NEWEST_VERSION: i32 = 7;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))
@@ -98,4 +104,123 @@ async fn apply_pending(client: &mut Client) -> Result<()> {
         tracing::info!(version, "postgres migration applied");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Apply migrations `(from, to]` exactly like `apply_pending`, but
+    /// bounded — builds historic schema shapes for upgrade tests.
+    async fn apply_range(client: &mut Client, from: i32, to: i32) -> Result<()> {
+        for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > from && *v <= to) {
+            let tx = client.build_transaction().start().await.map_err(pg_err)?;
+            tx.batch_execute(sql).await.map_err(pg_err)?;
+            tx.execute(
+                "INSERT INTO _schema_migrations(version) VALUES ($1)",
+                &[version],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    async fn insert_doc(
+        client: &Client,
+        id: &str,
+        path: &str,
+        doc_type: &str,
+        lex_text: Option<&str>,
+    ) {
+        client
+            .execute(
+                "INSERT INTO documents(id, source_id, path, hash, doc_type,
+                    size, indexed_at, chunk_count, metadata)
+                 VALUES($1,'s1',$2,'h',$3,100,0,1,'{}'::jsonb)",
+                &[&id, &path, &doc_type],
+            )
+            .await
+            .unwrap();
+        let cols = if lex_text.is_some() {
+            "INSERT INTO chunks(id, document_id, chunk_index, page, text,
+                token_count, lex_text) VALUES($1,$2,0,0,'t',1,$3)"
+        } else {
+            "INSERT INTO chunks(id, document_id, chunk_index, page, text,
+                token_count) VALUES($1,$2,0,0,'t',1)"
+        };
+        match lex_text {
+            Some(lex) => client
+                .execute(cols, &[&format!("c-{id}"), &id, &lex])
+                .await
+                .unwrap(),
+            None => client
+                .execute(cols, &[&format!("c-{id}"), &id])
+                .await
+                .unwrap(),
+        };
+    }
+
+    /// #62 upgrade path: migration v7 stamps `lex_input_v="0"` on
+    /// exactly the documents that (a) skipped dedup content
+    /// (`dedup_refs` carriers) and (b) predate `lex_text` (any chunk
+    /// still NULL). Non-carriers and already-migrated v6+ docs are
+    /// untouched.
+    #[tokio::test]
+    async fn v7_stamps_only_pre_v6_dedup_carriers() {
+        let db = ragnarok_testsupport::postgres()
+            .await
+            .database("migv7")
+            .await
+            .unwrap();
+        let mut client = db.connect().await.unwrap();
+        apply_range(&mut client, 0, 6).await.unwrap();
+
+        // pre-v6 carrier: refs row + chunks without lex_text
+        insert_doc(&client, "doc-old", "/old.eml", "email", None).await;
+        // v6+ carrier: refs row + lex_text already persisted
+        insert_doc(&client, "doc-new", "/new.eml", "email", Some("masked")).await;
+        // email that never deduped anything
+        insert_doc(&client, "doc-plain", "/plain.eml", "email", None).await;
+        // non-email doc that never deduped
+        insert_doc(&client, "doc-txt", "/a.txt", "text", None).await;
+        client
+            .execute(
+                "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id,
+                    first_seen_at) VALUES('h','dedup_v1','o',0)",
+                &[],
+            )
+            .await
+            .unwrap();
+        for id in ["doc-old", "doc-new"] {
+            client
+                .execute(
+                    "INSERT INTO dedup_refs(doc_id, para_hash) VALUES($1,'h')",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+        }
+
+        apply_range(&mut client, 6, NEWEST_VERSION).await.unwrap();
+
+        for (id, want) in [
+            ("doc-old", Some("0")),
+            ("doc-new", None),
+            ("doc-plain", None),
+            ("doc-txt", None),
+        ] {
+            let got: Option<String> = client
+                .query_one(
+                    "SELECT metadata->>'lex_input_v' FROM documents WHERE id=$1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(got.as_deref(), want, "doc {id}");
+        }
+        db.close().await.unwrap();
+    }
 }

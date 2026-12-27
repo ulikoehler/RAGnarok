@@ -98,6 +98,8 @@ metadata; serves a REST
   `chunks.lex_text` (schema v6, #62) persists the masked lexical input
   (empty for fully-deduped chunks) so stats, initial sparse vectors and
   `bm25_refresh` all tokenize the same dedup-masked representation.
+  Schema v7 stamps pre-v6 dedup carriers `metadata.lex_input_v="0"`
+  (masked input unrecoverable) → `only_stale` reindex regenerates it.
   `update_bm25_vectors` tolerates missing points (concurrent deletion);
   `bm25_ensure_stats` rebuilds on drift at engine open. Named sparse
   vector `bm25` on the collection; `create_vector_name` upgrades

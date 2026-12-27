@@ -45,6 +45,17 @@ pub const DEDUP_SCHEME_META_KEY: &str = "dedup.scheme";
 /// fingerprint (`EmailDedupConfig::index_fingerprint`, #66).
 pub const DEDUP_FP_META_KEY: &str = "dedup.fp";
 
+/// `documents.metadata` key written by migration v7 (#62 upgrade
+/// path): `"0"` marks a pre-v6 dedup carrier whose chunks have no
+/// `lex_text` — its masked lexical input cannot be reconstructed, so
+/// BM25 stats/refresh would keep tokenizing display text. `only_stale`
+/// reindex regenerates `lex_text`; `upsert_document` replaces metadata
+/// wholesale so the stamp clears on rewrite. Absent = current.
+pub const LEX_INPUT_V_META_KEY: &str = "lex_input_v";
+/// Marker value for [`LEX_INPUT_V_META_KEY`] — lexical input predates
+/// `chunks.lex_text` (schema v6).
+pub const LEX_INPUT_V_STALE: &str = "0";
+
 /// Live index-policy snapshot the staleness classification compares
 /// document stamps against. Built once per report by the engine.
 #[derive(Clone)]
@@ -173,9 +184,15 @@ pub fn classify(
             _ => {}
         }
     }
-    if let Some(d) = &probe.dedup {
-        if doc.doc_type == DocType::Email && !doc.path.contains("#att:") {
-            let stale = match doc.metadata.get(DEDUP_FP_META_KEY).map(String::as_str) {
+    if doc.doc_type == DocType::Email && !doc.path.contains("#att:") {
+        // #62 upgrade path (schema v7): a `lex_input_v = "0"` stamp means
+        // the doc's chunks predate `lex_text` while it skipped dedup
+        // content — its BM25 lexical input is unrecoverable without
+        // reindex, independent of the live dedup policy.
+        let lex_input_stale =
+            doc.metadata.get(LEX_INPUT_V_META_KEY).map(String::as_str) == Some(LEX_INPUT_V_STALE);
+        let policy_stale = probe.dedup.as_ref().is_some_and(|d| {
+            match doc.metadata.get(DEDUP_FP_META_KEY).map(String::as_str) {
                 // current stamp: exact policy comparison — covers every
                 // knob plus enable/disable transitions
                 Some(fp) => fp != d.fingerprint,
@@ -193,10 +210,10 @@ pub fn classify(
                     // (pre-dedup index); consistent when disabled
                     None => d.enabled,
                 },
-            };
-            if stale {
-                dims.push(StaleDimension::Dedup);
             }
+        });
+        if lex_input_stale || policy_stale {
+            dims.push(StaleDimension::Dedup);
         }
     }
     dims
@@ -432,5 +449,38 @@ mod tests {
             ..base.clone()
         }));
         assert_eq!(classify(&legacy, true, &p), vec![StaleDimension::Dedup]);
+    }
+
+    /// #62 upgrade path: migration v7 stamps pre-v6 dedup carriers with
+    /// `lex_input_v = "0"` — they are Dedup-stale even when the live
+    /// policy fingerprint matches, and fresh again once the stamp is
+    /// gone (reindex replaces metadata wholesale).
+    #[test]
+    fn lex_input_v_marker_flags_pre_v6_carrier() {
+        let mut p = probe();
+        p.dedup = Some(dedup_probe(&EmailDedupConfig::default()));
+        let fp = EmailDedupConfig::default().index_fingerprint();
+        // policy-fresh doc + stale lexical-input stamp → still stale
+        let marked = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_FP_META_KEY, fp.as_str()),
+            (LEX_INPUT_V_META_KEY, LEX_INPUT_V_STALE),
+        ]);
+        assert_eq!(classify(&marked, true, &p), vec![StaleDimension::Dedup]);
+        // same doc without the stamp → fresh
+        let unmarked = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_FP_META_KEY, fp.as_str()),
+        ]);
+        assert!(classify(&unmarked, true, &p).is_empty());
+        // marker on a non-email doc is ignored (only dedup carriers get it)
+        let mut txt = marked.clone();
+        txt.doc_type = DocType::Text;
+        assert!(classify(&txt, true, &p).is_empty());
+        // marker fires even with no dedup probe configured
+        p.dedup = None;
+        assert_eq!(classify(&marked, true, &p), vec![StaleDimension::Dedup]);
     }
 }
