@@ -53,6 +53,11 @@ Sizing: `small` ≈ 200 messages + fs docs → 244 indexed documents.
 `--profile ci` (~1.5k messages) scales roughly linearly on ingest; the
 script is profile-agnostic.
 
+**Re-verified 2026-12-27 on post-R3 `main`** (`35e1b98`, after email
+dedup + mbox splitting landed): 40/40 checks passed in 177.3 s. The
+corpus is maildir `.eml` only — `.mbox` splitting is covered by the
+crawler pipeline tests, not this drill.
+
 ## Defects the drill caught (all fixed in this change)
 
 1. **`GET /readyz` never went green on a fresh install.** The daemon
