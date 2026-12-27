@@ -13,7 +13,9 @@ can't: real postgres, real qdrant, real HTTP surface, real failure modes.
    (15432/16333/16334) and puts qdrant storage on a bounded 1 GiB tmpfs
    so disk-full injection can't touch the host disk.
 2. **Fixture world via the API only** — `ragnarok-corpusgen --profile
-   small` produces the maildir + docs corpus; the script then creates
+   small` produces the maildir + docs corpus; the script adds a marker
+   doc and a two-message `.mbox` fixture (`ZZ-DRILL-MBOX.mbox`, #67)
+   under the filesystem source, then creates
    users (alice/bob), a global filter, allow/deny grants, a scoped API
    key, three sources (filesystem, maildir, web — the web source is a
    local `http.server`), a saved search, a chat thread whose agent run
@@ -23,7 +25,8 @@ can't: real postgres, real qdrant, real HTTP surface, real failure modes.
    Audit rows accrue from every mutation.
 3. **Verification battery** — healthz/readyz, login/me, scoped search
    (alice sees the marker doc, bob's deny-grant hides it), API-key auth,
-   document inventory, sources list, saved-search run, chat history,
+   document inventory, `.mbox` manifest + `#msg:{n}` children ingested
+   and searchable (#67), sources list, saved-search run, chat history,
    staleness endpoint shape.
 4. **Staleness exercise (R4.1)** — flip `[multivec] enabled`, restart,
    verify `staleByMultivec=244`, `POST /admin/reindex {"onlyStale":true}`,
@@ -53,10 +56,10 @@ Sizing: `small` ≈ 200 messages + fs docs → 244 indexed documents.
 `--profile ci` (~1.5k messages) scales roughly linearly on ingest; the
 script is profile-agnostic.
 
-**Re-verified 2026-12-27 on post-R3 `main`** (`35e1b98`, after email
-dedup + mbox splitting landed): 40/40 checks passed in 177.3 s. The
-corpus is maildir `.eml` only — `.mbox` splitting is covered by the
-crawler pipeline tests, not this drill.
+**Re-verified 2026-12-27 on post-R3 `main` with the #67 `.mbox`
+fixture:** 42/42 checks passed in 140.2 s (247 documents incl. the
+2-message mbox manifest + `#msg:{1,2}` children; only_stale reindex
+18.2 s). The earlier 40/40 run at `35e1b98` predates the mbox fixture.
 
 ## Defects the drill caught (all fixed in this change)
 

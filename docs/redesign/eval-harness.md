@@ -31,7 +31,19 @@ Spawns throwaway postgres + qdrant via `ragnarok-testsupport` (or
 overrides), ingests `maildir/` + `docs/` through the **real**
 `IngestPipeline` (maildir remote cycle + fs scan — no shortcuts), and
 queries the in-process `SearchEngine` with the same `SearchRequest`
-construction as the HTTP path. Uses the deterministic `HashingEmbedder`.
+construction as the HTTP path. Uses the deterministic `HashingEmbedder`
+by default; `--onnx-model <registry-id>` (e.g. `bge-m3-int8`, with
+`--onnx-model-dir` override, `--onnx-provider cpu|auto|…`,
+`--onnx-workers N`) switches to the real ONNX embedder for production
+quality/storage measurements (#67; `--multivec` then stores native
+hidden-dim token rows per #60). Example:
+
+```bash
+cargo run -p ragnarok-eval --bin ragnarok-eval -- \
+    --corpus corpus --golden crates/ragnarok-eval/golden/golden-ci.jsonl \
+    --onnx-model bge-m3-int8 --onnx-provider cpu --multivec \
+    --label onnx-bge-m3-mv --out /tmp/onnx-mv.json
+```
 
 ### `http` (external daemon — mandatory)
 
@@ -121,6 +133,8 @@ block (`commit`, `embedder`, `storage`, `notes`).
 | `v1-pre-redesign.json` | commit `f2f75dffa82fb69ff977db8c5f05bd39168878fe` — sqlite + embedded qdrant-edge, hashing embedder (dense 1024d + sparse + ColBERT 128d MaxSim rescore) | `--target http` (v1 cannot run in-process) |
 | `v2-postgres-dense-only.json` | epic-S end state on `main` — postgres + qdrant server, dense-only (no lexical channel, no multivec rescore — deliberate quality regression, returns in R1/R2) | `--target inprocess` (same path CI uses) |
 | `v2-r12-bm25-sparse.json` | R1.2 — app-side sparse-vector BM25 lexical channel fused at stage-1b (ADR-1 default flavor) | `--target inprocess` |
+| `v2-r36-email-dedup.json` | R3.6 — dedup ON (defaults), inline context on, multivec off (pre-marker-inline corpus) | `--target inprocess` |
+| `v2-r67-marker-inline.json` | #67 — same arm on the marker-inline corpus (`inline_marker` traffic; new CI `CURRENT_BASELINE`) | `--target inprocess` |
 
 ### Reproducing a baseline
 

@@ -1,14 +1,14 @@
 # RAGnarök Retrieval Redesign — Ticket Series
 
-**Status:** NEARLY COMPLETE — S (storage transition), R0 (measurement
-harness), R1 (BM25 hybrid) and R2 (configurable multitoken
-representation) are implemented on `main` with epic closeouts in
-`closeouts/`; R3 (email quote dedup) is implemented through R3.7 —
-verification measurements in `verification/R3-dedup-measurements.md`,
-closeout in `closeouts/R3-email-dedup.md`, maintainer sign-off pending
-on #33/#34; R4 (rollout) is complete through R4.5 — the series
-closeout report is
-[`closeouts/SERIES.md`](closeouts/SERIES.md), pending maintainer
+**Status:** COMPLETE — S (storage transition), R0 (measurement
+harness), R1 (BM25 hybrid), R2 (configurable multitoken
+representation), R3 (email quote dedup through R3.8/mbox) and R4
+(rollout) are implemented on `main` with epic closeouts in
+`closeouts/`; R3 verification is in
+`verification/R3-dedup-measurements.md` and closeout in
+`closeouts/R3-email-dedup.md`; audit follow-ups #60–#70 are addressed
+in `verification/R67-verification-gaps.md`; the series closeout report
+is [`closeouts/SERIES.md`](closeouts/SERIES.md), pending maintainer
 sign-off on #40. Implementation-facing
 tickets live in **GitHub issues** (see below).
 **Author:** analysis of `main` @ `f2f75df` (v2.0), revised by the
@@ -67,7 +67,11 @@ the executed fresh-install rehearsal; [rollback.md](rollback.md) (R4.4)
 is the failure-mode catalog with operator recovery commands, backed by
 `scripts/disaster-drill.py`. [closeouts/SERIES.md](closeouts/SERIES.md)
 (R4.6) is the final grading report — start there for the as-built
-verdict.
+verdict. [verification/R67-verification-gaps.md](verification/R67-verification-gaps.md)
+closes the audit verification gaps (real-ONNX bge-m3 measurements,
+chunk-level dedup audit, marker-inline corpus traffic, mbox drill,
+real-tokenizer accounting); [spikes/R3-scope-dedup-semantics.md](spikes/R3-scope-dedup-semantics.md)
+records the cross-scope dedup ownership decision (#69).
 
 ---
 

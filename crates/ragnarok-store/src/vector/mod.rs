@@ -189,6 +189,43 @@ pub(crate) fn point_id(id: ChunkId) -> PointId {
     PointId::from(id.into_uuid().to_string())
 }
 
+/// Drop the configured qdrant collection if it exists (operator
+/// recovery path for embedding-dimension / BM25-flavor changes, #65).
+/// Returns `true` when a collection was removed. Destructive: every
+/// vector is gone; metadata stays in postgres and a reindex rebuilds.
+pub async fn drop_collection(url: &str, collection: &str) -> Result<bool> {
+    let client = Qdrant::from_url(url).build().map_err(|e| {
+        Error::VectorStore(format!(
+            "cannot reach qdrant at {} — is the service running? \
+             (see docs/deployment.md): {e}",
+            scrub_url(url)
+        ))
+    })?;
+    check_server_version(&client, url).await?;
+    if !client
+        .collection_exists(collection)
+        .await
+        .map_err(qdrant_err)?
+    {
+        return Ok(false);
+    }
+    client
+        .delete_collection(collection)
+        .await
+        .map_err(qdrant_err)?;
+    Ok(true)
+}
+
+/// A `PointVectors` patch carrying only the `bm25` named sparse vector.
+fn bm25_point(id: ChunkId, bm25: &[(u32, f32)]) -> PointVectors {
+    let mut named: HashMap<String, Vector> = HashMap::new();
+    named.insert(VEC_BM25.to_string(), bm25.into());
+    PointVectors {
+        id: Some(point_id(id)),
+        vectors: Some(Vectors::from(named)),
+    }
+}
+
 pub(crate) fn chunk_id(id: &PointId) -> Option<ChunkId> {
     let PointId {
         point_id_options: Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(u)),
@@ -208,6 +245,8 @@ pub struct CollectionStats {
     pub indexed_vectors_count: u64,
     /// Named `dense` vector size, when the collection exists.
     pub vector_dim: Option<u64>,
+    /// Named `colbert` multivector row width, when present (#60).
+    pub colbert_dim: Option<u64>,
     /// True when the dense vector carries a quantization config
     /// (int8 scalar in our layout).
     pub quantized: bool,
@@ -248,6 +287,11 @@ pub struct VectorEngine {
     /// multivector to the schema and the write path (R2.4); selection
     /// already happened embedder-side, the store only persists rows.
     multivec: MultivecConfig,
+    /// Width of each token row in the `colbert` multivector — native
+    /// hidden width for ONNX models, 128 for synthetic hashing rows
+    /// (#60). The qdrant schema is created with this size; a mismatch
+    /// on an existing collection is an explicit reindex error.
+    token_dim: usize,
 }
 
 impl VectorEngine {
@@ -266,6 +310,30 @@ impl VectorEngine {
         bm25: &Bm25Config,
         multivec: &MultivecConfig,
     ) -> Result<Self> {
+        Self::open_with_token_dim(
+            url,
+            collection,
+            dense_dim,
+            ragnarok_inference::COLBERT_DIM,
+            bm25,
+            multivec,
+        )
+        .await
+    }
+
+    /// [`open`] with an explicit token-row width for the `colbert`
+    /// multivector (#60): ONNX models store NATIVE hidden-dim rows
+    /// (e.g. 1024 for bge-m3) instead of the legacy strided 128d
+    /// resample. An existing collection whose `colbert` width differs
+    /// is refused with a reindex instruction — never silently reused.
+    pub async fn open_with_token_dim(
+        url: &str,
+        collection: &str,
+        dense_dim: usize,
+        token_dim: usize,
+        bm25: &Bm25Config,
+        multivec: &MultivecConfig,
+    ) -> Result<Self> {
         let client = Qdrant::from_url(url).build().map_err(|e| {
             Error::VectorStore(format!(
                 "cannot reach qdrant at {} — is the service running? \
@@ -279,6 +347,7 @@ impl VectorEngine {
             collection: collection.to_string(),
             bm25: bm25.clone(),
             multivec: multivec.clone(),
+            token_dim,
         };
         if !engine
             .client
@@ -327,6 +396,7 @@ impl VectorEngine {
             collection: collection.to_string(),
             bm25: Bm25Config::default(),
             multivec: MultivecConfig::default(),
+            token_dim: ragnarok_inference::COLBERT_DIM,
         })
     }
 
@@ -347,11 +417,21 @@ impl VectorEngine {
         let info = self.collection_info().await?;
         let dense_params = info
             .config
+            .clone()
             .and_then(|c| c.params)
             .and_then(|p| p.vectors_config)
             .and_then(|v| v.config)
             .and_then(|c| match c {
-                vectors_config::Config::ParamsMap(mut map) => map.map.remove(VEC_DENSE),
+                vectors_config::Config::ParamsMap(map) => map.map.get(VEC_DENSE).cloned(),
+                _ => None,
+            });
+        let colbert_dim = info
+            .config
+            .and_then(|c| c.params)
+            .and_then(|p| p.vectors_config)
+            .and_then(|v| v.config)
+            .and_then(|c| match c {
+                vectors_config::Config::ParamsMap(map) => map.map.get(VEC_COLBERT).map(|p| p.size),
                 _ => None,
             });
         Ok(Some(CollectionStats {
@@ -359,6 +439,7 @@ impl VectorEngine {
             segments_count: info.segments_count,
             indexed_vectors_count: info.indexed_vectors_count.unwrap_or(0),
             vector_dim: dense_params.as_ref().map(|p| p.size),
+            colbert_dim,
             quantized: dense_params
                 .map(|p| p.quantization_config.is_some())
                 .unwrap_or(false),
@@ -380,13 +461,15 @@ impl VectorEngine {
         self.client.health_check().await.is_ok()
     }
 
-    /// Named-vector params for the `colbert` multivector (R2.4) — the
-    /// R2.1 spike's verified shape: 128d rows, `Dot` distance (rows are
-    /// L2-normalized so dot == cosine), `max_sim` comparator, turbo4
-    /// on-disk storage, no HNSW graph (`m=0` — exact scan while
-    /// multivec is rescore-only), `memory=Cold`.
-    fn colbert_vector_params() -> VectorParamsBuilder {
-        VectorParamsBuilder::new(ragnarok_inference::COLBERT_DIM as u64, Distance::Dot)
+    /// Named-vector params for the `colbert` multivector (R2.4/#60) —
+    /// the R2.1 spike's verified shape with a per-embedder row width
+    /// (`self.token_dim`: native hidden dim for ONNX, 128 for synthetic
+    /// hashing rows): `Dot` distance (rows are L2-normalized so dot ==
+    /// cosine), `max_sim` comparator, turbo4 on-disk storage, no HNSW
+    /// graph (`m=0` — exact scan while multivec is rescore-only),
+    /// `memory=Cold`.
+    fn colbert_vector_params(&self) -> VectorParamsBuilder {
+        VectorParamsBuilder::new(self.token_dim as u64, Distance::Dot)
             .datatype(Datatype::Turbo4)
             .multivector_config(MultiVectorConfig {
                 comparator: MultiVectorComparator::MaxSim as i32,
@@ -416,7 +499,7 @@ impl VectorEngine {
                 )),
         );
         if self.multivec.enabled {
-            vectors.add_named_vector_params(VEC_COLBERT, Self::colbert_vector_params());
+            vectors.add_named_vector_params(VEC_COLBERT, self.colbert_vector_params());
         }
         self.client
             .create_collection(
@@ -487,17 +570,26 @@ impl VectorEngine {
             .map_err(qdrant_err)?
             .result
             .ok_or_else(|| Error::VectorStore("qdrant: empty collection info".into()))?;
-        let has_colbert = info
+        let existing_colbert = info
             .config
             .and_then(|c| c.params)
             .and_then(|p| p.vectors_config)
             .and_then(|v| v.config)
-            .map(|c| match c {
-                vectors_config::Config::ParamsMap(map) => map.map.contains_key(VEC_COLBERT),
-                _ => false,
-            })
-            .unwrap_or(false);
-        if has_colbert {
+            .and_then(|c| match c {
+                vectors_config::Config::ParamsMap(map) => map.map.get(VEC_COLBERT).cloned(),
+                _ => None,
+            });
+        if let Some(params) = existing_colbert {
+            if params.size as usize != self.token_dim {
+                return Err(Error::Internal(format!(
+                    "multivec token dimension changed: collection '{}' was built with \
+                     {}-dim colbert rows but the active embedder produces {}-dim rows — \
+                     reindex required: stop the daemon and run \
+                     `ragnarok reset-index-locks --yes` (drops the qdrant collection), \
+                     then start and reindex",
+                    self.collection, params.size, self.token_dim
+                )));
+            }
             return Ok(());
         }
         self.client
@@ -505,14 +597,11 @@ impl VectorEngine {
                 CreateVectorNameRequestBuilder::new(
                     self.collection.as_str(),
                     VEC_COLBERT,
-                    DenseVectorCreationConfigBuilder::new(
-                        ragnarok_inference::COLBERT_DIM as u64,
-                        Distance::Dot,
-                    )
-                    .multivector_config(MultiVectorConfig {
-                        comparator: MultiVectorComparator::MaxSim as i32,
-                    })
-                    .datatype(Datatype::Turbo4),
+                    DenseVectorCreationConfigBuilder::new(self.token_dim as u64, Distance::Dot)
+                        .multivector_config(MultiVectorConfig {
+                            comparator: MultiVectorComparator::MaxSim as i32,
+                        })
+                        .datatype(Datatype::Turbo4),
                 )
                 .wait(true),
             )
@@ -602,7 +691,9 @@ impl VectorEngine {
             Some(size) => Err(Error::Internal(format!(
                 "embedding dimension changed: vector collection was built with \
                  {size}d vectors but the active model produces {dense_dim}d — \
-                 switch the model back or reindex"
+                 switch the model back, or stop the daemon and run \
+                 `ragnarok reset-index-locks --yes` (clears the vector_dim lock \
+                 and drops the qdrant collection), then start and reindex"
             ))),
             None => Err(Error::VectorStore(format!(
                 "qdrant: collection '{}' has no '{VEC_DENSE}' named vector",
@@ -671,6 +762,26 @@ impl VectorEngine {
         if items.is_empty() {
             return Ok(());
         }
+        if self.multivec.enabled {
+            for item in items {
+                if let Some(rows) = item
+                    .triple
+                    .tokens
+                    .as_ref()
+                    .map(|t| &t.rows)
+                    .filter(|r| !r.is_empty())
+                {
+                    if let Some(row) = rows.iter().find(|r| r.len() != self.token_dim) {
+                        return Err(Error::Internal(format!(
+                            "multivec row width {} != collection token_dim {} — \
+                             embedder/store representation mismatch (#60)",
+                            row.len(),
+                            self.token_dim
+                        )));
+                    }
+                }
+            }
+        }
         let points: Vec<PointStruct> = items
             .iter()
             .map(|item| {
@@ -718,30 +829,61 @@ impl VectorEngine {
 
     /// Rewrite only the `bm25` named sparse vector on existing points
     /// (R1.7 IDF refresh). `update_vectors` leaves every other named
-    /// vector — including `dense` — untouched, and skips points that no
-    /// longer exist rather than erroring, so the refresh is safe to run
-    /// over a corpus that is being ingested concurrently.
+    /// vector — including `dense` — untouched. #62: qdrant's batch
+    /// `update_vectors` errors on a missing point ("No point with id
+    /// ... found") instead of skipping it, so on batch failure we retry
+    /// per point and skip ids that no longer exist (fully-deduped
+    /// chunks never had a point; concurrent deletes can remove one
+    /// mid-refresh). The refresh is safe over a changing corpus.
     pub async fn update_bm25_vectors(&self, items: &[(ChunkId, Vec<(u32, f32)>)]) -> Result<()> {
         for chunk in items.chunks(256) {
             let points: Vec<PointVectors> = chunk
                 .iter()
-                .map(|(id, bm25)| {
-                    let mut named: HashMap<String, Vector> = HashMap::new();
-                    named.insert(VEC_BM25.to_string(), bm25.as_slice().into());
-                    PointVectors {
-                        id: Some(point_id(*id)),
-                        vectors: Some(Vectors::from(named)),
-                    }
-                })
+                .map(|(id, bm25)| bm25_point(*id, bm25))
                 .collect();
-            self.client
+            if self
+                .client
                 .update_vectors(
                     UpdatePointVectorsBuilder::new(self.collection.as_str(), points).wait(true),
                 )
                 .await
-                .map_err(qdrant_err)?;
+                .is_ok()
+            {
+                continue;
+            }
+            // one missing point fails the whole batch — retry
+            // individually so surviving points still update
+            for (id, bm25) in chunk {
+                let point = vec![bm25_point(*id, bm25)];
+                if let Err(e) = self
+                    .client
+                    .update_vectors(
+                        UpdatePointVectorsBuilder::new(self.collection.as_str(), point).wait(true),
+                    )
+                    .await
+                {
+                    if self.point_exists(*id).await? {
+                        return Err(qdrant_err(e));
+                    }
+                    // point was deleted between refresh read and write
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether a chunk's point still exists in the collection.
+    async fn point_exists(&self, id: ChunkId) -> Result<bool> {
+        let resp = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(self.collection.as_str(), vec![point_id(id)])
+                    .with_vectors(false)
+                    .with_payload(false),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(!resp.result.is_empty())
     }
 
     /// Read back the `bm25` sparse vectors of the given chunks — used by
@@ -968,6 +1110,14 @@ impl VectorEngine {
     ) -> Result<Vec<ScoredPoint>> {
         if !self.multivec.enabled || query_rows.is_empty() || ids.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(row) = query_rows.iter().find(|r| r.len() != self.token_dim) {
+            return Err(Error::Internal(format!(
+                "multivec query row width {} != collection token_dim {} — \
+                 embedder/store representation mismatch (#60)",
+                row.len(),
+                self.token_dim
+            )));
         }
         let mut f = filter.unwrap_or_default();
         f.must.push(Condition::has_id(
@@ -1469,6 +1619,99 @@ mod tests {
             .await
             .expect("colbert vector missing after upgrade");
         assert_eq!(rows.len(), 1);
+    }
+
+    /// #60: native-dim token rows (1024d for bge-m3) round-trip through
+    /// the qdrant multivector; wrong-width rows are rejected loudly.
+    #[tokio::test]
+    async fn multivec_native_token_dim_roundtrip_and_validation() {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("vec_mv_native");
+        let e = VectorEngine::open_with_token_dim(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            1024,
+            &Default::default(),
+            &multivec_on(),
+        )
+        .await
+        .unwrap();
+        let mut t = triple(3.0);
+        let mut row = vec![0.0f32; 1024];
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = ((j as f32 * 0.11) + 3.0).sin();
+        }
+        let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+        row.iter_mut().for_each(|x| *x /= n);
+        t.tokens = Some(ragnarok_core::TokenEmbeddings {
+            rows: vec![row.clone()],
+        });
+        let a = ChunkId::new();
+        e.upsert(a, "doc-a", &t).await.unwrap();
+        let rows = colbert_rows(&e, a).await.expect("native colbert rows");
+        assert_eq!(rows[0].len(), 1024);
+        let dot: f32 = rows[0].iter().zip(row.iter()).map(|(x, y)| x * y).sum();
+        assert!(dot > 0.98, "native 1024d row round-trips, dot={dot}");
+        let stats = e.collection_stats().await.unwrap().unwrap();
+        assert_eq!(
+            stats.colbert_dim,
+            Some(1024),
+            "collection reports native token dim"
+        );
+
+        // a 128d row against a 1024d collection is an explicit error
+        let err = e
+            .upsert(ChunkId::new(), "doc-bad", &triple(1.0))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("multivec row width 128") && msg.contains("token_dim 1024"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    /// #60: an existing collection with legacy 128d colbert rows refuses
+    /// to open under a native-dim embedder with an executable reindex
+    /// instruction (never silently reuses the wrong schema).
+    #[tokio::test]
+    async fn multivec_token_dim_schema_mismatch_is_explicit() {
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("vec_mv_dim_mismatch");
+        {
+            let e = VectorEngine::open(
+                q.grpc_url(),
+                col.name(),
+                1024,
+                &Default::default(),
+                &multivec_on(),
+            )
+            .await
+            .unwrap();
+            e.upsert(ChunkId::new(), "doc-old", &triple(1.0))
+                .await
+                .unwrap();
+        }
+        let err = VectorEngine::open_with_token_dim(
+            q.grpc_url(),
+            col.name(),
+            1024,
+            1024,
+            &Default::default(),
+            &multivec_on(),
+        )
+        .await
+        .err()
+        .expect("dim mismatch must refuse to open");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("multivec token dimension changed")
+                && msg.contains("128")
+                && msg.contains("1024")
+                && msg.contains("reset-index-locks"),
+            "unexpected error: {msg}"
+        );
     }
     /// R2.4 measurement harness (ignored in CI): upserts `N` chunks
     /// with and without the colbert multivector against whatever

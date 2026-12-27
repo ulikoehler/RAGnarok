@@ -109,8 +109,9 @@ fn segmentation_never_loses_content() {
 ///
 /// Docs are ingested parents-first (via the R3.1 `references` headers)
 /// so misses measure segmentation, not ingestion order. `gt`/`outlook`
-/// quoted content should match ~always; `inline` quotes render bare and
-/// classify as New — the documented safe-side limitation, measured
+/// and `inline_marker` (`>`-marked inline replies, #67) quoted content
+/// should match ~always; bare `inline` quotes render without markers
+/// and classify as New — the documented safe-side limitation, measured
 /// here rather than assumed.
 #[test]
 fn quoted_content_hash_matches_earlier_own_paragraphs() {
@@ -244,7 +245,7 @@ fn quoted_content_hash_matches_earlier_own_paragraphs() {
         eprintln!("  miss: {m}");
     }
 
-    for style in ["gt", "outlook"] {
+    for style in ["gt", "outlook", "inline_marker"] {
         let (q, hit, _, _, _) = stats.get(style).copied().unwrap_or_default();
         assert!(q > 0, "no {style}-style quoted paragraphs found");
         let rate = hit as f64 / q as f64;
@@ -253,8 +254,8 @@ fn quoted_content_hash_matches_earlier_own_paragraphs() {
             "{style} quoted-paragraph registry hit rate {rate:.3} below 0.95"
         );
     }
-    // inline is the documented limitation: report, don't assert — its
-    // quotes classify as New (safe direction, costs storage only)
+    // bare inline is the documented limitation: report, don't assert —
+    // its quotes classify as New (safe direction, costs storage only)
     if let Some((q, hit, _, _, _)) = stats.get("inline") {
         eprintln!("inline (expected-low, documented): {hit}/{q} quoted paras matched");
     }

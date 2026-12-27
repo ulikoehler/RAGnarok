@@ -13,7 +13,7 @@
 use clap::{Parser, ValueEnum};
 use ragnarok_core::config::{Bm25Config, Bm25Flavor, MultivecConfig, RetrievalConfig};
 use ragnarok_eval::daemon::{self, DaemonAuth, DaemonRun};
-use ragnarok_eval::inprocess::{self, InprocessRun};
+use ragnarok_eval::inprocess::{self, InprocessRun, OnnxEvalOptions};
 use ragnarok_eval::{RunArtifact, SearchTuning};
 use std::path::PathBuf;
 
@@ -107,6 +107,20 @@ struct Cli {
     /// default-off type; R2.6).
     #[arg(long, value_delimiter = ',')]
     multivec_enable_types: Vec<String>,
+    /// Use a real ONNX embedder from the model registry instead of the
+    /// deterministic hashing embedder (in-process only; #67 — e.g.
+    /// `--onnx-model bge-m3-int8 --multivec`).
+    #[arg(long)]
+    onnx_model: Option<String>,
+    /// ONNX model directory (default: `~/.local/share/ragnarok/models/<id>`).
+    #[arg(long)]
+    onnx_model_dir: Option<PathBuf>,
+    /// ONNX execution provider (auto/cpu/vulkan/webgpu/…).
+    #[arg(long, default_value = "auto")]
+    onnx_provider: String,
+    /// ONNX inference worker count.
+    #[arg(long, default_value_t = 2)]
+    onnx_workers: usize,
     /// Disable `[email_dedup] inline_context` excerpt attachment
     /// (R3.5 A/B runs; in-process only).
     #[arg(long)]
@@ -264,6 +278,16 @@ async fn main() -> anyhow::Result<()> {
                     inline_context: !cli.no_inline_context,
                     ..Default::default()
                 },
+                onnx: cli.onnx_model.as_ref().map(|id| OnnxEvalOptions {
+                    model_id: id.clone(),
+                    model_dir: cli.onnx_model_dir.clone().unwrap_or_else(|| {
+                        ragnarok_core::config::default_data_dir()
+                            .join("models")
+                            .join(id)
+                    }),
+                    provider: cli.onnx_provider.clone(),
+                    workers: cli.onnx_workers,
+                }),
                 repeat: cli.repeat,
                 concurrency: cli.concurrency,
             })

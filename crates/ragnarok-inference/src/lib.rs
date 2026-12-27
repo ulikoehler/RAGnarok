@@ -2,7 +2,9 @@
 //!
 //! Every text chunk is mapped to two representations:
 //! * **dense** — model-dim L2-normalized semantic vector
-//! * **colbert** — N×128 token-level matrix for MaxSim late interaction
+//! * **colbert** — N×`token_dim` token-level matrix for MaxSim late
+//!   interaction (ONNX: native hidden width, e.g. 1024 for bge-m3 —
+//!   never resampled; synthetic hashing rows are 128d)
 //!
 //! The hashing-sparse lexical channel was retired in R1.5 — lexical
 //! retrieval is real BM25 in `ragnarok-store` (sparse-vector or
@@ -36,11 +38,15 @@ pub use pool::InferencePool;
 pub use provision::{ModelState, ModelStatus, Provisioner, SharedModelStatus};
 pub use remote::RemoteEmbedder;
 pub use rerank::{LexicalReranker, Reranker};
+#[cfg(feature = "onnx")]
+pub use tokenizer::SubwordCounter;
 pub use tokenizer::{token_id, Token, Tokenizer, SPARSE_VOCAB};
 
 /// Dense embedding dimensionality (BGE-M3).
 pub const DENSE_DIM: usize = 1024;
-/// ColBERT token-vector dimensionality.
+/// Legacy/synthetic token-row dimensionality — the `HashingEmbedder`
+/// pseudo-rows and the default [`Embedder::token_dim`]. Real ONNX
+/// models report their native hidden width instead (#60).
 pub const COLBERT_DIM: usize = 128;
 
 /// Whether this binary was compiled with the `onnx` feature — surfaced by

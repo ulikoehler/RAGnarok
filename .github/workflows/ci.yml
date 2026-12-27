@@ -47,6 +47,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps (OCR parser)
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
+      - name: Docs / embedded-asset consistency
+        run: python3 scripts/check-docs-consistency.py
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -67,6 +69,9 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
       - run: npm run build
+      # committed rust-embed bundle must match the frontend source (#68)
+      - name: embedded assets up to date
+        run: git diff --exit-code -- ../assets
       - run: npx ng test --watch=false
 
   e2e:

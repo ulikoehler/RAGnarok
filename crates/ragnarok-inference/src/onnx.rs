@@ -12,13 +12,15 @@
 //! `dense_vecs`/`sentence_embedding` [B,H] are used directly, otherwise
 //! the token-level `last_hidden_state`/`token_embeddings` [B,S,H] is
 //! pooled per the spec. `sparse` stays empty for exports without a
-//! sparse head. ColBERT vectors are resampled to 128 dims when the
-//! model's hidden size differs.
+//! sparse head. Token rows for late interaction are stored at the
+//! model's NATIVE hidden width (`spec.token_dim`, #60) — L2-normalized
+//! hidden states, never strided/resampled; a graph whose token output
+//! width disagrees with the spec is refused rather than silently
+//! projected.
 
 use crate::embedder::Embedder;
 use crate::models::{ModelSpec, Pooling};
 use crate::tokenselect::{row_budget_for, select_indices, SelectionAux};
-use crate::COLBERT_DIM;
 use async_trait::async_trait;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -261,8 +263,9 @@ impl OnnxEmbedder {
                             attn,
                             special,
                             max_tokens: self.max_colbert_tokens,
+                            token_dim: self.spec.token_dim,
                         },
-                    )
+                    )?
                     .ok_or_else(|| Error::Inference("no token-level output tensor".into()))?;
                     // R2.3: document rows are selected down to
                     // row_budget; query rows are never selected — all
@@ -465,22 +468,6 @@ fn l2_normalize(v: &mut [f32]) {
     }
 }
 
-/// Resample a hidden-size-H vector to COLBERT_DIM dimensions
-/// (deterministic stride sampling + renormalize).
-fn resample_row(row: &[f32]) -> Vec<f32> {
-    if row.len() == COLBERT_DIM {
-        let mut v = row.to_vec();
-        l2_normalize(&mut v);
-        return v;
-    }
-    let mut out = Vec::with_capacity(COLBERT_DIM);
-    for i in 0..COLBERT_DIM {
-        out.push(row[i * row.len() / COLBERT_DIM]);
-    }
-    l2_normalize(&mut out);
-    out
-}
-
 /// Try to pull a named output tensor: (dims, row-major f32 data).
 fn out_f32(outputs: &ort::session::SessionOutputs, name: &str) -> Option<(Vec<i64>, Vec<f32>)> {
     let (shape, data) = outputs.get(name)?.try_extract_tensor::<f32>().ok()?;
@@ -544,6 +531,9 @@ fn extract_dense(
     None
 }
 
+/// One extracted token row paired with its pre-normalization L2 norm.
+type TokenCandidate = (Vec<f32>, f32);
+
 /// Where in a batched forward pass to read ColBERT rows from.
 struct ColbertAsk<'a> {
     /// batch row index
@@ -556,17 +546,21 @@ struct ColbertAsk<'a> {
     attn: &'a [i64],
     special: &'a [i64],
     max_tokens: usize,
+    /// Expected native token-row width (`ModelSpec::token_dim`).
+    token_dim: usize,
 }
 
 /// ColBERT token-vector CANDIDATES for batch row `ask.i`: the first
 /// `ask.len` real tokens (attention_mask=1, special=0) of the
-/// token-level output, each resampled to 128 dims and paired with its
-/// PRE-normalization native-dim L2 norm — the attention-selection
-/// signal (R2.3). Selection happens in the caller.
+/// token-level output, each at its NATIVE hidden width (L2-normalized,
+/// no resampling — #60) and paired with its PRE-normalization L2 norm —
+/// the attention-selection signal (R2.3). Selection happens in the
+/// caller. A token output width that disagrees with `ask.token_dim` is
+/// an explicit inference error, never a silent projection.
 fn extract_colbert(
     outputs: &ort::session::SessionOutputs,
     ask: ColbertAsk<'_>,
-) -> Option<Vec<(Vec<f32>, f32)>> {
+) -> Result<Option<Vec<TokenCandidate>>> {
     let ColbertAsk {
         i,
         batch: b,
@@ -575,12 +569,20 @@ fn extract_colbert(
         attn,
         special,
         max_tokens,
+        token_dim,
     } = ask;
     for name in ["colbert_vecs", "last_hidden_state", "token_embeddings"] {
         if let Some((_, data)) = out_f32(outputs, name) {
             let h = data.len() / (b * s);
             if h == 0 {
                 continue;
+            }
+            if h != token_dim {
+                return Err(Error::Inference(format!(
+                    "model token output '{name}' has width {h} but spec token_dim is \
+                     {token_dim} — refusing implicit resampling (#60); pick a model \
+                     whose native token rows match or update the model spec"
+                )));
             }
             let base = i * s * h;
             // real token positions only: in-attention AND not special
@@ -594,13 +596,15 @@ fn extract_colbert(
                 .map(|t| {
                     let raw = &data[base + t * h..base + (t + 1) * h];
                     let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    (resample_row(raw), norm)
+                    let mut v = raw.to_vec();
+                    l2_normalize(&mut v);
+                    (v, norm)
                 })
                 .collect();
-            return Some(rows);
+            return Ok(Some(rows));
         }
     }
-    None
+    Ok(None)
 }
 
 #[async_trait]
@@ -614,6 +618,18 @@ impl Embedder for OnnxEmbedder {
 
     fn dense_dim(&self) -> usize {
         self.spec.dense_dim
+    }
+
+    fn token_dim(&self) -> usize {
+        self.spec.token_dim
+    }
+
+    fn count_tokens(&self, text: &str) -> Option<usize> {
+        let input = format!("{}{}", self.spec.doc_prefix, text);
+        self.tokenizer
+            .encode(input, true)
+            .ok()
+            .map(|e| e.get_ids().len())
     }
 
     fn gpu_dead(&self) -> Option<String> {
@@ -688,7 +704,7 @@ mod tests {
         let rows = out.tokens.expect("multivec on → token rows").rows;
         assert!(!rows.is_empty());
         for row in &rows {
-            assert_eq!(row.len(), COLBERT_DIM);
+            assert_eq!(row.len(), spec.token_dim, "native-dim token rows (#60)");
             let n: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((n - 1.0).abs() < 1e-4, "rows must be L2-normalized");
         }

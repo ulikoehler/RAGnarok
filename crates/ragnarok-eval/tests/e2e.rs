@@ -36,6 +36,7 @@ async fn inprocess_eval_on_ci_corpus() {
         retrieval: Default::default(),
         multivec: Default::default(),
         email_dedup: Default::default(),
+        onnx: None,
         repeat: 1,
         concurrency: 1,
     })

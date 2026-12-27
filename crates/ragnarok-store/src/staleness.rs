@@ -23,11 +23,13 @@
 //!   lacks (`chunks.colbert_rows` all NULL). A legacy document that
 //!   already carries rows is treated as fresh — corpus-level policy
 //!   drift for those is covered by the global fingerprint warning.
-//! * **dedup** — forward-compatible slot for the R3 email-quote dedup
-//!   scheme. The probe is `None` until the dedup pipeline stamps
-//!   `metadata["dedup.scheme"]` per document; when supplied, email
-//!   documents whose stamp differs (or is absent) count as stale.
+//! * **dedup** — per-document `metadata["dedup.fp"]` stamp
+//!   (`EmailDedupConfig::index_fingerprint`, #66) vs the live policy:
+//!   scheme, enable/disable switch, quote-depth/size gates and
+//!   inline-context settings. Legacy documents stamped only with
+//!   `dedup.scheme` fall back to scheme + default-policy comparison.
 
+use ragnarok_core::config::EmailDedupConfig;
 use ragnarok_core::{DocType, DocumentId, DocumentRecord};
 use serde::Serialize;
 
@@ -38,6 +40,10 @@ pub const MV_FP_META_KEY: &str = "mv_fp";
 /// `documents.metadata` key the dedup pipeline stamps with the registry
 /// scheme it ran under (R3.3 contract — wired when dedup lands).
 pub const DEDUP_SCHEME_META_KEY: &str = "dedup.scheme";
+
+/// `documents.metadata` key carrying the full dedup index-policy
+/// fingerprint (`EmailDedupConfig::index_fingerprint`, #66).
+pub const DEDUP_FP_META_KEY: &str = "dedup.fp";
 
 /// Live index-policy snapshot the staleness classification compares
 /// document stamps against. Built once per report by the engine.
@@ -71,13 +77,15 @@ impl std::fmt::Debug for StalenessProbe {
     }
 }
 
-/// Dedup-dimension inputs (R3.3 forward-compat).
+/// Dedup-dimension inputs (R3.3/#66).
 #[derive(Debug, Clone)]
 pub struct DedupProbe {
     /// `[email_dedup] enabled`.
     pub enabled: bool,
     /// Active registry scheme (e.g. `"dedup_v1"`).
     pub scheme: String,
+    /// Full live policy fingerprint (`EmailDedupConfig::index_fingerprint`).
+    pub fingerprint: String,
 }
 
 /// Which staleness dimensions flag one document.
@@ -166,13 +174,29 @@ pub fn classify(
         }
     }
     if let Some(d) = &probe.dedup {
-        if d.enabled
-            && doc.doc_type == DocType::Email
-            && !doc.path.contains("#att:")
-            && doc.metadata.get(DEDUP_SCHEME_META_KEY).map(String::as_str)
-                != Some(d.scheme.as_str())
-        {
-            dims.push(StaleDimension::Dedup);
+        if doc.doc_type == DocType::Email && !doc.path.contains("#att:") {
+            let stale = match doc.metadata.get(DEDUP_FP_META_KEY).map(String::as_str) {
+                // current stamp: exact policy comparison — covers every
+                // knob plus enable/disable transitions
+                Some(fp) => fp != d.fingerprint,
+                // legacy doc stamped only with the scheme (pre-#66):
+                // it was indexed under the default dedup-on policy.
+                // Stale if the scheme changed, dedup is now disabled,
+                // or the live policy differs from that legacy default.
+                None => match doc.metadata.get(DEDUP_SCHEME_META_KEY).map(String::as_str) {
+                    Some(scheme) => {
+                        !d.enabled
+                            || scheme != d.scheme
+                            || d.fingerprint != EmailDedupConfig::default().index_fingerprint()
+                    }
+                    // completely unstamped: stale when dedup is enabled
+                    // (pre-dedup index); consistent when disabled
+                    None => d.enabled,
+                },
+            };
+            if stale {
+                dims.push(StaleDimension::Dedup);
+            }
         }
     }
     dims
@@ -277,27 +301,136 @@ mod tests {
         assert!(classify(&d, true, &p).is_empty());
     }
 
+    fn dedup_probe(cfg: &EmailDedupConfig) -> DedupProbe {
+        DedupProbe {
+            enabled: cfg.enabled,
+            scheme: ragnarok_core::config::EMAIL_DEDUP_SCHEME.into(),
+            fingerprint: cfg.index_fingerprint(),
+        }
+    }
+
+    fn email_doc(meta: &[(&str, &str)]) -> DocumentRecord {
+        let mut d = doc(meta);
+        d.path = "/mail/m.eml".into();
+        d
+    }
+
     #[test]
     fn dedup_probe_flags_unstamped_email_only() {
         let mut p = probe();
-        p.dedup = Some(DedupProbe {
-            enabled: true,
-            scheme: "dedup_v1".into(),
-        });
-        let d = doc(&[("embedder", "onnx-bge-m3"), (MV_FP_META_KEY, "fp-v2")]);
+        p.dedup = Some(dedup_probe(&EmailDedupConfig::default()));
+        let d = email_doc(&[("embedder", "onnx-bge-m3"), (MV_FP_META_KEY, "fp-v2")]);
         assert_eq!(classify(&d, true, &p), vec![StaleDimension::Dedup]);
-        let stamped = doc(&[
+        // legacy scheme-only stamp under the default policy is fresh
+        let stamped = email_doc(&[
             ("embedder", "onnx-bge-m3"),
             (MV_FP_META_KEY, "fp-v2"),
             (DEDUP_SCHEME_META_KEY, "dedup_v1"),
         ]);
         assert!(classify(&stamped, true, &p).is_empty());
+        // current fingerprint stamp is fresh
+        let fp = EmailDedupConfig::default().index_fingerprint();
+        let current = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_FP_META_KEY, fp.as_str()),
+        ]);
+        assert!(classify(&current, true, &p).is_empty());
         // attachments never dedup → never stale on this dimension
-        let mut att = doc(&[("embedder", "onnx-bge-m3"), (MV_FP_META_KEY, "fp-v2")]);
+        let mut att = d.clone();
         att.path = "/m.eml#att:0".into();
         assert!(classify(&att, true, &p).is_empty());
-        // disabled dedup → dimension inert
-        p.dedup.as_mut().unwrap().enabled = false;
+        // non-email docs unaffected
+        let mut txt = d.clone();
+        txt.doc_type = DocType::Text;
+        assert!(classify(&txt, true, &p).is_empty());
+        // disabled dedup: unstamped email is consistent (pre-R3),
+        // but scheme-stamped or fp-stamped deduped docs are stale
+        p.dedup = Some(dedup_probe(&EmailDedupConfig {
+            enabled: false,
+            ..Default::default()
+        }));
         assert!(classify(&d, true, &p).is_empty());
+        assert_eq!(classify(&stamped, true, &p), vec![StaleDimension::Dedup]);
+        assert_eq!(classify(&current, true, &p), vec![StaleDimension::Dedup]);
+    }
+
+    /// #66: every policy knob and both enable/disable transitions move
+    /// the dedup staleness verdict.
+    #[test]
+    fn dedup_fingerprint_transitions_and_knob_changes() {
+        let base = EmailDedupConfig::default();
+        let base_fp = base.index_fingerprint();
+        let stamped = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_FP_META_KEY, base_fp.as_str()),
+        ]);
+        let mut p = probe();
+        p.dedup = Some(dedup_probe(&base));
+        assert!(classify(&stamped, true, &p).is_empty());
+
+        // enable → disable: doc indexed with masking, live disabled
+        let disabled = EmailDedupConfig {
+            enabled: false,
+            ..base.clone()
+        };
+        p.dedup = Some(dedup_probe(&disabled));
+        assert_eq!(classify(&stamped, true, &p), vec![StaleDimension::Dedup]);
+
+        // disable → enable: doc stamped while disabled
+        let disabled_stamp = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_FP_META_KEY, disabled.index_fingerprint().as_str()),
+        ]);
+        p.dedup = Some(dedup_probe(&base));
+        assert_eq!(
+            classify(&disabled_stamp, true, &p),
+            vec![StaleDimension::Dedup]
+        );
+        p.dedup = Some(dedup_probe(&disabled));
+        assert!(classify(&disabled_stamp, true, &p).is_empty());
+
+        // knob changes: each must flag a base-stamped doc stale
+        for cfg in [
+            EmailDedupConfig {
+                inline_context: false,
+                ..base.clone()
+            },
+            EmailDedupConfig {
+                inline_context_max_chars: 120,
+                ..base.clone()
+            },
+            EmailDedupConfig {
+                min_quote_depth: 2,
+                ..base.clone()
+            },
+            EmailDedupConfig {
+                max_paragraph_chars: 500,
+                ..base.clone()
+            },
+        ] {
+            p.dedup = Some(dedup_probe(&cfg));
+            assert_eq!(
+                classify(&stamped, true, &p),
+                vec![StaleDimension::Dedup],
+                "knob change must flag stale: {cfg:?}"
+            );
+        }
+
+        // legacy scheme-only doc + changed live policy → stale
+        let legacy = email_doc(&[
+            ("embedder", "onnx-bge-m3"),
+            (MV_FP_META_KEY, "fp-v2"),
+            (DEDUP_SCHEME_META_KEY, "dedup_v1"),
+        ]);
+        p.dedup = Some(dedup_probe(&base));
+        assert!(classify(&legacy, true, &p).is_empty());
+        p.dedup = Some(dedup_probe(&EmailDedupConfig {
+            inline_context: false,
+            ..base.clone()
+        }));
+        assert_eq!(classify(&legacy, true, &p), vec![StaleDimension::Dedup]);
     }
 }

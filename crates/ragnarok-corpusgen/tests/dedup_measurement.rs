@@ -6,11 +6,19 @@
 //! Metrics are at CHUNK level (what the embedder actually sees). The
 //! masked `embed_text` is byte-length-preserving (deduped spans become
 //! spaces so the chunker can slice at identical offsets), so the honest
-//! unit is the whitespace-token estimate [`token_count`] — embedding
-//! cost and ColBERT row budgets scale with tokens, not bytes.
-//! `embed_tokens` = sum over chunks of `token_count(embed_source())`;
-//! fully-deduped chunks (`embed_source() == None`) contribute zero —
-//! no dense/sparse/colbert vectors at all.
+//! unit is token count — embedding cost and ColBERT row budgets scale
+//! with tokens, not bytes.
+//!
+//! #67: the report **distinguishes** the cheap whitespace-word estimate
+//! ([`token_count`]) from real model-tokenizer accounting. When a
+//! `tokenizer.json` is available (`RAGNAROK_TOKENIZER_JSON` or a
+//! provisioned model under `~/.local/share/ragnarok/models/{bge-m3-int8,
+//! bge-m3}`), every chunk is also counted with the real subword
+//! tokenizer (`ragnarok_inference::SubwordCounter`); otherwise the line
+//! says explicitly that the real-tokenizer measurement is unavailable.
+//! `embed_tokens` = sum over chunks of `embed_source()`; fully-deduped
+//! chunks (`embed_source() == None`) contribute zero — no
+//! dense/sparse/colbert vectors at all.
 
 use ragnarok_core::config::EmailDedupConfig;
 use ragnarok_core::{DocumentId, ParsedDocument};
@@ -19,6 +27,7 @@ use ragnarok_crawler::chunker::{chunk_document, token_count, ChunkerConfig};
 use ragnarok_crawler::dedup;
 use ragnarok_crawler::parsers::{EmailParser, Parser};
 use ragnarok_crawler::preprocess;
+use ragnarok_inference::SubwordCounter;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +54,10 @@ struct Totals {
     chunks: usize,
     text_tokens: usize,
     embed_tokens: usize,
+    /// Real subword-tokenizer counts (#67); zero when no tokenizer was
+    /// available for the run.
+    text_subword_tokens: usize,
+    embed_subword_tokens: usize,
     fully_deduped_chunks: usize,
     paragraphs: usize,
     deduped_paragraphs: usize,
@@ -52,6 +65,26 @@ struct Totals {
     unique_hashes: usize,
     inline_segments: usize,
     inline_bytes: usize,
+}
+
+/// Locate a real `tokenizer.json` for the subword-token measurement:
+/// explicit env override first, then the provisioned bge-m3(-int8)
+/// directories.
+fn tokenizer_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RAGNAROK_TOKENIZER_JSON") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let base = ragnarok_core::config::default_data_dir().join("models");
+    for id in ["bge-m3-int8", "bge-m3"] {
+        let p = base.join(id).join("tokenizer.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Run the dedup plan + chunker over every mail doc in `order`,
@@ -62,6 +95,7 @@ fn measure(
     order: &[usize],
     cfg: &EmailDedupConfig,
     chunker: &ChunkerConfig,
+    counter: Option<&SubwordCounter>,
 ) -> Totals {
     let mut registry: HashMap<String, String> = HashMap::new();
     let mut t = Totals::default();
@@ -105,8 +139,16 @@ fn measure(
         for c in &chunks {
             t.chunks += 1;
             t.text_tokens += token_count(&c.text);
+            if let Some(cnt) = counter {
+                t.text_subword_tokens += cnt.count(&c.text);
+            }
             match c.embed_source() {
-                Some(s) => t.embed_tokens += token_count(s),
+                Some(s) => {
+                    t.embed_tokens += token_count(s);
+                    if let Some(cnt) = counter {
+                        t.embed_subword_tokens += cnt.count(s);
+                    }
+                }
                 None => t.fully_deduped_chunks += 1,
             }
         }
@@ -193,8 +235,16 @@ fn dedup_embedding_token_reduction_ci_corpus() {
     };
     let chunker = ChunkerConfig::default();
 
-    let a = measure(&docs, &order, &on, &chunker);
-    let b = measure(&docs, &order, &off, &chunker);
+    // #67: real subword-tokenizer accounting when a tokenizer.json is
+    // available; the whitespace estimate is always reported separately.
+    let counter = tokenizer_path().and_then(|p| {
+        SubwordCounter::from_file(&p, 8192)
+            .map_err(|e| eprintln!("real tokenizer {} unavailable: {e}", p.display()))
+            .ok()
+    });
+
+    let a = measure(&docs, &order, &on, &chunker, counter.as_ref());
+    let b = measure(&docs, &order, &off, &chunker, counter.as_ref());
 
     let pct = |num: usize, den: usize| {
         if den == 0 {
@@ -205,11 +255,11 @@ fn dedup_embedding_token_reduction_ci_corpus() {
     };
     eprintln!(
         "R3.3 dedup measurement (ci corpus, {} emails, parents-first order):\n\
-         \x20 ON : {} chunks | {} text tokens → {} embed tokens ({:.1}% less) | \
+         \x20 ON : {} chunks | whitespace-word estimate: {} text tokens → {} embed tokens ({:.1}% less) | \
          {} fully-deduped chunks ({:.1}% of chunks → zero vector points) | \
          {} paragraphs, {} deduped, {} registry claims | \
          {} inline excerpts ({} bytes)\n\
-         \x20 OFF: {} chunks | {} embed tokens (identical chunking)\n\
+         \x20 OFF: {} chunks | whitespace-word estimate: {} embed tokens (identical chunking)\n\
          \x20 registry size: {} unique hashes",
         a.docs,
         a.chunks,
@@ -227,6 +277,21 @@ fn dedup_embedding_token_reduction_ci_corpus() {
         b.embed_tokens,
         a.unique_hashes,
     );
+    match &counter {
+        Some(_) => eprintln!(
+            "\x20 real subword tokenizer (bge-m3 tokenizer.json): \
+             ON {} → {} embed tokens ({:.1}% less); OFF {} embed tokens",
+            a.text_subword_tokens,
+            a.embed_subword_tokens,
+            100.0 - pct(a.embed_subword_tokens, a.text_subword_tokens),
+            b.embed_subword_tokens,
+        ),
+        None => eprintln!(
+            "\x20 real subword tokenizer: not available (set RAGNAROK_TOKENIZER_JSON \
+             or provision a model tokenizer.json) — whitespace-word numbers above \
+             are an ESTIMATE, not real model token accounting"
+        ),
+    }
 
     // disabled dedup embeds every chunk's full text — sanity
     assert_eq!(
@@ -240,4 +305,13 @@ fn dedup_embedding_token_reduction_ci_corpus() {
         a.embed_tokens,
         b.embed_tokens
     );
+    if counter.is_some() {
+        assert_eq!(b.embed_subword_tokens, b.text_subword_tokens);
+        assert!(
+            a.embed_subword_tokens < b.embed_subword_tokens,
+            "real tokenizer must confirm token reduction: on={} off={}",
+            a.embed_subword_tokens,
+            b.embed_subword_tokens
+        );
+    }
 }

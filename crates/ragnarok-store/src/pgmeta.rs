@@ -58,8 +58,25 @@ pub struct DedupAudit {
     pub owners_missing: i64,
     /// Total `dedup_refs` carrier rows.
     pub refs: i64,
+    /// `dedup_refs` rows whose `para_hash` has no `dedup_paragraphs`
+    /// row — live documents still quote a paragraph nobody embeds
+    /// (#64; owner-modification windows or pre-fix dangling state).
+    pub dangling_refs: i64,
     /// Pending `dedup_reindex_queue` entries.
     pub queued: i64,
+}
+
+/// Outcome of one maintenance heal pass (R3.4/#64).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct DedupHealOutcome {
+    /// Carrier documents newly enqueued for re-ingest.
+    pub enqueued: u64,
+    /// Orphaned registry rows dropped (owner missing, no live carrier).
+    pub dropped_orphan_rows: u64,
+    /// Queue rows dropped (carrier document gone).
+    pub dropped_queue_rows: u64,
+    /// `dedup_refs` rows dropped (carrier document gone).
+    pub dropped_dangling_refs: u64,
 }
 
 /// Grace period before a missing-owner registry row may be stolen or
@@ -575,7 +592,10 @@ impl MetadataDb {
         let tx = client.transaction().await.map_err(pg_err)?;
         let id_s = id.to_string();
         let id_rows = tx
-            .query("SELECT id, text FROM chunks WHERE document_id=$1", &[&id_s])
+            .query(
+                "SELECT id, COALESCE(lex_text, text) FROM chunks WHERE document_id=$1",
+                &[&id_s],
+            )
             .await
             .map_err(pg_err)?;
         let ids: Vec<ChunkId> = id_rows
@@ -700,14 +720,24 @@ impl MetadataDb {
         let tx = client.transaction().await.map_err(pg_err)?;
         let doc_s = document_id.to_string();
         let old_texts: Vec<String> = tx
-            .query("SELECT text FROM chunks WHERE document_id=$1", &[&doc_s])
+            .query(
+                "SELECT COALESCE(lex_text, text) FROM chunks WHERE document_id=$1",
+                &[&doc_s],
+            )
             .await
             .map_err(pg_err)?
             .iter()
             .map(|r| r.get::<usize, String>(0usize))
             .collect();
         let (old_df, old_tokens) = bm25::corpus_contrib(old_texts.iter().map(String::as_str));
-        let (new_df, new_tokens) = bm25::corpus_contrib(chunks.iter().map(|c| c.text.as_str()));
+        // #62: BM25 corpus stats describe the LEXICAL input — the masked
+        // embed source, never the display text (deduped quotes must not
+        // count toward df/avgdl). Fully-deduped chunks contribute "".
+        let new_lex: Vec<&str> = chunks
+            .iter()
+            .map(|c| c.embed_source().unwrap_or(""))
+            .collect();
+        let (new_df, new_tokens) = bm25::corpus_contrib(new_lex.iter().copied());
         let mut delta: HashMap<String, i64> = HashMap::new();
         for (t, c) in old_df {
             *delta.entry(t).or_default() -= c;
@@ -734,10 +764,11 @@ impl MetadataDb {
                 })
                 .unwrap_or((None, None, None, None));
             let rows = colbert_rows.get(i).copied().flatten().map(|n| n as i32);
+            let lex = c.embed_source().unwrap_or("");
             tx.execute(
                 "INSERT INTO chunks(id, document_id, chunk_index, page, x0,y0,x1,y1,
-                    line_start, line_end, text, token_count, colbert_rows)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                    line_start, line_end, text, token_count, colbert_rows, lex_text)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
                 &[
                     &c.id.to_string(),
                     &doc_s,
@@ -752,6 +783,7 @@ impl MetadataDb {
                     &c.text,
                     &(c.token_count as i32),
                     &rows,
+                    &lex,
                 ],
             )
             .await
@@ -766,6 +798,55 @@ impl MetadataDb {
             tx.execute("DELETE FROM dedup_refs WHERE doc_id=$1", &[&doc_s])
                 .await
                 .map_err(pg_err)?;
+            // R3.4/#64: ownership release propagates like owner deletion.
+            // Hashes this doc owned but no longer claims get ONE live
+            // carrier enqueued (lowest doc id) before the row is dropped
+            // — the carrier's re-ingest re-claims the orphaned hash and
+            // re-embeds it. Without this, dangling `dedup_refs` could
+            // stay unembedded forever and the orphan-only heal scan
+            // could never find them.
+            tx.execute(
+                "WITH dropped AS (
+                     SELECT p.hash FROM dedup_paragraphs p
+                     WHERE p.owner_doc_id=$1
+                       AND NOT (p.hash = ANY($2::text[]))
+                 ),
+                 carriers AS (
+                     SELECT DISTINCT ON (r.para_hash) r.para_hash AS hash, r.doc_id
+                     FROM dedup_refs r
+                     JOIN documents d ON d.id = r.doc_id
+                     WHERE r.doc_id <> $1
+                       AND r.para_hash IN (SELECT hash FROM dropped)
+                     ORDER BY r.para_hash, r.doc_id
+                 )
+                 INSERT INTO dedup_reindex_queue(doc_id, enqueued_at)
+                 SELECT doc_id, (extract(epoch from now()))::bigint
+                 FROM carriers
+                 ON CONFLICT (doc_id) DO NOTHING",
+                &[&doc_s, &d.claims],
+            )
+            .await
+            .map_err(pg_err)?;
+            // no live carrier for a dropped hash → its remaining refs
+            // point at dead docs / this doc: clean them instead of
+            // accumulating dangling rows
+            tx.execute(
+                "WITH dropped AS (
+                     SELECT p.hash FROM dedup_paragraphs p
+                     WHERE p.owner_doc_id=$1
+                       AND NOT (p.hash = ANY($2::text[]))
+                 )
+                 DELETE FROM dedup_refs r
+                 WHERE r.para_hash IN (SELECT hash FROM dropped)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM dedup_refs r2
+                       JOIN documents d ON d.id = r2.doc_id
+                       WHERE r2.para_hash = r.para_hash
+                   )",
+                &[&doc_s, &d.claims],
+            )
+            .await
+            .map_err(pg_err)?;
             tx.execute(
                 "DELETE FROM dedup_paragraphs
                  WHERE owner_doc_id=$1 AND NOT (hash = ANY($2::text[]))",
@@ -936,22 +1017,24 @@ impl MetadataDb {
         Ok(())
     }
 
-    /// R3.4 maintenance pass (`POST /admin/dedup/heal`): scans for
+    /// R3.4/#64 maintenance pass (`POST /admin/dedup/heal`): scans for
     /// inconsistent registry state and repairs what it can, all in one
     /// transaction —
     /// * orphaned owners (owner doc missing) WITH live carriers and no
     ///   pending queue row → enqueue the best carrier per hash;
+    /// * dangling refs (hash has NO registry row, e.g. after an owner
+    ///   modification dropped ownership) WITH live carriers → enqueue
+    ///   the best carrier per hash;
     /// * orphaned owners with NO live carrier → drop the registry row
     ///   (content genuinely gone);
     /// * queue rows pointing at deleted carriers → drop them (the
-    ///   orphan scan above re-enqueues a live alternate where one
-    ///   exists).
-    ///
-    /// Returns (enqueued, dropped_orphan_rows, dropped_queue_rows).
-    pub async fn dedup_heal(&self) -> Result<(u64, u64, u64)> {
+    ///   orphan/dangling scans above re-enqueue a live alternate where
+    ///   one exists);
+    /// * `dedup_refs` rows whose carrier document is gone → drop them.
+    pub async fn dedup_heal_outcome(&self) -> Result<DedupHealOutcome> {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
-        let enq = tx
+        let enq_orphans = tx
             .execute(
                 "WITH orphaned AS (
                      SELECT p.hash FROM dedup_paragraphs p
@@ -972,6 +1055,30 @@ impl MetadataDb {
                  FROM carriers
                  ON CONFLICT (doc_id) DO NOTHING",
                 &[&DEAD_OWNER_GRACE_SECS],
+            )
+            .await
+            .map_err(pg_err)?;
+        let enq_dangling = tx
+            .execute(
+                "WITH dangling AS (
+                     SELECT DISTINCT r.para_hash AS hash
+                     FROM dedup_refs r
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM dedup_paragraphs p WHERE p.hash = r.para_hash
+                     )
+                 ),
+                 carriers AS (
+                     SELECT DISTINCT ON (r.para_hash) r.para_hash AS hash, r.doc_id
+                     FROM dedup_refs r
+                     JOIN documents d ON d.id = r.doc_id
+                     WHERE r.para_hash IN (SELECT hash FROM dangling)
+                     ORDER BY r.para_hash, r.doc_id
+                 )
+                 INSERT INTO dedup_reindex_queue(doc_id, enqueued_at)
+                 SELECT doc_id, (extract(epoch from now()))::bigint
+                 FROM carriers
+                 ON CONFLICT (doc_id) DO NOTHING",
+                &[],
             )
             .await
             .map_err(pg_err)?;
@@ -1002,11 +1109,30 @@ impl MetadataDb {
             )
             .await
             .map_err(pg_err)?;
+        let dropped_refs = tx
+            .execute(
+                "DELETE FROM dedup_refs r
+                 WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = r.doc_id)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
         tx.commit().await.map_err(pg_err)?;
-        Ok((enq, dropped_orphans, dropped_queue))
+        Ok(DedupHealOutcome {
+            enqueued: enq_orphans + enq_dangling,
+            dropped_orphan_rows: dropped_orphans,
+            dropped_queue_rows: dropped_queue,
+            dropped_dangling_refs: dropped_refs,
+        })
     }
 
-    /// R3.4 read-only consistency audit (`GET /admin/dedup/audit`):
+    /// Tuple-compatible wrapper over [`Self::dedup_heal_outcome`].
+    pub async fn dedup_heal(&self) -> Result<(u64, u64, u64)> {
+        let o = self.dedup_heal_outcome().await?;
+        Ok((o.enqueued, o.dropped_orphan_rows, o.dropped_queue_rows))
+    }
+
+    /// R3.4/#64 read-only consistency audit (`GET /admin/dedup/audit`):
     /// registry/queue/documents cross-counts for operator health
     /// checks — no mutation, safe to run anytime.
     pub async fn dedup_audit(&self) -> Result<DedupAudit> {
@@ -1020,6 +1146,8 @@ impl MetadataDb {
                      (SELECT count(*) FROM dedup_paragraphs p
                       WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)),
                      (SELECT count(*) FROM dedup_refs),
+                     (SELECT count(*) FROM dedup_refs r
+                      WHERE NOT EXISTS (SELECT 1 FROM dedup_paragraphs p WHERE p.hash = r.para_hash)),
                      (SELECT count(*) FROM dedup_reindex_queue)",
                 &[],
             )
@@ -1030,7 +1158,8 @@ impl MetadataDb {
             owners_live: row.get(1),
             owners_missing: row.get(2),
             refs: row.get(3),
-            queued: row.get(4),
+            dangling_refs: row.get(4),
+            queued: row.get(5),
         })
     }
 
@@ -1101,9 +1230,11 @@ impl MetadataDb {
     }
 
     /// Keyset-paginated chunk scan for the BM25 vector refresh (R1.7):
-    /// returns `(chunk_id, text)` for chunks with `id > after`, ordered
-    /// by id, at most `limit` rows. `after` is the empty string for the
-    /// first page. Chunk ids are uuid strings, so ordering is stable.
+    /// returns `(chunk_id, lexical_text)` for chunks with `id > after`,
+    /// ordered by id, at most `limit` rows. `after` is the empty string
+    /// for the first page. Chunk ids are uuid strings, so ordering is
+    /// stable. #62: reads `lex_text` (dedup-masked input; empty string
+    /// for fully-deduped chunks) — never the display text.
     pub async fn bm25_chunks_page(
         &self,
         after: &str,
@@ -1113,7 +1244,8 @@ impl MetadataDb {
             .conn()
             .await?
             .query(
-                "SELECT id, text FROM chunks WHERE id > $1 ORDER BY id LIMIT $2",
+                "SELECT id, COALESCE(lex_text, text) FROM chunks
+                 WHERE id > $1 ORDER BY id LIMIT $2",
                 &[&after, &limit],
             )
             .await
@@ -1160,7 +1292,8 @@ impl MetadataDb {
         loop {
             let rows = tx
                 .query(
-                    "SELECT id, text FROM chunks WHERE id > $1 ORDER BY id LIMIT 5000",
+                    "SELECT id, COALESCE(lex_text, text) FROM chunks
+                     WHERE id > $1 ORDER BY id LIMIT 5000",
                     &[&last_id],
                 )
                 .await
@@ -1925,6 +2058,18 @@ impl MetadataDb {
                  ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
                 &[&key, &value],
             )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Delete a runtime setting (no-op when absent) — used by the
+    /// `reset-index-locks` recovery path (#65) to clear boot-fatal
+    /// index locks.
+    pub async fn delete_setting(&self, key: &str) -> Result<()> {
+        self.conn()
+            .await?
+            .execute("DELETE FROM runtime_settings WHERE key=$1", &[&key])
             .await
             .map_err(pg_err)?;
         Ok(())
@@ -2905,22 +3050,24 @@ impl MetadataDb {
         let engine = crate::vector::VectorEngine::inspect(qdrant_url, collection).await?;
         let vstats = engine.collection_stats().await?;
 
-        let (present, points, segments, indexed, dim, quantized) = match &vstats {
+        let (present, points, segments, indexed, dim, colbert_dim, quantized) = match &vstats {
             Some(s) => (
                 true,
                 s.points_count,
                 s.segments_count,
                 s.indexed_vectors_count,
                 s.vector_dim,
+                s.colbert_dim,
                 s.quantized,
             ),
-            None => (false, 0, 0, 0, None, false),
+            None => (false, 0, 0, 0, None, None, false),
         };
         let vec_est = sr::estimate_vector_bytes(points, dim, quantized);
-        // R2.6: the `colbert` multivector is a second on-disk vector
-        // storage the dense-only model doesn't see — add the measured
-        // per-row estimate so amplification reflects reality.
-        let colbert_est = sr::estimate_colbert_bytes(mv.total_rows);
+        // R2.6/#60: the `colbert` multivector is a second on-disk vector
+        // storage the dense-only model doesn't see — estimate from the
+        // collection's actual token-row width (native hidden dim for
+        // ONNX, 128 for synthetic hashing).
+        let colbert_est = sr::estimate_colbert_bytes_for_dim(mv.total_rows, colbert_dim);
 
         Ok(sr::StorageReport {
             schema: 1,

@@ -1323,6 +1323,194 @@ mod tests {
         cancel.cancel();
     }
 
+    /// #69: global paragraph dedup ownership across restrictive grants —
+    /// an accessible reply whose quoted paragraph is owned by an
+    /// inaccessible document stays unsearchable in that user's scope
+    /// (documented recall edge), never leaks the owner, and keeps the
+    /// quote visible in stored chunk text. Users allowed the owner
+    /// search it normally.
+    #[tokio::test]
+    async fn dedup_cross_scope_overlapping_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, app, cancel) = app(dir.path()).await;
+        let src = ragnarok_core::SourceId::from("s1");
+        let owner_path = "imap://Archive/owner.eml";
+        let reply_path = "imap://INBOX/reply.eml";
+        let owner_body = b"From: a@x\r\nSubject: release plan\r\n\r\n\
+            Pangolin migration plan confirms the release window.\r\n\r\n\
+            Owner only sentence with quokka marker.\r\n";
+        let reply_body = b"From: b@x\r\nSubject: re: release plan\r\n\r\n\
+            > Pangolin migration plan confirms the release window.\r\n\r\n\
+            Thanks, agreed on the schedule.\r\n";
+        st.pipeline
+            .ingest_virtual(&src, owner_path, owner_body)
+            .await
+            .unwrap();
+        st.pipeline
+            .ingest_virtual(&src, reply_path, reply_body)
+            .await
+            .unwrap();
+        let owner_id = ragnarok_core::document_id(&src, owner_path);
+        let reply_id = ragnarok_core::document_id(&src, reply_path);
+        let reply_rec = st
+            .engine
+            .meta
+            .get_document(reply_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reply_rec
+                .metadata
+                .get("dedup.deduped")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                >= 1,
+            "reply quote must be deduped: {:?}",
+            reply_rec.metadata
+        );
+
+        // alice: allow-grant only the reply path; bob: only the owner path
+        let alice = make_session(&st, "alice", "user").await;
+        let bob = make_session(&st, "bob", "user").await;
+        for (user, path) in [("alice", "imap://INBOX/**"), ("bob", "imap://Archive/**")] {
+            let fid = uuid::Uuid::new_v4().to_string();
+            st.engine
+                .meta
+                .create_filter(
+                    &fid,
+                    &format!("scope-{user}"),
+                    Some(user),
+                    &serde_json::json!({"include": {"path": path}}).to_string(),
+                )
+                .await
+                .unwrap();
+            st.engine
+                .meta
+                .set_grants(user, &[(fid, "allow".into())])
+                .await
+                .unwrap();
+        }
+
+        // admin: quoted paragraph is searchable via its canonical owner
+        // (lexical mode makes the masked-vector expectation deterministic
+        // under the synthetic hashing embedder)
+        let (code, v) = post_j(
+            &app,
+            "/api/v1/search",
+            serde_json::json!({"query": "pangolin migration", "mode": "lexical"}),
+            TEST_BEARER,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let admin_hits = v.as_array().unwrap();
+        assert!(
+            admin_hits.iter().any(|h| h["path"] == owner_path),
+            "admin finds owner: {v}"
+        );
+        assert!(
+            admin_hits.iter().all(|h| h["path"] != reply_path),
+            "masked quote has no lexical representation in reply: {v}"
+        );
+
+        // alice can search the reply's new content...
+        let (code, v) = post_j(
+            &app,
+            "/api/v1/search",
+            serde_json::json!({"query": "schedule"}),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            v.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["path"] == reply_path),
+            "alice finds reply new content: {v}"
+        );
+        // ...but the deduped quote is unsearchable in her scope (owner is
+        // invisible and the reply carries no vector for the quote)
+        let (code, v) = post_j(
+            &app,
+            "/api/v1/search",
+            serde_json::json!({"query": "pangolin migration", "mode": "lexical"}),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            v.as_array().unwrap().is_empty(),
+            "quote must not surface via reply in alice's scope: {v}"
+        );
+        // even unrestricted mode never leaks the out-of-scope owner
+        let (code, v) = post_j(
+            &app,
+            "/api/v1/search",
+            serde_json::json!({"query": "pangolin migration"}),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        for h in v.as_array().unwrap() {
+            assert_ne!(h["path"], owner_path, "owner leaked to alice: {v}");
+        }
+        // ...yet opening the reply still shows the quoted text (display
+        // integrity, no content loss)
+        let (code, v) = get_auth(
+            &app,
+            &format!("/api/v1/documents/{reply_id}/chunks"),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let chunks_text = serde_json::to_string(&v).unwrap();
+        assert!(
+            chunks_text.contains("Pangolin migration plan"),
+            "stored chunk text keeps the quote: {chunks_text}"
+        );
+        // owner is out of scope: chunks and stream answer 404 (no leak)
+        let (code, _) = get_auth(
+            &app,
+            &format!("/api/v1/documents/{owner_id}/chunks"),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, _) = get_auth(
+            &app,
+            &format!("/api/v1/documents/{owner_id}/stream"),
+            &alice,
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        // bob (owner path allowed) searches the quote through the owner
+        let (code, v) = post_j(
+            &app,
+            "/api/v1/search",
+            serde_json::json!({"query": "pangolin migration", "mode": "lexical"}),
+            &bob,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(
+            v.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["path"] == owner_path),
+            "bob finds owner quote: {v}"
+        );
+        assert!(
+            v.as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["path"] != reply_path),
+            "bob cannot see reply path: {v}"
+        );
+        cancel.cancel();
+    }
+
     /// `ragk_…` service keys: mint (admin-only), authenticate as the
     /// bound user, honor the key-bound scope, revoke → 401.
     #[tokio::test]

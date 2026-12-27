@@ -75,6 +75,35 @@ impl Default for EmailDedupConfig {
     }
 }
 
+impl EmailDedupConfig {
+    /// Stable fingerprint of the index-time dedup policy (#66):
+    /// everything that changes chunking or embedding input — the
+    /// scheme version, the master switch (enable/disable transitions),
+    /// eligibility gates and inline-context settings. Stamped per
+    /// email document as `metadata["dedup.fp"]`; the unified staleness
+    /// probe compares it against the live policy.
+    pub fn index_fingerprint(&self) -> String {
+        #[derive(serde::Serialize)]
+        struct DedupPolicy<'a> {
+            scheme: &'a str,
+            enabled: bool,
+            min_quote_depth: u8,
+            max_paragraph_chars: usize,
+            inline_context: bool,
+            inline_context_max_chars: usize,
+        }
+        serde_json::to_string(&DedupPolicy {
+            scheme: EMAIL_DEDUP_SCHEME,
+            enabled: self.enabled,
+            min_quote_depth: self.min_quote_depth,
+            max_paragraph_chars: self.max_paragraph_chars,
+            inline_context: self.inline_context,
+            inline_context_max_chars: self.inline_context_max_chars,
+        })
+        .unwrap_or_default()
+    }
+}
+
 /// Which token rows survive the row budget (R2.3). See
 /// `ragnarok_inference::tokenselect` for semantics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +193,12 @@ impl Default for MultivecConfig {
 /// (R2.6) — written by the ingest path, compared at boot.
 pub const MULTIVEC_FP_KEY: &str = "multivec_index_fp";
 
+/// Token-row representation version baked into the multivec policy
+/// fingerprint (#60). ONNX token rows are native hidden-dim vectors
+/// (no strided resampling); any future representation change must bump
+/// this so `only_stale` reindex catches old rows.
+pub const MULTIVEC_TOKEN_ROWS_REPRESENTATION: &str = "native_token_rows_v1";
+
 impl MultivecConfig {
     /// Whether token rows are produced for `doc_type` (R2.6): the
     /// master `enabled` switch AND the per-type table (own key, else
@@ -187,6 +222,10 @@ impl MultivecConfig {
     pub fn index_fingerprint(&self) -> String {
         #[derive(serde::Serialize)]
         struct IndexPolicy<'a> {
+            /// Token-row representation version (#60): ONNX rows are
+            /// native hidden-dim vectors, never strided 128d resamples.
+            /// Bumping this flags pre-#60 multivec documents stale.
+            token_rows: &'static str,
             enabled: bool,
             selection: TokenSelection,
             row_budget: usize,
@@ -195,6 +234,7 @@ impl MultivecConfig {
             doc_types: &'a std::collections::BTreeMap<String, bool>,
         }
         serde_json::to_string(&IndexPolicy {
+            token_rows: MULTIVEC_TOKEN_ROWS_REPRESENTATION,
             enabled: self.enabled,
             selection: self.selection,
             row_budget: self.row_budget,
@@ -1267,6 +1307,31 @@ mod tests {
         // disabled vs enabled differ (enabling on an old corpus warns)
         a.enabled = false;
         assert_ne!(a.index_fingerprint(), fp_a);
+        // #60: representation version is baked in so pre-native docs flag
+        assert!(fp_a.contains(MULTIVEC_TOKEN_ROWS_REPRESENTATION));
+    }
+
+    #[test]
+    fn dedup_fingerprint_covers_every_index_policy_knob() {
+        let base = EmailDedupConfig::default();
+        let fp = base.index_fingerprint();
+        assert_eq!(fp, EmailDedupConfig::default().index_fingerprint());
+        let mut c = base.clone();
+        c.enabled = false;
+        assert_ne!(c.index_fingerprint(), fp, "enable/disable transition");
+        let mut c = base.clone();
+        c.min_quote_depth = 2;
+        assert_ne!(c.index_fingerprint(), fp);
+        let mut c = base.clone();
+        c.max_paragraph_chars = 500;
+        assert_ne!(c.index_fingerprint(), fp);
+        let mut c = base.clone();
+        c.inline_context = false;
+        assert_ne!(c.index_fingerprint(), fp);
+        let mut c = base.clone();
+        c.inline_context_max_chars = 120;
+        assert_ne!(c.index_fingerprint(), fp);
+        assert!(fp.contains(EMAIL_DEDUP_SCHEME), "scheme is fingerprinted");
     }
 
     #[test]

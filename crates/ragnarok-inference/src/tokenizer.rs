@@ -20,6 +20,46 @@ pub struct Token {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Tokenizer;
 
+/// Real subword token counter backed by a HuggingFace `tokenizer.json`
+/// (#67) — used by token-savings measurement reports to distinguish
+/// whitespace-word estimates from actual model tokenization. Available
+/// with the `onnx` feature (same `tokenizers` crate as the embedder).
+#[cfg(feature = "onnx")]
+pub struct SubwordCounter {
+    tokenizer: tokenizers::Tokenizer,
+}
+
+#[cfg(feature = "onnx")]
+impl SubwordCounter {
+    /// Load `tokenizer.json`, truncating each encode at `max_len`
+    /// (0 = no truncation), matching the embedder's tokenizer setup.
+    pub fn from_file(path: &std::path::Path, max_len: usize) -> ragnarok_core::Result<Self> {
+        let mut tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|e| {
+            ragnarok_core::Error::Inference(format!("tokenizer load {}: {e}", path.display()))
+        })?;
+        if max_len > 0 {
+            tokenizer
+                .with_truncation(Some(tokenizers::TruncationParams {
+                    max_length: max_len,
+                    ..Default::default()
+                }))
+                .map_err(|e| {
+                    ragnarok_core::Error::Inference(format!("tokenizer truncation: {e}"))
+                })?;
+        }
+        Ok(Self { tokenizer })
+    }
+
+    /// Encode `text` (including special tokens, like the embedder) and
+    /// return its subword token count.
+    pub fn count(&self, text: &str) -> usize {
+        self.tokenizer
+            .encode(text, true)
+            .map(|e| e.get_ids().len())
+            .unwrap_or(0)
+    }
+}
+
 impl Tokenizer {
     pub fn new() -> Self {
         Tokenizer

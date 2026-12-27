@@ -8,7 +8,7 @@ artifact capture, not retrieval)
 **Harness:** `ragnarok-eval` (R0.2), corpusgen `ci` profile seed
 `1386232846` (1500 maildir msgs + 150 fs docs → 1742 docs / 1762
 chunks), golden set `golden-ci.jsonl` (120 queries), hashing embedder
-(dense 1024d + colbert 128d rows). Storage via the in-process
+(dense 1024d + colbert rows). Storage via the in-process
 `provenance.storage` block — the same `MetadataDb::storage_report`
 assembly the `ragnarok storage-report` CLI uses (R2.7) — plus the
 `multivec_rows` chunk distribution.
@@ -23,6 +23,19 @@ verification.
 
 ## 1. Epic claims under test
 
+> **#60 correction (post-closeout audit):** the token-row representation
+> shipped in R2.4/R2.5 was still the **untrained strided 1024d→128d
+> resampling** for ONNX models; turbo4 compressed those rows but did not
+> fix the representation (the earlier “FIXED” wording was wrong). The
+> audit follow-up replaced it with **native hidden-dim token rows**
+> (e.g. 1024d for bge-m3) — no resampling/projection — and refuses
+> mismatched graph widths/collections explicitly. The R2 quality/storage
+> numbers below were measured with the **hashing embedder's synthetic
+> 128d rows**; real-ONNX bge-m3 measurements of the shipped multivec
+> configuration live in `verification/R67-verification-gaps.md`. Treat
+> the numbers below as policy/plumbing evidence, not production ONNX
+> quality evidence.
+
 | # | Claim | Verdict |
 |---|-------|---------|
 | C1 | Multivec storage no longer dominates cost | **PARTIAL** — §3: multivec adds 19–32 % over the dense+BM25 floor at adaptive budgets (vs ~2× the corpus text), but the literal ≤2 GiB/GiB amplification target is **not met by any configuration, including multivec-off** — the binding constraint is dense-vector + metadata storage, not multivec |
@@ -34,7 +47,7 @@ verification.
 
 Five sequential in-process eval runs on the ci corpus (identical
 ingest path; only `[multivec]` differs). All multivec arms store
-`colbert` rows as **turbo4** 128d multivectors, `max_sim`, m=0,
+`colbert` rows as **turbo4** multivectors, `max_sim`, m=0,
 cold memory (the R2.4 shipped vector config). The `disabled` arm
 reproduces the frozen `v2-r18-bm25-hybrid` CI baseline **bit-for-bit**
 on every metric — cross-run determinism confirmed.
@@ -181,7 +194,9 @@ jitter at this scale.
 ## 5. Quality regression duty vs v1
 
 v1 shipped a *degraded* multivec (64-row strided truncation, fp32
-128d) and scored r@10 0.0538 / nDCG 0.1397 on this golden set.
+128d) and scored r@10 0.0538 / nDCG 0.1397 on this golden set. (The
+hashing-arm numbers below use synthetic 128d rows; ONNX now uses
+native hidden-dim rows — see the #60 correction note above.)
 
 - **Every v2 arm beats v1 on every aggregate metric** — including
   `disabled` (the R1 dense+BM25 pipeline alone: 0.0626/0.1491).

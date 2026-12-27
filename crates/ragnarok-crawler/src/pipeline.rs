@@ -481,19 +481,39 @@ impl IngestPipeline {
         // for display). Registry writes ride the chunk transaction.
         // `#att:` children never dedup — quoted text inside an
         // attachment is a different content type (R3.3.5).
-        let dedup_write = if parsed.doc_type == ragnarok_core::DocType::Email
-            && self.email_dedup.enabled
-            && !path_str.contains("#att:")
-        {
-            // R4.1 staleness stamp: EVERY dedup-eligible email doc gets
-            // the scheme tag — even ones with zero dedup-relevant
-            // paragraphs — so `only_stale` reindex and the boot warning
-            // see a consistent fingerprint (unstamped = pre-dedup).
+        let dedup_eligible =
+            parsed.doc_type == ragnarok_core::DocType::Email && !path_str.contains("#att:");
+        let dedup_write = if dedup_eligible {
+            // R4.1/#66 staleness stamps: EVERY dedup-eligible email doc
+            // gets the full policy fingerprint — even with zero
+            // dedup-relevant paragraphs and even when dedup is
+            // disabled — so enable/disable transitions and knob
+            // changes are detectable (unstamped = pre-dedup).
             parsed.metadata.insert(
-                ragnarok_store::staleness::DEDUP_SCHEME_META_KEY.into(),
-                crate::dedup::SCHEME.into(),
+                ragnarok_store::staleness::DEDUP_FP_META_KEY.into(),
+                self.email_dedup.index_fingerprint(),
             );
-            self.plan_email_dedup(&mut parsed, doc_id).await?
+            for k in [
+                "dedup.paragraphs",
+                "dedup.deduped",
+                "dedup.bytes_saved",
+                "dedup.inline_segments",
+                "dedup.inline_bytes",
+            ] {
+                parsed.metadata.remove(k);
+            }
+            if self.email_dedup.enabled {
+                parsed.metadata.insert(
+                    ragnarok_store::staleness::DEDUP_SCHEME_META_KEY.into(),
+                    crate::dedup::SCHEME.into(),
+                );
+                self.plan_email_dedup(&mut parsed, doc_id).await?
+            } else {
+                parsed
+                    .metadata
+                    .remove(ragnarok_store::staleness::DEDUP_SCHEME_META_KEY);
+                None
+            }
         } else {
             None
         };
@@ -2426,6 +2446,47 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
         );
     }
 
+    /// #66: every dedup-eligible email doc carries the full policy
+    /// fingerprint — enabled and disabled alike — and disabled docs
+    /// drop the legacy scheme stamp.
+    #[tokio::test]
+    async fn email_dedup_stamps_policy_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_on = dedup_cfg(true);
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &cfg_on).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        let rec = doc_rec(&p, &src, "imap://INBOX/p1.eml").await;
+        assert_eq!(
+            rec.metadata.get("dedup.fp").map(String::as_str),
+            Some(cfg_on.index_fingerprint().as_str())
+        );
+        assert_eq!(
+            rec.metadata.get("dedup.scheme").map(String::as_str),
+            Some("dedup_v1")
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg_off = dedup_cfg(false);
+        let p2 = pipeline_cfg(dir2.path(), &CrawlerConfig::default(), &cfg_off).await;
+        let src2 = SourceId::from("imap2");
+        p2.ingest_virtual(&src2, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        let rec2 = doc_rec(&p2, &src2, "imap://INBOX/p1.eml").await;
+        assert_eq!(
+            rec2.metadata.get("dedup.fp").map(String::as_str),
+            Some(cfg_off.index_fingerprint().as_str())
+        );
+        assert!(
+            !rec2.metadata.contains_key("dedup.scheme"),
+            "disabled doc must not claim a dedup scheme stamp"
+        );
+        assert_ne!(cfg_on.index_fingerprint(), cfg_off.index_fingerprint());
+    }
+
     /// `enabled = false` reproduces pre-R3 indexing exactly.
     #[tokio::test]
     async fn email_dedup_disabled_indexes_quotes() {
@@ -2627,6 +2688,84 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--BB--\r\n",
             .await
             .unwrap();
         assert!(refs.is_empty(), "carrier now owns — refs repaired");
+        p.engine
+            .meta
+            .dedup_queue_ack(&reply_id.to_string())
+            .await
+            .unwrap();
+    }
+
+    /// R3.4/#64 end-to-end: MODIFYING the owner so it no longer
+    /// contains the quoted paragraphs releases ownership, enqueues the
+    /// live carrier, and the carrier's forced re-ingest re-embeds the
+    /// content — the modification path heals like deletion.
+    #[tokio::test]
+    async fn email_dedup_owner_modify_heals_on_reingest() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline_cfg(dir.path(), &CrawlerConfig::default(), &dedup_cfg(true)).await;
+        let src = SourceId::from("imap");
+        p.ingest_virtual(&src, "imap://INBOX/p1.eml", DEDUP_PARENT)
+            .await
+            .unwrap();
+        p.ingest_virtual(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+            .await
+            .unwrap();
+        let reply_id = ragnarok_core::document_id(&src, "imap://INBOX/r1.eml");
+        // reply contributed zero points — quoted content lives in parent
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+
+        // edit the owner: the quoted paragraphs are gone from its new
+        // content (changed hash → normal reindex, not forced)
+        let edited = b"From: a@x\r\nSubject: project update\r\n\r\n\
+            Completely rewritten parent body with fresh unique wording.\r\n";
+        assert_eq!(
+            p.ingest_virtual(&src, "imap://INBOX/p1.eml", edited)
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        // propagation: carrier queued, ownership row released, ref dangling
+        let pending = p.engine.meta.dedup_queue_pending(10).await.unwrap();
+        assert_eq!(pending, vec![reply_id.to_string()]);
+        let audit = p.engine.meta.dedup_audit().await.unwrap();
+        assert!(audit.dangling_refs >= 1, "carrier ref must be dangling");
+
+        // old quoted content is unfindable until the carrier re-embeds:
+        // the reply has no vectors and the edited parent no longer has
+        // the quoted text (dense may still surface the edited parent)
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|h| h.document_id != reply_id),
+            "carrier must not be searchable before re-embedding"
+        );
+
+        // forced carrier re-ingest claims the orphaned hashes
+        assert_eq!(
+            p.ingest_virtual_reindex(&src, "imap://INBOX/r1.eml", DEDUP_QUOTE_ONLY)
+                .await
+                .unwrap(),
+            IngestOutcome::Indexed
+        );
+        let hits = p
+            .engine
+            .search(&ragnarok_core::SearchRequest::new("bravo paragraph"))
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.document_id == reply_id),
+            "healed carrier must surface for its content"
+        );
+        let audit = p.engine.meta.dedup_audit().await.unwrap();
+        assert_eq!(audit.dangling_refs, 0, "carrier re-claimed the hashes");
         p.engine
             .meta
             .dedup_queue_ack(&reply_id.to_string())

@@ -40,23 +40,26 @@ pub async fn audit(
         "ownersLive": a.owners_live,
         "ownersMissing": a.owners_missing,
         "refs": a.refs,
+        "danglingRefs": a.dangling_refs,
         "queued": a.queued,
     })))
 }
 
 /// `POST /api/v1/admin/dedup/heal` — maintenance pass: enqueue
-/// re-ingests for orphaned hashes with live carriers, drop registry
-/// rows whose content is genuinely gone, drop queue rows pointing at
-/// deleted carriers. Returns the repair counts.
+/// re-ingests for orphaned hashes and dangling refs with live
+/// carriers, drop registry rows whose content is genuinely gone, drop
+/// queue/ref rows pointing at deleted carriers. Returns the repair
+/// counts.
 pub async fn heal(
     State(st): State<Arc<AppState>>,
     _a: AdminAuth,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (enqueued, dropped_orphans, dropped_queue) = st.engine.meta.dedup_heal().await?;
+    let o = st.engine.meta.dedup_heal_outcome().await?;
     Ok(Json(json!({
-        "enqueued": enqueued,
-        "droppedOrphanRows": dropped_orphans,
-        "droppedQueueRows": dropped_queue,
+        "enqueued": o.enqueued,
+        "droppedOrphanRows": o.dropped_orphan_rows,
+        "droppedQueueRows": o.dropped_queue_rows,
+        "droppedDanglingRefs": o.dropped_dangling_refs,
     })))
 }
 

@@ -12,12 +12,16 @@ use rand::Rng;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum QuoteStyle {
     /// Classic `>`-prefixed quoting, depth accumulates per nesting.
     Gt,
-    /// Interleaved: own answer paragraphs between quoted blocks.
+    /// Interleaved bare quotes (no markers): the documented
+    /// undetectable inline limitation.
     Inline,
+    /// Interleaved `>`-marked quotes (#67): detectable inline-reply
+    /// traffic so R3.5 pairing / dedup are exercised at corpus scale.
+    InlineMarker,
     /// Outlook-style: attribution line, no `>` prefixes.
     Outlook,
 }
@@ -129,7 +133,10 @@ pub fn render_body(body: &[BodyPara], style: QuoteStyle, attribution: Option<&st
         if !first {
             // quote→quote separators carry the `>` marker on the blank
             // line, like real clients emit
-            if p.is_quote() && prev_quote && style == QuoteStyle::Gt {
+            if p.is_quote()
+                && prev_quote
+                && matches!(style, QuoteStyle::Gt | QuoteStyle::InlineMarker)
+            {
                 out.push_str("\r\n");
                 out.push_str(&">".repeat(p.depth.max(1) as usize));
                 out.push_str("\r\n");
@@ -146,8 +153,8 @@ pub fn render_body(body: &[BodyPara], style: QuoteStyle, attribution: Option<&st
                 attr_pending = false;
             }
             match style {
-                QuoteStyle::Gt => {
-                    let prefix = ">".repeat(p.depth as usize) + " ";
+                QuoteStyle::Gt | QuoteStyle::InlineMarker => {
+                    let prefix = ">".repeat(p.depth.max(1) as usize) + " ";
                     for (i, line) in p.text.lines().enumerate() {
                         if i > 0 {
                             out.push_str("\r\n");
@@ -157,7 +164,7 @@ pub fn render_body(body: &[BodyPara], style: QuoteStyle, attribution: Option<&st
                     }
                 }
                 _ => {
-                    // inline + outlook render quoted text bare
+                    // bare inline + outlook render quoted text unprefixed
                     out.push_str(&p.text);
                 }
             }
@@ -175,7 +182,7 @@ pub fn render_html_twin(body: &[BodyPara], style: QuoteStyle) -> String {
     let mut out = String::from("<!DOCTYPE html>\r\n<html><body>\r\n");
     for p in body {
         let esc = html_escape(&p.text);
-        if p.is_quote() && style == QuoteStyle::Gt {
+        if p.is_quote() && matches!(style, QuoteStyle::Gt | QuoteStyle::InlineMarker) {
             out.push_str("<blockquote>");
         }
         for line in esc.lines() {
@@ -183,7 +190,7 @@ pub fn render_html_twin(body: &[BodyPara], style: QuoteStyle) -> String {
             out.push_str(line);
             out.push_str("</p>\r\n");
         }
-        if p.is_quote() && style == QuoteStyle::Gt {
+        if p.is_quote() && matches!(style, QuoteStyle::Gt | QuoteStyle::InlineMarker) {
             out.push_str("</blockquote>\r\n");
         }
     }
@@ -381,7 +388,7 @@ pub fn quote_all(parent_idx: usize, parent_body: &[BodyPara], style: QuoteStyle)
             };
             let depth = match style {
                 QuoteStyle::Gt => p.depth + 1,
-                QuoteStyle::Inline => 1,
+                QuoteStyle::Inline | QuoteStyle::InlineMarker => 1,
                 QuoteStyle::Outlook => 0,
             };
             BodyPara::quote(&p.text, &p.entities, depth, parent_idx, pi, origin)
@@ -389,11 +396,13 @@ pub fn quote_all(parent_idx: usize, parent_body: &[BodyPara], style: QuoteStyle)
         .collect()
 }
 
-/// Quote a subset of parent paragraphs (inline style).
+/// Quote a subset of parent paragraphs (inline style). `depth` is 0
+/// for bare inline quotes and 1 for marker-based inline replies (#67).
 pub fn quote_some(
     rng: &mut impl Rng,
     parent_idx: usize,
     parent_body: &[BodyPara],
+    depth: u32,
 ) -> Vec<(usize, BodyPara)> {
     let mut idxs: Vec<usize> = (0..parent_body.len()).collect();
     for i in (1..idxs.len()).rev() {
@@ -413,7 +422,7 @@ pub fn quote_some(
             };
             (
                 pi,
-                BodyPara::quote(&p.text, &p.entities, 0, parent_idx, pi, origin),
+                BodyPara::quote(&p.text, &p.entities, depth, parent_idx, pi, origin),
             )
         })
         .collect()

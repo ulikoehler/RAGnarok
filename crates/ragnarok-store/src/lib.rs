@@ -21,7 +21,6 @@ pub mod pgbackup;
 pub mod pgmeta;
 pub mod pgmigrate;
 pub mod scope;
-pub mod spike;
 pub mod staleness;
 pub mod vector;
 
@@ -36,12 +35,11 @@ pub use pgbackup::RestoreReport;
 pub use pgmeta::MetadataDb as MetadataStore;
 pub use pgmeta::{MetadataDb, PgMultivecDocType, PgMultivecStats, PgStorageStats, TableSize};
 pub use scope::{resolve_permitted, user_permitted};
-pub use spike::{SpikeFlavor, SpikeLexical};
 pub use staleness::{
     DedupProbe, StaleDimension, StaleDoc, StalenessProbe, StalenessReport, DEDUP_SCHEME_META_KEY,
     MV_FP_META_KEY,
 };
 pub use vector::{
-    maxsim, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted, CollectionStats, ScoredPoint,
-    VectorEngine,
+    drop_collection, maxsim, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted,
+    CollectionStats, ScoredPoint, VectorEngine,
 };

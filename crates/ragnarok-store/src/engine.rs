@@ -1,5 +1,4 @@
 use crate::bm25;
-use crate::spike::{SpikeFlavor, SpikeLexical};
 use crate::staleness::{StalenessProbe, StalenessReport};
 use crate::vector::{
     reciprocal_rank_fusion_weighted, Bm25Query, ChunkVector, ScoredPoint, VectorEngine,
@@ -7,7 +6,7 @@ use crate::vector::{
 use crate::MetadataStore;
 use qdrant_client::qdrant::Filter;
 use ragnarok_core::config::{
-    Bm25Flavor, MultivecConfig, QdrantConfig, RetrievalConfig, MULTIVEC_FP_KEY,
+    Bm25Flavor, EmailDedupConfig, MultivecConfig, QdrantConfig, RetrievalConfig, MULTIVEC_FP_KEY,
 };
 use ragnarok_core::scope::Permitted;
 use ragnarok_core::{
@@ -44,11 +43,6 @@ pub struct SearchEngine {
     /// Cross-encoder rerank stage — absent on hashing builds unless one
     /// is attached explicitly (`with_reranker`).
     reranker: Option<Arc<dyn ragnarok_inference::Reranker>>,
-    /// R1.1 spike: optional BM25-flavor lexical channel writing to a
-    /// companion qdrant collection. `None` unless `RAGNAROK_SPIKE_BM25`
-    /// selects a flavor — then the lexical channel reads from the spike
-    /// instead of the production `bm25` sparse vector.
-    spike: Option<SpikeLexical>,
     /// Retrieval-channel configuration (`[retrieval]`, R1.4): fusion
     /// mode, RRF constant, per-channel weights and the candidate
     /// overfetch factor. Request fields override per query.
@@ -59,6 +53,9 @@ pub struct SearchEngine {
     multivec: MultivecConfig,
     /// `[email_dedup] enabled` — feeds the R4.1 staleness probe.
     dedup_enabled: bool,
+    /// Full `[email_dedup]` index-policy fingerprint (#66) — the live
+    /// policy compared against per-doc `metadata["dedup.fp"]`.
+    dedup_fp: String,
     /// R2.6: last multivec index-policy fingerprint verified/written
     /// to `runtime_settings` — `None` until the first indexed document
     /// checks it, so each boot costs at most one settings read.
@@ -131,10 +128,14 @@ impl SearchEngine {
             meta,
             embedder,
             reranker: None,
-            spike: None,
             retrieval: RetrievalConfig::default(),
             multivec: MultivecConfig::default(),
             dedup_enabled: false,
+            dedup_fp: EmailDedupConfig {
+                enabled: false,
+                ..Default::default()
+            }
+            .index_fingerprint(),
             multivec_fp: std::sync::Mutex::new(None),
         }
     }
@@ -175,8 +176,17 @@ impl SearchEngine {
             dedup: Some(crate::staleness::DedupProbe {
                 enabled: self.dedup_enabled,
                 scheme: ragnarok_core::config::EMAIL_DEDUP_SCHEME.to_owned(),
+                fingerprint: self.dedup_fp.clone(),
             }),
         })
+    }
+
+    /// Set the live `[email_dedup]` policy used by the staleness probe
+    /// (#66). Call before sharing the engine; `open` only receives the
+    /// enabled flag and fills the fingerprint from defaults.
+    pub fn set_dedup_policy(&mut self, cfg: &EmailDedupConfig) {
+        self.dedup_enabled = cfg.enabled;
+        self.dedup_fp = cfg.index_fingerprint();
     }
 
     /// R4.1: corpus-wide staleness report — shared by the admin
@@ -229,8 +239,9 @@ impl SearchEngine {
                 return Err(ragnarok_core::Error::Internal(format!(
                     "embedding dimension changed: index was built with {stored}d \
                      vectors but the active model produces {dense_dim}d — switch \
-                     the model back or reindex (stop the daemon, drop the qdrant \
-                     collection, reindex)"
+                     the model back, or stop the daemon and run \
+                     `ragnarok reset-index-locks --yes` (clears the vector_dim \
+                     lock and drops the qdrant collection), then start and reindex"
                 )));
             }
             Ok(None) => {
@@ -252,8 +263,10 @@ impl SearchEngine {
                 return Err(ragnarok_core::Error::Internal(format!(
                     "bm25 flavor changed: index was built with \"{stored}\" but the \
                      active config selects \"{flavor_name}\" — switch the flavor \
-                     back or reindex (reindex all documents so every chunk \
-                     carries the new lexical representation)"
+                     back, or stop the daemon and run \
+                     `ragnarok reset-index-locks --yes` (clears the \
+                     bm25_flavor_active lock and drops the qdrant collection), \
+                     then start and reindex all documents"
                 )));
             }
             Ok(None) => {
@@ -261,10 +274,11 @@ impl SearchEngine {
             }
             _ => {}
         }
-        let vectors = VectorEngine::open(
+        let vectors = VectorEngine::open_with_token_dim(
             &qdrant.resolved_url(),
             &qdrant.resolved_collection(),
             dense_dim,
+            embedder.token_dim(),
             &retrieval.bm25,
             &multivec,
         )
@@ -279,16 +293,11 @@ impl SearchEngine {
         engine.retrieval = retrieval;
         engine.multivec = multivec;
         engine.dedup_enabled = dedup_enabled;
-        if let Some(flavor) = SpikeFlavor::from_env() {
-            engine.spike = Some(
-                SpikeLexical::open(
-                    &qdrant.resolved_url(),
-                    &qdrant.resolved_collection(),
-                    flavor,
-                )
-                .await?,
-            );
+        engine.dedup_fp = EmailDedupConfig {
+            enabled: dedup_enabled,
+            ..Default::default()
         }
+        .index_fingerprint();
         Ok(Arc::new(engine))
     }
 
@@ -402,19 +411,27 @@ impl SearchEngine {
             if page.is_empty() {
                 break;
             }
-            let items: Vec<(ChunkId, Vec<(u32, f32)>)> = page
-                .iter()
-                .map(|(id, text)| {
-                    let toks = bm25::tokenize(text);
-                    (*id, bm25::doc_vector(&toks, &self.retrieval.bm25, &stats))
-                })
-                .collect();
-            self.vectors.update_bm25_vectors(&items).await?;
-            state.last_chunk_id = items
+            // #62: tokenize the persisted LEXICAL text (dedup-masked
+            // embed source), never display text. Fully-deduped chunks
+            // carry an empty lexical representation and no qdrant
+            // point — skip their vector write, but still advance the
+            // cursor/counter so pagination and resume progress move on.
+            let mut items: Vec<(ChunkId, Vec<(u32, f32)>)> = Vec::with_capacity(page.len());
+            for (id, text) in &page {
+                let toks = bm25::tokenize(text);
+                if toks.is_empty() {
+                    continue;
+                }
+                items.push((*id, bm25::doc_vector(&toks, &self.retrieval.bm25, &stats)));
+            }
+            if !items.is_empty() {
+                self.vectors.update_bm25_vectors(&items).await?;
+            }
+            state.last_chunk_id = page
                 .last()
                 .map(|(id, _)| id.to_string())
                 .unwrap_or_default();
-            state.chunks_processed += items.len() as u64;
+            state.chunks_processed += page.len() as u64;
             state.duration_ms = started.elapsed().as_millis() as u64;
             self.bm25_refresh_checkpoint(&state).await;
             progress(state.chunks_processed, total);
@@ -495,9 +512,6 @@ impl SearchEngine {
         let stale_ids: Vec<ChunkId> = old_ids.difference(&new_ids).copied().collect();
         if !stale_ids.is_empty() {
             vectors.remove_many(&stale_ids).await?;
-            if let Some(spike) = &self.spike {
-                spike.remove_many(&stale_ids).await?;
-            }
         }
         // R3.3: chunks whose embed_source is None (fully deduplicated
         // email paragraphs) keep their stored text but get NO vector
@@ -509,9 +523,6 @@ impl SearchEngine {
             .collect();
         if !deduped_ids.is_empty() {
             vectors.remove_many(&deduped_ids).await?;
-            if let Some(spike) = &self.spike {
-                spike.remove_many(&deduped_ids).await?;
-            }
         }
         // BM25 lexical vectors (R1.2/R1.3), selected by flavor:
         // * `sparse` — tokenise once, snapshot corpus stats for the term
@@ -563,13 +574,6 @@ impl SearchEngine {
             })
             .collect();
         vectors.upsert_chunks(&items).await?;
-        if let Some(spike) = &self.spike {
-            let sitems: Vec<(ChunkId, &str, &str)> = chunks
-                .iter()
-                .filter_map(|c| c.embed_source().map(|s| (c.id, doc_id.as_str(), s)))
-                .collect();
-            spike.upsert(&sitems).await?;
-        }
         meta.upsert_document(&record).await?;
         // R2.6: persist per-chunk multivec row counts alongside the
         // chunk rows (same transaction) for the storage-report
@@ -657,16 +661,10 @@ impl SearchEngine {
         for oid in orphans {
             if let Ok(cids) = self.meta.delete_document(oid).await {
                 let _ = self.vectors.remove_many(&cids).await;
-                if let Some(spike) = &self.spike {
-                    let _ = spike.remove_many(&cids).await;
-                }
             }
         }
         let chunk_ids = self.meta.delete_document(id).await?;
         self.vectors.remove_many(&chunk_ids).await?;
-        if let Some(spike) = &self.spike {
-            spike.remove_many(&chunk_ids).await?;
-        }
         Ok(true)
     }
 
@@ -689,26 +687,14 @@ impl SearchEngine {
     ) -> Result<Vec<SearchHit>> {
         // lexical mode: pure BM25 keyword search — no embedder call at all.
         if req.mode.as_deref() == Some("lexical") {
-            let cands: Vec<ScoredPoint> = match &self.spike {
-                Some(spike) => {
-                    spike
-                        .search(
-                            &req.query,
-                            req.limit.max(16),
-                            VectorEngine::scope_filter(perm),
-                        )
-                        .await?
-                }
-                None => {
-                    self.vectors
-                        .bm25_search(
-                            self.bm25_query(&req.query),
-                            req.limit.max(16),
-                            VectorEngine::scope_filter(perm),
-                        )
-                        .await?
-                }
-            };
+            let cands: Vec<ScoredPoint> = self
+                .vectors
+                .bm25_search(
+                    self.bm25_query(&req.query),
+                    req.limit.max(16),
+                    VectorEngine::scope_filter(perm),
+                )
+                .await?;
             let mut hits = Vec::new();
             for (rank, cand) in cands.into_iter().enumerate() {
                 let cid = cand.id;
@@ -790,22 +776,18 @@ impl SearchEngine {
                 .await;
             Some((t.elapsed(), r))
         };
-        // BM25 keyword channel — reads the R1.1 spike collection when
-        // `RAGNAROK_SPIKE_BM25` is set, else the production `bm25`
-        // vector/fulltext index (R1.2/R1.3).
+        // BM25 keyword channel — production `bm25` vector/fulltext
+        // index (R1.2/R1.3). The R1.1 spike redirection env var was
+        // removed (#70); the prototype lives under `spikes/` only.
         let bm25_fut = async {
             if params.bm25_w <= 0.0 || params.fts_k == 0 {
                 return None;
             }
             let t = std::time::Instant::now();
-            let r = match &self.spike {
-                Some(spike) => spike.search(&req.query, params.fts_k, filter.clone()).await,
-                None => {
-                    self.vectors
-                        .bm25_search(self.bm25_query(&req.query), params.fts_k, filter.clone())
-                        .await
-                }
-            };
+            let r = self
+                .vectors
+                .bm25_search(self.bm25_query(&req.query), params.fts_k, filter.clone())
+                .await;
             Some((t.elapsed(), r))
         };
         let (dense_res, bm25_res) = tokio::join!(dense_fut, bm25_fut);
@@ -1694,9 +1676,8 @@ mod lexical_tests {
     use super::tests::*;
     use ragnarok_core::SearchRequest;
 
-    /// mode=lexical skips the embedder entirely and reads the postgres
-    /// tsvector channel (R1 flavor-4; the R1.1 spike env can redirect it
-    /// to a qdrant companion collection, but tests run without it).
+    /// mode=lexical skips the embedder entirely and reads the BM25
+    /// channel directly (R1.2/R1.3 production path).
     #[tokio::test]
     async fn lexical_mode_matches_keywords() {
         let (_t, _pg, _col, e) = engine().await;
@@ -2078,6 +2059,7 @@ mod fusion_channel_tests {
 mod bm25_refresh_tests {
     use super::tests::*;
     use super::*;
+    use ragnarok_core::{document_id, DocType, SourceId};
     use tokio_util::sync::CancellationToken;
 
     fn sparse_retrieval() -> RetrievalConfig {
@@ -2291,6 +2273,166 @@ mod bm25_refresh_tests {
         let st: Bm25RefreshState = serde_json::from_str(&raw).unwrap();
         assert_eq!(st.status, "done");
         assert_eq!(st.chunks_processed, 4);
+    }
+
+    /// Index a document whose chunks carry byte-length-aligned masked
+    /// embed_text (`Some`), mirroring the R3 dedup output.
+    async fn index_masked_chunks(
+        e: &SearchEngine,
+        path: &str,
+        specs: &[(&str, &str)],
+    ) -> (DocumentId, Vec<ChunkId>) {
+        let src = SourceId::from("s1");
+        let doc = document_id(&src, path);
+        let chunks: Vec<Chunk> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (text, masked))| {
+                assert_eq!(text.len(), masked.len());
+                Chunk {
+                    id: ragnarok_core::chunk_id(doc, i as u32),
+                    document_id: doc,
+                    chunk_index: i as u32,
+                    page: 0,
+                    bbox: None,
+                    line_range: None,
+                    text: (*text).into(),
+                    token_count: text.split_whitespace().count(),
+                    embed_text: Some((*masked).into()),
+                }
+            })
+            .collect();
+        let rec = DocumentRecord {
+            id: doc,
+            source_id: src,
+            path: path.into(),
+            hash: "h".into(),
+            doc_type: DocType::Email,
+            size: 100,
+            modified: None,
+            indexed_at: chrono::Utc::now(),
+            chunk_count: chunks.len() as u32,
+            metadata: Default::default(),
+        };
+        let texts: Vec<String> = chunks
+            .iter()
+            .map(|c| c.embed_source().unwrap_or_default().to_string())
+            .collect();
+        let triples = e.embedder.embed_batch(&texts).await.unwrap();
+        e.index_document(&rec, &chunks, &triples, None)
+            .await
+            .unwrap();
+        (doc, chunks.iter().map(|c| c.id).collect())
+    }
+
+    /// #62: refresh tokenizes persisted `lex_text` (masked input) —
+    /// deduped quote terms never reappear in sparse vectors, and a
+    /// fully-deduped chunk (no qdrant point) does not fail the pass.
+    #[tokio::test]
+    async fn refresh_uses_masked_lex_text_and_skips_fully_deduped() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        let partial_text = "newterm maskedquote";
+        let partial_masked = format!("newterm {}", " ".repeat("maskedquote".len()));
+        let full_text = "fully quoted words";
+        let full_masked = " ".repeat(full_text.len());
+        let (_doc, ids) = index_masked_chunks(
+            &e,
+            "/reply.eml",
+            &[(partial_text, &partial_masked), (full_text, &full_masked)],
+        )
+        .await;
+        let (partial_id, full_id) = (ids[0], ids[1]);
+
+        // only the partial chunk has a point; its vector uses masked terms
+        let vecs = e
+            .vectors
+            .bm25_vectors(&[partial_id, full_id])
+            .await
+            .unwrap();
+        assert_eq!(vecs.len(), 1, "fully-deduped chunk has no point");
+        assert_eq!(vecs[0].0, partial_id);
+        let has = |id: ChunkId, term: &str| -> bool {
+            vecs.iter()
+                .any(|(cid, v)| *cid == id && v.iter().any(|(i, _)| *i == bm25::term_index(term)))
+        };
+        assert!(has(partial_id, "newterm"));
+        assert!(!has(partial_id, "maskedquote"), "quote term leaked");
+
+        // corrupt the stored vector, then refresh
+        let bogus = vec![(bm25::term_index("newterm"), 999.0f32)];
+        e.vectors
+            .update_bm25_vectors(&[(partial_id, bogus)])
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert!(outcome.applicable);
+        assert_eq!(outcome.chunks_processed, 2, "both rows advanced");
+        assert_eq!(outcome.total_chunks, 2);
+
+        let vecs = e
+            .vectors
+            .bm25_vectors(&[partial_id, full_id])
+            .await
+            .unwrap();
+        assert_eq!(vecs.len(), 1);
+        let pairs = &vecs[0].1;
+        let weight = |term: &str| -> Option<f32> {
+            let idx = bm25::term_index(term);
+            pairs.iter().find(|(i, _)| *i == idx).map(|(_, w)| *w)
+        };
+        assert!(
+            weight("newterm").is_some_and(|w| w > 0.0 && w < 100.0),
+            "refresh rewrote the partial chunk"
+        );
+        assert!(
+            weight("maskedquote").is_none(),
+            "refresh reintroduced deduped quote terms"
+        );
+        // stats describe masked lexical input only
+        let stats = e
+            .meta
+            .bm25_stats(&["newterm".into(), "maskedquote".into(), "fully".into()])
+            .await
+            .unwrap();
+        assert_eq!(stats.df["newterm"], 1);
+        assert_eq!(stats.df.get("maskedquote").copied().unwrap_or(0), 0);
+        assert_eq!(stats.df.get("fully").copied().unwrap_or(0), 0);
+    }
+
+    /// #62: a point deleted concurrently (present in postgres, gone
+    /// from qdrant) must not abort the refresh batch — surviving
+    /// points still get updated.
+    #[tokio::test]
+    async fn refresh_tolerates_point_deleted_mid_pass() {
+        let (_t, _pg, _col, e) = engine_with(sparse_retrieval()).await;
+        let a = index(&e, "/a.txt", "zebra alpha keepme").await;
+        let b = index(&e, "/b.txt", "zebra beta deletedpoint").await;
+        let ida = ragnarok_core::chunk_id(a, 0);
+        let idb = ragnarok_core::chunk_id(b, 0);
+        // corrupt a so we can prove the refresh updated it
+        let bogus = vec![(bm25::term_index("zebra"), 999.0f32)];
+        e.vectors
+            .update_bm25_vectors(&[(ida, bogus)])
+            .await
+            .unwrap();
+        // simulate concurrent deletion of b's qdrant point (pg row stays)
+        e.vectors.remove_many(&[idb]).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let outcome = e.bm25_refresh(10, &cancel, &|_, _| {}).await.unwrap();
+        assert_eq!(outcome.chunks_processed, 2);
+        let vecs = e.vectors.bm25_vectors(&[ida, idb]).await.unwrap();
+        assert_eq!(vecs.len(), 1, "missing point skipped, not fatal");
+        assert_eq!(vecs[0].0, ida);
+        let zebra = bm25::term_index("zebra");
+        let w = vecs[0]
+            .1
+            .iter()
+            .find(|(i, _)| *i == zebra)
+            .map(|(_, w)| *w)
+            .expect("zebra weight");
+        assert!(w > 0.0 && w < 100.0, "surviving point was rewritten");
     }
 
     /// Ingestion running concurrently with a refresh must not corrupt
@@ -3100,6 +3242,71 @@ mod staleness_tests {
         let r = e.staleness_report().await.unwrap();
         assert_eq!(r.stale_by_dedup, 0);
         assert_eq!(r.stale_docs, 0);
+    }
+
+    /// #66: live dedup policy changes (enable→disable, disable→enable,
+    /// inline-context / gate knob changes) flag documents stamped
+    /// under the old fingerprint; matching policy clears the flag.
+    #[tokio::test]
+    async fn dedup_policy_drift_flags_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pg = ragnarok_testsupport::postgres()
+            .await
+            .database("engine_stale_dedup_fp")
+            .await
+            .unwrap();
+        let q = ragnarok_testsupport::qdrant().await;
+        let col = q.reserve("engine_stale_dedup_fp");
+        let meta = Arc::new(MetadataStore::connect(pg.url(), 4).await.unwrap());
+        let mut e = SearchEngine::open(
+            dir.path(),
+            meta,
+            Arc::new(HashingEmbedder::default()),
+            1024,
+            &qdrant_config(&col),
+            Default::default(),
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let default_cfg = EmailDedupConfig::default();
+        Arc::get_mut(&mut e).unwrap().set_dedup_policy(&default_cfg);
+
+        let eml = index(&e, "/m.eml", "email body text").await;
+        let client = pg.connect().await.unwrap();
+        let fp = default_cfg.index_fingerprint();
+        client
+            .execute(
+                "UPDATE documents SET doc_type='email',
+                 metadata = metadata || jsonb_build_object('dedup.fp', $2::text, 'dedup.scheme', 'dedup_v1')
+                 WHERE id=$1",
+                &[&eml.to_string(), &fp],
+            )
+            .await
+            .unwrap();
+        let r = e.staleness_report().await.unwrap();
+        assert_eq!(r.stale_by_dedup, 0, "matching policy is fresh");
+
+        // enable → disable
+        let disabled = EmailDedupConfig {
+            enabled: false,
+            ..default_cfg.clone()
+        };
+        Arc::get_mut(&mut e).unwrap().set_dedup_policy(&disabled);
+        assert_eq!(e.staleness_report().await.unwrap().stale_by_dedup, 1);
+
+        // inline-context knob change
+        let tuned = EmailDedupConfig {
+            inline_context_max_chars: 120,
+            ..default_cfg.clone()
+        };
+        Arc::get_mut(&mut e).unwrap().set_dedup_policy(&tuned);
+        assert_eq!(e.staleness_report().await.unwrap().stale_by_dedup, 1);
+
+        // back to matching policy → clean
+        Arc::get_mut(&mut e).unwrap().set_dedup_policy(&default_cfg);
+        assert_eq!(e.staleness_report().await.unwrap().stale_by_dedup, 0);
     }
 
     /// Reopening under a different `[multivec]` policy makes every

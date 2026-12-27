@@ -57,6 +57,7 @@ ADMIN_PW = "drill-admin-password"
 PG_URL = f"postgres://ragnarok:ragnarok-dev@127.0.0.1:{PG_PORT}/ragnarok"
 QDRANT_URL = f"http://127.0.0.1:{QDRANT_GRPC}"
 MARKER = "ZXQDRILL987-MARKER"
+MBOX_MARKER = "ZXQDRILLMBOX987-MARKER"
 
 RESULTS: dict = {"checks": [], "timings": {}, "errors": []}
 PROCS: list[subprocess.Popen] = []
@@ -295,6 +296,24 @@ def phase_corpus(work: Path, profile: str) -> Path:
     marker.write_text(
         f"# Drill marker\n\nThis document exists only for the fresh-install "
         f"drill. Unique token: {MARKER}.\n")
+    # #67: a multi-message .mbox fixture exercises per-message splitting
+    # ({file}#msg:{n} children) through the real filesystem source path.
+    mbox = corpus / "docs" / "ZZ-DRILL-MBOX.mbox"
+    mbox.write_text(
+        "From drill-a@example.com Mon Jan  1 00:00:00 2024\r\n"
+        "From: Drill Alice <drill-a@example.com>\r\n"
+        "To: Drill Bob <drill-b@example.com>\r\n"
+        "Subject: Drill mbox message one\r\n"
+        "Message-ID: <drill-mbox-1@example.com>\r\n"
+        "Date: Mon, 1 Jan 2024 00:00:00 +0000\r\n\r\n"
+        f"First mbox message with unique token {MBOX_MARKER}.\r\n\r\n"
+        "From drill-b@example.com Mon Jan  1 00:01:00 2024\r\n"
+        "From: Drill Bob <drill-b@example.com>\r\n"
+        "To: Drill Alice <drill-a@example.com>\r\n"
+        "Subject: Drill mbox message two\r\n"
+        "Message-ID: <drill-mbox-2@example.com>\r\n"
+        "Date: Mon, 1 Jan 2024 00:01:00 +0000\r\n\r\n"
+        "Second mbox message with unrelated text.\r\n")
     return corpus
 
 
@@ -506,6 +525,21 @@ def phase_battery(token: str, fx: dict) -> None:
     st, v = api("GET", "/api/v1/documents?limit=1", token)
     total = v.get("total") if isinstance(v, dict) else None
     check("document inventory", st == 200 and (total or 0) > 0, f"total={total}")
+
+    # #67: .mbox fixture split into per-message child documents
+    st, v = api("POST", "/api/v1/search", token, {"query": MBOX_MARKER, "limit": 8})
+    mbox_hits = [h for h in v if isinstance(h, dict)] if isinstance(v, list) else []
+    check("mbox message child searchable",
+          any(".mbox#msg:" in str(h.get("path", "")) for h in mbox_hits),
+          f"hits={[h.get('path') for h in mbox_hits][:4]}")
+    st, v = api("GET", "/api/v1/documents?q=ZZ-DRILL-MBOX&limit=10", token)
+    items = v.get("items", []) if isinstance(v, dict) else []
+    paths = [str(d.get("path", "")) for d in items]
+    check("mbox manifest + children ingested",
+          any(p.endswith(".mbox") for p in paths)
+          and any(".mbox#msg:1" in p for p in paths)
+          and any(".mbox#msg:2" in p for p in paths),
+          f"paths={paths}")
     st, v = api("GET", "/api/v1/sources", token)
     ns = len(v) if isinstance(v, list) else (len(v.get("sources", [])) if isinstance(v, dict) else 0)
     check("sources listed", st == 200 and ns >= 3, f"{ns} sources")

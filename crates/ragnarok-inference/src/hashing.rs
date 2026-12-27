@@ -154,7 +154,8 @@ impl HashingEmbedder {
         // (position salted). Structurally correct but semantically
         // meaningless — plumbing tests only; quality paths never run on
         // the hashing embedder. Pseudo-norms exercise the attention
-        // selection path deterministically.
+        // selection path deterministically. Synthetic rows stay 128d
+        // (`COLBERT_DIM`) — ONNX rows are native-dim (#60).
         let rows = if rows_on {
             let cands: Vec<(Vec<f32>, f32)> = tokens
                 .iter()

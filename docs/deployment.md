@@ -154,7 +154,12 @@ drift as the corpus grows. The refresh job (R1.7) rewrites only the
 `bm25` named sparse vector on every point — dense vectors and payloads
 are untouched, no inference runs. It is keyset-paginated over `chunks`,
 checkpoints to `runtime_settings` after every batch, and resumes an
-interrupted run from its cursor on the next trigger.
+interrupted run from its cursor on the next trigger. Since schema v6
+(#62) BM25 stats and refresh tokenize the persisted `chunks.lex_text`
+(masked lexical input — empty for fully-deduped chunks, which are
+skipped; points deleted concurrently are skipped instead of failing
+the pass), so deduped quoted text never re-enters lexical vectors or
+corpus statistics.
 
 Admin API (AdminAuth):
 
@@ -286,11 +291,12 @@ falls back to `default`, which itself defaults to `true`.
 **Index-policy drift.** Budget/enablement are embed-time decisions:
 changing them affects only newly indexed chunks until reindex. The
 engine persists a fingerprint of the index-time policy
-(`enabled`, `selection`, `row_budget`, `budget_ratio_percent`,
-`min_rows`, `doc_types` — query-time knobs like `weight` are
-excluded) in `runtime_settings` on first index; every boot compares
-and logs a warning on mismatch. It warns, never refuses — stale
-rows degrade gracefully. `ragnarok storage-report` prints the
+(`token_rows` representation version, `enabled`, `selection`,
+`row_budget`, `budget_ratio_percent`, `min_rows`, `doc_types` —
+query-time knobs like `weight` are excluded) in `runtime_settings` on
+first index and stamps each document's `metadata.mv_fp`; `only_stale`
+reindexes mismatches. It warns, never refuses — stale rows degrade
+gracefully. `ragnarok storage-report` prints the
 rows-per-chunk distribution (avg/p95, per doc type) from
 `chunks.colbert_rows` so operators can see what the policy costs.
 
@@ -300,17 +306,22 @@ rows cannot be produced. Dense+BM25 hybrid retrieval is unaffected
 either way.
 
 With `enabled = true` the store adds a named `colbert` multivector to
-the chunks collection (128d rows, `Dot` distance, `max_sim`
-comparator, turbo4 on-disk, `m=0`/`memory=Cold` per the R2.1 spike)
+the chunks collection (`Dot` distance, `max_sim` comparator, turbo4
+on-disk, `m=0`/`memory=Cold` per the R2.1 spike) at the **embedder's
+native token width** (`Embedder::token_dim`: 1024 for bge-m3 ONNX,
+128 for the synthetic hashing embedder; #60 — no strided resampling)
 and writes the selected rows on every chunk upsert; collections
 created before the flag existed get the vector added at boot
-(idempotent, same pattern as the R1.2 sparse vector). Chunks with no
-rows (whitespace text, remote backend) simply carry no `colbert`
-vector — verified to score zero rather than error in max_sim
-queries. Measured cost at 64 rows/chunk: ~4.5 KB/chunk steady-state
-segment storage (turbo4 ≈ 64 B/row + overhead, within ~11% of the
-R2.1 prediction) and ~1.4 ms/chunk extra on the vector upsert path
-(payload-bound; embedding dominates end-to-end ingest). Query-side MaxSim rescore (R2.5) re-orders the top of the fused
+(idempotent, same pattern as the R1.2 sparse vector). A collection
+whose existing `colbert` width differs from the active embedder
+refuses to open with a `reset-index-locks --yes` + reindex instruction.
+Chunks with no rows (whitespace text, remote backend, disabled doc
+type) simply carry no `colbert` vector — verified to score zero
+rather than error in max_sim queries. Measured cost at 64 rows/chunk:
+~4.5 KB/chunk steady-state segment storage at 128d (turbo4 ≈ 64 B/row
++ overhead); native 1024d rows are ~8× larger before compression —
+measure/validate with `verification/R67-verification-gaps.md` before
+enabling multivec at scale. Query-side MaxSim rescore (R2.5) re-orders the top of the fused
 candidate window: one server-side query on the `colbert` vector
 restricted to the fused ids (`has_id`) plus the scope filter again.
 The final score blends the two top-anchored normalized signals —
@@ -346,20 +357,42 @@ always exact).
 
 | Change | Detection | Required action |
 |---|---|---|
-| `inference.backend` / `inference.model` (embedder identity) | per-doc `metadata.embedder` | `only_stale` reindex. If the dense dim also changed, boot **refuses** (`vector_dim` lock) → drop the qdrant collection and reindex everything |
-| `[retrieval.bm25] flavor` | `bm25_flavor_active` setting | **boot refuses** — points carry only one lexical representation. Revert the flavor, or drop the collection + full reindex |
+| `inference.backend` / `inference.model` (embedder identity) | per-doc `metadata.embedder` | `only_stale` reindex. If the dense dim also changed, boot **refuses** (`vector_dim` lock) → stop the daemon, run `ragnarok reset-index-locks --yes` (clears the lock + drops the qdrant collection), start the daemon, then full reindex |
+| `[retrieval.bm25] flavor` | `bm25_flavor_active` setting | **boot refuses** — points carry only one lexical representation. Revert the flavor, or stop the daemon, run `ragnarok reset-index-locks --yes`, start the daemon, then full reindex |
 | `[retrieval.bm25] k1`, `b`, `language` (sparse) | none per-doc | `POST /api/v1/admin/bm25/refresh` rewrites sparse vectors with current stats — no re-embed needed |
 | `[retrieval.bm25] language` (fulltext) | none | payload text-index analyzer is collection-level → drop collection + full reindex |
 | `[multivec] enabled`, `selection`, `row_budget`, `budget_ratio_percent`, `min_rows`, `doc_types` | per-doc `metadata.mv_fp` fingerprint | `only_stale` reindex |
 | `[multivec] weight`, `rescore_factor`, `rescore_min` | none — query-time only | none |
 | BM25 IDF drift (corpus growth) | not staleness | `POST /api/v1/admin/bm25/refresh` (or `auto_refresh_interval_hours`) |
-| `[email_dedup]` scheme (R3.3) | per-doc `metadata.dedup.scheme` | `only_stale` reindex |
+| `[email_dedup]` index-time knobs — `enabled` (enable→disable or disable→enable), `min_quote_depth`, `max_paragraph_chars`, `inline_context`, `inline_context_max_chars` | per-doc `metadata.dedup.fp` policy fingerprint (legacy docs: `dedup.scheme` + default-policy comparison) | `only_stale` reindex — disabling after masked indexing re-embeds quotes; enabling re-masks eligible quotes; gate/inline-context changes re-chunk/re-embed accordingly |
+| `[email_dedup]` scheme version bump | `dedup.scheme` / `dedup.fp` | full reindex (registry hashes invalidated) |
 | `[crawler]` chunking / preprocessing knobs | **no fingerprint** | full reindex — these change chunk boundaries, which no stamp tracks |
 | qdrant collection / postgres restore | n/a | full reindex after restore |
 
 Boot prints one warn line with the per-dimension counts whenever
 `staleDocs > 0`; it never refuses for staleness (only `vector_dim` and
 `bm25_flavor` mismatches are boot-fatal).
+
+### Recovering from a boot-fatal index lock (`reset-index-locks`)
+
+`vector_dim` and `bm25_flavor_active` live in postgres
+`runtime_settings`, not in qdrant — dropping the qdrant collection
+alone does **not** clear them, so the daemon keeps refusing to boot.
+The executable recovery path is the CLI (stop the daemon first):
+
+```bash
+ragnarok --config /path/to/config.toml reset-index-locks --yes
+# container: docker compose exec ragnarok ragnarok reset-index-locks --yes
+```
+
+It clears both lock settings and drops the configured qdrant
+collection, then prints the next step. Update the config to the new
+model/flavor, start the daemon, and run a full reindex
+(`POST /api/v1/admin/reindex` or the UI) — metadata in postgres is
+untouched by the command. Without `--yes` it prompts for the literal
+word `reset`; `--keep-collection` clears only the postgres locks (the
+collection must then be dropped manually if the dense dimension or
+BM25 flavor changed). The boot-refusal errors name this command too.
 
 ### Email quote dedup (`[email_dedup]`, R3.3)
 
@@ -381,7 +414,26 @@ so a crash can't leave the registry claiming content that isn't
 indexed. On document deletion the doc's owned hashes are released
 (unregistered content is re-indexed by the orphan rule — the safe
 direction); refs other docs hold feed the R3.4 owner-deletion healing
-queue.
+queue. Owner **modification** releases ownership with the same
+propagation (#64: one live carrier enqueued, stale row dropped);
+`GET /api/v1/admin/dedup/audit` counts `danglingRefs` and
+`POST /api/v1/admin/dedup/heal` re-enqueues live carriers for them
+idempotently. The dedup policy fingerprint (`dedup.fp`) covers the
+enable switch, quote gates and inline-context knobs (#66) so those
+changes flag email docs stale for `only_stale` reindex.
+
+**Cross-scope semantics (#69).** Dedup ownership is **global across the
+corpus** — grants and scopes are search-time filters, not dedup
+partitions. If a user's scope includes a reply but not the canonical
+owner document, the quoted paragraph is still masked out of the reply's
+embedding input, so it may be unsearchable within that user's scope
+(the quote remains visible in the reply's stored text, and inline `» `
+excerpts stay searchable). This is a recall edge, not a leak: search
+hits, chunks, streaming and chat tools all enforce scope (out-of-scope
+ids are 404). The full rationale and alternatives are in
+`docs/redesign/spikes/R3-scope-dedup-semantics.md`; disable
+`[email_dedup]` and reindex if that recall tradeoff is unacceptable for
+a deployment.
 
 ```toml
 [email_dedup]

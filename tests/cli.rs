@@ -169,6 +169,244 @@ fn index_then_search_then_sources() {
 }
 
 #[test]
+fn reset_index_locks_recovers_from_boot_fatal_locks() {
+    let data = tempfile::tempdir().unwrap();
+    let docs = tempfile::tempdir().unwrap();
+    fixture_docs(docs.path());
+    let (_pg, pg_url) = pg_db("cli_reset");
+    let cfg = iso_cfg_pg(&data, &pg_url);
+    let collection = collection_name(&data);
+
+    // first index creates the qdrant collection + both runtime locks
+    let out = bin_engine()
+        .args(["--config", &cfg, "index"])
+        .arg(docs.path())
+        .arg("--name")
+        .arg("it-docs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "initial index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // simulate a changed embedding dim + BM25 flavor: the postgres
+    // locks now disagree with the active config / collection
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        m.set_setting("vector_dim", "768").await.unwrap();
+        m.set_setting("bm25_flavor_active", "fulltext")
+            .await
+            .unwrap();
+    });
+
+    // the daemon/CLI refuses to boot, naming the real recovery command
+    let out = bin_engine()
+        .args(["--config", &cfg, "search", "semantic"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "locked engine must refuse to open");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("reset-index-locks"),
+        "boot error must name the recovery command: {err}"
+    );
+
+    // without --yes (stdin closed) the command aborts and changes nothing
+    let out = bin_engine()
+        .args(["--config", &cfg, "reset-index-locks"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "unguarded reset must abort");
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            m.get_setting("vector_dim").await.unwrap().as_deref(),
+            Some("768")
+        );
+    });
+
+    // guarded reset clears both locks and drops the qdrant collection
+    let out = bin_engine()
+        .args(["--config", &cfg, "reset-index-locks", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "reset-index-locks failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cleared vector_dim = 768"), "{stdout}");
+    assert!(
+        stdout.contains("cleared bm25_flavor_active = fulltext"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("dropped qdrant collection '{collection}'")),
+        "{stdout}"
+    );
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        assert_eq!(m.get_setting("vector_dim").await.unwrap(), None);
+        assert_eq!(m.get_setting("bm25_flavor_active").await.unwrap(), None);
+    });
+
+    // recovery completes: the daemon boots again with the fresh
+    // collection/locks, a full reindex rebuilds vectors, search works
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let serve_cfg = data.path().join("serve-config.toml");
+    std::fs::write(
+        &serve_cfg,
+        format!(
+            "data_dir = \"{}\"\n[server]\nbind = \"127.0.0.1:{port}\"\n\
+             [inference]\nbackend = \"hashing\"\n[storage.qdrant]\ncollection = \"{collection}\"\n\
+             [storage.postgres]\nurl = \"{pg_url}\"\n",
+            data.path().display()
+        ),
+    )
+    .unwrap();
+    let mut child = bin_engine()
+        .args(["--config"])
+        .arg(&serve_cfg)
+        .arg("serve")
+        .env("RAGNAROK_ADMIN_PASSWORD", "cli-reset-pw")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let token = loop {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("server did not boot after reset-index-locks");
+        }
+        match ureq::post(format!("{base}/api/v1/auth/login"))
+            .send_json(serde_json::json!({"username": "admin", "password": "cli-reset-pw"}))
+        {
+            Ok(mut r) => {
+                let v: serde_json::Value =
+                    serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+                break v["token"].as_str().unwrap().to_string();
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    let bearer = format!("Bearer {token}");
+    // full reindex (documented recovery step)
+    let resp = ureq::post(format!("{base}/api/v1/admin/reindex"))
+        .header("Authorization", &bearer)
+        .send_json(serde_json::json!({}))
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let _: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let body = get_text_authed(&format!("{base}/api/v1/admin/reindex"), &bearer).unwrap();
+        let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if job["running"] == false && job["done"].as_u64().unwrap_or(0) > 0 {
+            assert_eq!(job["failed"].as_u64().unwrap_or(0), 0, "{job}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reindex never completed: {job}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let resp = ureq::post(format!("{base}/api/v1/search"))
+            .header("Authorization", &bearer)
+            .send_json(serde_json::json!({"query": "semantic search"}))
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let hits: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        if hits.as_array().is_some_and(|a| {
+            a.iter()
+                .any(|h| h["path"].as_str().unwrap_or("").contains("alpha.txt"))
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "search after reset/reindex returned no alpha.txt: {resp}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc_kill(child.id());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+
+    // --keep-collection clears the lock but leaves the collection alone
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        m.set_setting("vector_dim", "999").await.unwrap();
+    });
+    let out = bin_engine()
+        .args([
+            "--config",
+            &cfg,
+            "reset-index-locks",
+            "--yes",
+            "--keep-collection",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "keep-collection reset failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("kept qdrant collection"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        assert_eq!(m.get_setting("vector_dim").await.unwrap(), None);
+        let ve = ragnarok_store::VectorEngine::inspect(&qdrant_url(), &collection)
+            .await
+            .unwrap();
+        assert!(
+            ve.collection_stats().await.unwrap().is_some(),
+            "collection must survive --keep-collection"
+        );
+    });
+}
+
+#[test]
 fn serve_serves_http_and_shuts_down() {
     let data = tempfile::tempdir().unwrap();
     let docs = tempfile::tempdir().unwrap();

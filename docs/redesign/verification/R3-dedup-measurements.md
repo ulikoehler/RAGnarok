@@ -138,8 +138,9 @@ vector bytes/chunk 8,817 → 7,656 (−13.2 %).
 postgres** (~+0.4× amplification) and only mildly vector-positive —
 the dense vector and per-point payload dominate and are unchanged
 (the mask is byte-length-preserving by design). The real wins are
-**embedding compute** (−68.7 % embed tokens measured in
-`dedup_measurement.rs`) and **ColBERT row storage** (−45 % rows when
+**embedding compute** (−68.7 % embed tokens on the whitespace-word
+estimate in `dedup_measurement.rs`; real bge-m3 tokenizer accounting in
+§9 measures −69.2 %) and **ColBERT row storage** (−45 % rows when
 multivec is enabled). Point elimination barely fires (0 fully-deduped
 chunks — new+quoted text share chunks at default sizes). The
 terabytes-for-gigabytes framing does not hold on this corpus; it
@@ -208,3 +209,39 @@ cargo test -p ragnarok-corpusgen --test dedup_audit      # exactness audit
 cargo test -p ragnarok-corpusgen --test dedup_healing   # heal-at-scale
 cargo test -p ragnarok-corpusgen --test dedup_measurement
 ```
+
+## 9. Post-audit re-measurement (#67, 2026-12-27)
+
+The audit follow-up added **marker-based inline-reply traffic** to the
+synthetic corpus (`style = inline_marker`: `>`-prefixed quotes
+interleaved between own answers; bare `inline` stays the documented
+limitation), extended the exactness audit to the **final chunk
+embedding input**, and added real-tokenizer accounting. Re-running on
+the current corpus:
+
+- **Exactness audit** (`dedup_audit.rs`): 1500/1500 docs aligned, 0
+  misaligned; quoted bytes deduped **96.0 %** (was 92.28 % before
+  marker-inline traffic); own bytes masked **0**. Per style: `gt`
+  100 %, `outlook` 100 %, `inline_marker` 100 %, bare `inline` 0 %
+  (documented limitation).
+- **Chunk-level audit** (`dedup_chunk_audit.rs`, #61/#67): 1500 docs →
+  1520 chunks; 5734 own truth fragments checked, **0 lost**; 13026
+  deduped quote fragments checked, **0 leaked** into chunk embed input
+  outside `» ` excerpts; `inline_marker` 113 docs → 77 excerpts (bare
+  inline 133 docs remain undetectable).
+- **Token savings** (`dedup_measurement.rs`, #67): the whitespace-word
+  **estimate** is 271,341 → 78,940 embed tokens (**70.9 % less**);
+  the **real bge-m3 subword tokenizer** (`tokenizer.json` via
+  `SubwordCounter`) measures 427,681 → 131,857 embed tokens
+  (**69.2 % less**), confirming the estimate's direction and showing
+  the real accounting is ~2.4× the word count. The report prints
+  both and labels the estimate as such when no tokenizer is available.
+
+The §3 golden-set A/B numbers predate the marker-inline corpus change.
+The dedup-ON hashing arm on the new corpus scores r@10 **0.0581**,
+nDCG@10 **0.1520**, MRR@10 **0.2842** (recall@5 0.0329, recall@20
+0.0955); it is committed as `eval/baselines/v2-r67-marker-inline.json`
+and is the new CI `CURRENT_BASELINE` (the old `v2-r36-email-dedup.json`
+is kept as the pre-marker-inline historical baseline). Real-ONNX
+bge-m3 measurements of the shipped multivec configuration are in
+`R67-verification-gaps.md`.

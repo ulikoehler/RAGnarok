@@ -20,6 +20,20 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+/// ONNX embedder selection for in-process eval runs (#67 — real-model
+/// quality measurements, e.g. bge-m3 with the shipped multivec config).
+#[derive(Debug, Clone)]
+pub struct OnnxEvalOptions {
+    /// Registry id (`bge-m3`, `bge-m3-int8`, …).
+    pub model_id: String,
+    /// Directory holding the graph + tokenizer.json.
+    pub model_dir: PathBuf,
+    /// ORT execution provider (`auto`/`cpu`/`vulkan`/…).
+    pub provider: String,
+    /// Inference pool worker count (thread split).
+    pub workers: usize,
+}
+
 /// Everything needed for one in-process eval run.
 pub struct InprocessRun {
     /// Corpus root containing `maildir/`, `docs/` and `corpus-truth.json`.
@@ -36,6 +50,9 @@ pub struct InprocessRun {
     /// `[email_dedup]` config for the throwaway pipeline (R3.5 A/B:
     /// `--no-inline-context` disables excerpt attachment).
     pub email_dedup: ragnarok_core::EmailDedupConfig,
+    /// Use a real ONNX model instead of the deterministic hashing
+    /// embedder (None = hashing).
+    pub onnx: Option<OnnxEvalOptions>,
     /// Total query passes. Pass 0 always scores every golden query
     /// (sequential); passes 1..repeat are latency-only timed loops
     /// (R1.6 fusion spike).
@@ -122,8 +139,35 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     // engine — row budgets/enablement are applied at embed time.
     // 512 = production `inference.max_colbert_tokens` default so the
     // candidate pool matches the daemon's hashing path.
-    let embedder: Arc<dyn ragnarok_inference::Embedder> =
-        Arc::new(HashingEmbedder::new(512, opts.multivec.clone()));
+    let (embedder, embedder_label): (Arc<dyn ragnarok_inference::Embedder>, String) =
+        match &opts.onnx {
+            Some(o) => {
+                let spec = ragnarok_inference::model_spec(&o.model_id).ok_or_else(|| {
+                    let known: Vec<&str> = ragnarok_inference::model_registry()
+                        .iter()
+                        .map(|s| s.id)
+                        .collect();
+                    anyhow::anyhow!(
+                        "unknown ONNX model id '{}' — registered: {}",
+                        o.model_id,
+                        known.join(", ")
+                    )
+                })?;
+                let emb = ragnarok_inference::onnx::OnnxEmbedder::load(
+                    &o.model_dir,
+                    spec,
+                    512,
+                    &o.provider,
+                    o.workers.max(1),
+                    opts.multivec.clone(),
+                )?;
+                (emb, format!("onnx:{}", spec.id))
+            }
+            None => (
+                Arc::new(HashingEmbedder::new(512, opts.multivec.clone())),
+                "hashing".to_string(),
+            ),
+        };
     let dense_dim = embedder.dense_dim();
     let data_dir = tempfile::tempdir()?;
     let qcfg = QdrantConfig {
@@ -271,10 +315,10 @@ pub async fn run(opts: InprocessRun) -> Result<RunArtifact> {
     }
     artifact.ingest_ms = Some(ingest_ms);
     artifact.multivec_rows = multivec_rows;
-    if storage_report.is_some() {
+    if storage_report.is_some() || opts.onnx.is_some() {
         artifact.provenance = Some(Provenance {
             commit: None,
-            embedder: Some("hashing".to_string()),
+            embedder: Some(embedder_label),
             storage: storage_report,
             notes: Some(
                 "in-process throwaway backends; storage report captured pre-teardown".into(),

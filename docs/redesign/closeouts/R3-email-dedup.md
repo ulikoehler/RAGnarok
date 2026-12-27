@@ -22,6 +22,11 @@ guidance the design doc assigned to R3.7.
 | C5 | Owner deletion self-heals | **YES — 53/538 owners deleted at scale → queue drained → 0 dangling** (R3.6 §5) |
 | C6 | Storage savings compound with R2 | **PARTIAL — honest numbers in §3 below; maintainer sign-off requested** |
 
+Post-audit re-measurement (#67, marker-inline corpus + chunk-level
+audit): **96.0 %** quoted bytes deduped, 0 false positives, 0 quote
+leaks in final chunk embed input; see
+`verification/R3-dedup-measurements.md` §9.
+
 ## 2. What shipped (per ticket)
 
 - **#28 threading headers** — `Message-ID`/`References`/`In-Reply-To`
@@ -99,7 +104,10 @@ migration path, not a bug.
 
 - **Unprefixed/Outlook-style inline replies** — quotes without `>`
   markers are undetectable; content stays indexed (safe side, costs
-  bytes not recall).
+  bytes not recall). Marker-based inline replies (`>` quotes between
+  answers) are supported and covered at corpus scale since #67
+  (`inline_marker`: 113 docs / 77 excerpts; chunk-level audit 0 leaks /
+  0 own fragments lost).
 - **Near-duplicates intentionally remain** — normalization is
   deliberately conservative (no casefold/stemming): two paragraphs
   differing by a comma are NOT deduped. Asymmetric-cost reasoning:
@@ -107,12 +115,20 @@ migration path, not a bug.
   bytes once. Feature, not bug.
 - **`»` context is annotation, not content** — it never enters the
   dedup registry (hashes are pure), so excerpt cuts can't fragment
-  ownership.
+  ownership. Multiple inline excerpts are inserted in reverse line
+  order so earlier insertions never shift later positions (#63).
 - **`.mbox` attachments** are skipped with a warning (splitting is
   top-level only); `.mbox` files with no `From ` lines index as a
   single message.
 - **Positional `#msg:{n}` identity** — mid-file mbox deletions
   renumber later messages (same tradeoff as `#att:` filenames).
+- **Cross-scope recall edge (#69)** — dedup ownership is global while
+  search visibility is scope-filtered. A user who can see a reply but
+  not its canonical owner may not find the quoted paragraph by
+  searching within the reply (the text stays visible when opened;
+  out-of-scope owners never leak). Decision record:
+  `docs/redesign/spikes/R3-scope-dedup-semantics.md`; regression test:
+  `dedup_cross_scope_overlapping_thread`.
 
 ## 5. UI surface check (ticket step 3)
 

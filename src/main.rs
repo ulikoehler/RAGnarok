@@ -149,6 +149,23 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Clear the boot-fatal index locks (`vector_dim` and
+    /// `bm25_flavor_active` in postgres `runtime_settings`) and drop
+    /// the configured qdrant collection so a changed embedding model /
+    /// dense dimension or BM25 flavor can boot and reindex from
+    /// scratch. DESTRUCTIVE: all vectors are dropped (metadata stays
+    /// in postgres — reindex afterwards). Stop the daemon first.
+    /// Confirmation prompt unless --yes.
+    #[command(alias = "reset-index")]
+    ResetIndexLocks {
+        /// Skip the interactive confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Keep the qdrant collection (clears the postgres locks only —
+        /// drop the collection yourself if dim/flavor changed)
+        #[arg(long)]
+        keep_collection: bool,
+    },
 }
 
 /// `--kind` for `ragnarok digest`: pin the source type instead of the
@@ -208,7 +225,66 @@ async fn main() -> Result<()> {
         Command::Passwd { username, password } => passwd(&username, password, &cfg).await,
         Command::StorageReport { json, out } => storage_report(json, out, &cfg).await,
         Command::RestoreBackup { file, yes } => restore_backup(file, yes, &cfg).await,
+        Command::ResetIndexLocks {
+            yes,
+            keep_collection,
+        } => reset_index_locks(yes, keep_collection, &cfg).await,
     }
+}
+
+/// `ragnarok reset-index-locks` (#65) — the executable recovery path for
+/// the boot-fatal `vector_dim` / `bm25_flavor_active` locks. The locks
+/// live in postgres, not qdrant, so dropping the collection alone left
+/// the daemon refusing to boot before any reindex could run. This
+/// clears both settings and (unless `--keep-collection`) drops the
+/// qdrant collection in one guarded step.
+async fn reset_index_locks(yes: bool, keep_collection: bool, cfg: &RagnarokConfig) -> Result<()> {
+    let qdrant = cfg.storage.qdrant_config();
+    let collection = qdrant.resolved_collection();
+    let what = if keep_collection {
+        format!("clear index locks vector_dim + bm25_flavor_active (keeping qdrant collection '{collection}')")
+    } else {
+        format!("clear index locks vector_dim + bm25_flavor_active and DROP qdrant collection '{collection}' (all vectors)")
+    };
+    anyhow::ensure!(yes || confirm_reset(&what)?, "aborted — nothing changed");
+    let meta = open_metadata(cfg).await?;
+    for key in ["vector_dim", "bm25_flavor_active"] {
+        let prev = meta.get_setting(key).await?;
+        meta.delete_setting(key).await?;
+        match prev {
+            Some(v) => println!("cleared {key} = {v}"),
+            None => println!("{key} was not set"),
+        }
+    }
+    if keep_collection {
+        println!(
+            "kept qdrant collection '{collection}' — drop it manually if the dense \
+             dimension or BM25 flavor changed"
+        );
+    } else {
+        let dropped = ragnarok_store::drop_collection(&qdrant.resolved_url(), &collection).await?;
+        if dropped {
+            println!("dropped qdrant collection '{collection}'");
+        } else {
+            println!("qdrant collection '{collection}' did not exist");
+        }
+    }
+    println!(
+        "done — update the config to the new model/flavor, start the daemon, \
+         then run POST /api/v1/admin/reindex"
+    );
+    Ok(())
+}
+
+/// Interactive gate for destructive index reset — requires typing the
+/// literal word `reset`. Returns Err on anything else (incl. EOF).
+fn confirm_reset(what: &str) -> Result<bool> {
+    use std::io::Write;
+    eprint!("About to {what} — this cannot be undone.\nType 'reset' to continue: ");
+    std::io::stderr().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim() == "reset")
 }
 
 /// `ragnarok restore-backup` — see the subcommand docs. The backup
@@ -669,6 +745,12 @@ async fn bootstrap(cfg: &RagnarokConfig) -> Result<Runtime> {
         cfg.email_dedup.enabled,
     )
     .await?;
+    // #66: the staleness probe needs the FULL dedup policy fingerprint
+    // (enable switch + gates + inline-context knobs), not just the
+    // enabled flag `open` receives
+    Arc::get_mut(&mut engine)
+        .expect("engine not yet shared")
+        .set_dedup_policy(&cfg.email_dedup);
     // storage preflight summary — backend names/versions only, never
     // credentials (the pg URL stays out of every log line)
     let qdrant_cfg = cfg.storage.qdrant_config();

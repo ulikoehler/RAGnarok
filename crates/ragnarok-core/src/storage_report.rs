@@ -123,19 +123,35 @@ pub struct DerivedSection {
     pub amplification_vs_source: Option<f64>,
 }
 
-/// Effective on-disk bytes per stored ColBERT token row (R2.6):
-/// turbo4 128d × 4 bit = 64 B payload + ~8 B per-row bookkeeping.
-/// Calibrated at ~72 B/row against the R2.4 bench (~4.5 KiB/chunk
-/// steady-state at the old fixed 64-row budget).
+/// Effective on-disk bytes per stored ColBERT token row at the legacy
+/// synthetic 128d width (R2.6): turbo4 128d × 4 bit = 64 B payload +
+/// ~8 B per-row bookkeeping. Calibrated at ~72 B/row against the R2.4
+/// bench (~4.5 KiB/chunk steady-state at the old fixed 64-row budget).
 pub const COLBERT_ROW_BYTES: i64 = 72;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
-/// Estimated on-disk bytes for `total_colbert_rows` stored token rows.
+/// Per-row bytes for a token row of `dim` dimensions (#60): turbo4
+/// stores 4 bits per component (`dim / 2` bytes) + ~8 B per-row
+/// bookkeeping. 128d → 72 B, 1024d → 520 B.
+pub fn colbert_row_bytes_for_dim(dim: u64) -> i64 {
+    (dim as i64 / 2) + 8
+}
+
+/// Estimated on-disk bytes for `total_colbert_rows` stored token rows
+/// at the legacy 128d width (kept for callers without collection dim).
 pub fn estimate_colbert_bytes(total_colbert_rows: i64) -> i64 {
     total_colbert_rows.max(0) * COLBERT_ROW_BYTES
+}
+
+/// Dimension-aware token-row estimate (#60): uses the collection's
+/// actual `colbert` width when known (native hidden width for ONNX,
+/// 128 for synthetic hashing), falling back to 128.
+pub fn estimate_colbert_bytes_for_dim(total_colbert_rows: i64, colbert_dim: Option<u64>) -> i64 {
+    let dim = colbert_dim.unwrap_or(128);
+    total_colbert_rows.max(0) * colbert_row_bytes_for_dim(dim)
 }
 
 /// Estimated on-disk bytes for the vector store given the collection
@@ -296,5 +312,15 @@ mod tests {
         let back: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(back["schema"], 1);
         assert_eq!(back["vector"]["collection"], "chunks");
+    }
+
+    #[test]
+    fn colbert_estimate_scales_with_native_token_dim() {
+        assert_eq!(colbert_row_bytes_for_dim(128), 72);
+        assert_eq!(colbert_row_bytes_for_dim(1024), 520);
+        assert_eq!(estimate_colbert_bytes(10), 720);
+        assert_eq!(estimate_colbert_bytes_for_dim(10, Some(1024)), 5200);
+        assert_eq!(estimate_colbert_bytes_for_dim(10, Some(128)), 720);
+        assert_eq!(estimate_colbert_bytes_for_dim(10, None), 720);
     }
 }

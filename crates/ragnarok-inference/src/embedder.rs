@@ -5,7 +5,9 @@ use ragnarok_core::{DocType, EmbeddingOutput, Result};
 ///
 /// Contract for all implementations:
 /// * `dense` is exactly [`Embedder::dense_dim`] elements and L2-normalized.
-/// * every `colbert` row has [`crate::COLBERT_DIM`] elements, L2-normalized.
+/// * every token row has [`Embedder::token_dim`] elements, L2-normalized.
+///   ONNX backends emit NATIVE hidden-dim rows (no strided resampling,
+///   #60); the synthetic hashing backend keeps its 128d pseudo-rows.
 /// * embedding the same text twice yields identical output (deterministic),
 ///   so re-indexed documents stay comparable.
 #[async_trait]
@@ -18,6 +20,21 @@ pub trait Embedder: Send + Sync {
     /// report their own (e5-small → 384, e5-base → 768, …).
     fn dense_dim(&self) -> usize {
         crate::DENSE_DIM
+    }
+
+    /// Width of each late-interaction token row — the qdrant `colbert`
+    /// multivector schema is created with this dimension. ONNX models
+    /// return their native hidden width (`ModelSpec::token_dim`, e.g.
+    /// 1024 for bge-m3); synthetic/hashing rows stay at 128.
+    fn token_dim(&self) -> usize {
+        crate::COLBERT_DIM
+    }
+
+    /// Real model-tokenizer token count for `text` when the backend has
+    /// one (#67 token-savings accounting). `None` for synthetic/remote
+    /// backends — callers must label whitespace-word estimates as such.
+    fn count_tokens(&self, _text: &str) -> Option<usize> {
+        None
     }
 
     /// Embed a single document/chunk text.

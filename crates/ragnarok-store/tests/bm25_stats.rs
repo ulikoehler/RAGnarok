@@ -250,3 +250,121 @@ async fn df_counts_chunks_not_occurrences() {
     // but total_len counts every token occurrence
     assert_eq!(stats.total_len, 5);
 }
+
+/// Chunk with byte-length-aligned masked embed text (`embed_text`).
+fn dedup_chunk(doc_id: ragnarok_core::DocumentId, idx: u32, text: &str, masked: &str) -> Chunk {
+    assert_eq!(masked.len(), text.len());
+    let mut c = chunk(doc_id, idx, text);
+    c.embed_text = Some(masked.into());
+    c
+}
+
+/// #62: BM25 corpus stats + refresh page use the masked LEXICAL input,
+/// not display text — deduped quote terms never enter df/avgdl.
+#[tokio::test]
+async fn dedup_partial_chunk_stats_use_masked_lexical_text() {
+    let (t, m) = db().await;
+    let src = source();
+    let rec = record(&src, "/r.eml");
+    m.upsert_document(&rec).await.unwrap();
+    let text = "newcontent maskedquote oldword";
+    let masked = format!("newcontent {} oldword", " ".repeat("maskedquote".len()));
+    m.replace_chunks(rec.id, &[dedup_chunk(rec.id, 0, text, &masked)])
+        .await
+        .unwrap();
+
+    let stats = m
+        .bm25_stats(&["newcontent".into(), "maskedquote".into(), "oldword".into()])
+        .await
+        .unwrap();
+    assert_eq!(stats.df["newcontent"], 1);
+    assert_eq!(stats.df["oldword"], 1);
+    assert_eq!(
+        stats.df.get("maskedquote").copied().unwrap_or(0),
+        0,
+        "deduped quote term must not count toward df"
+    );
+    assert_eq!(stats.total_len, 2, "only unmasked tokens count");
+    assert_eq!(corpus(&t).await.0, 1);
+
+    // refresh scan returns the masked lexical text, never display text
+    let page = m.bm25_chunks_page("", 100).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(page[0].1.contains("newcontent"));
+    assert!(!page[0].1.contains("maskedquote"));
+
+    // delete removes exactly the lexical contribution (net zero)
+    m.delete_document(rec.id).await.unwrap();
+    assert_eq!(corpus(&t).await, (0, 0));
+    let stats = m
+        .bm25_stats(&["newcontent".into(), "oldword".into()])
+        .await
+        .unwrap();
+    assert_eq!(stats.df.get("newcontent").copied().unwrap_or(0), 0);
+    assert_eq!(stats.df.get("oldword").copied().unwrap_or(0), 0);
+}
+
+/// #62: fully-deduped chunks have an empty lexical representation —
+/// they count as a chunk row (N) but contribute zero tokens/df, and
+/// the refresh page hands back "" so the refresh can skip their write.
+#[tokio::test]
+async fn fully_deduped_chunk_has_empty_lexical_stats() {
+    let (t, m) = db().await;
+    let src = source();
+    let rec = record(&src, "/onlyquote.eml");
+    m.upsert_document(&rec).await.unwrap();
+    let text = "quoted only paragraph";
+    let masked = " ".repeat(text.len());
+    m.replace_chunks(rec.id, &[dedup_chunk(rec.id, 0, text, &masked)])
+        .await
+        .unwrap();
+
+    let stats = m
+        .bm25_stats(&["quoted".into(), "only".into(), "paragraph".into()])
+        .await
+        .unwrap();
+    assert_eq!(stats.chunk_count, 1);
+    assert_eq!(stats.total_len, 0);
+    assert!(
+        stats.df.is_empty(),
+        "no lexical terms from fully-deduped chunk"
+    );
+    assert_eq!(corpus(&t).await, (1, 0));
+
+    let page = m.bm25_chunks_page("", 100).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].1, "", "empty lexical representation");
+
+    // stats are consistent with the chunks table — no rebuild needed
+    m.bm25_ensure_stats().await.unwrap();
+    assert_eq!(corpus(&t).await, (1, 0));
+
+    m.delete_document(rec.id).await.unwrap();
+    assert_eq!(corpus(&t).await, (0, 0));
+}
+
+/// #62: reindexing a partially-deduped chunk into a different mask
+/// moves stats from old to new lexical terms (no drift).
+#[tokio::test]
+async fn reindex_dedup_mask_updates_lexical_stats() {
+    let (_t, m) = db().await;
+    let src = source();
+    let rec = record(&src, "/r.eml");
+    m.upsert_document(&rec).await.unwrap();
+    let text = "alpha quotedword";
+    let masked = format!("alpha {}", " ".repeat("quotedword".len()));
+    m.replace_chunks(rec.id, &[dedup_chunk(rec.id, 0, text, &masked)])
+        .await
+        .unwrap();
+    // second index: the quote is no longer deduped (orphan) → full text
+    m.replace_chunks(rec.id, &[chunk(rec.id, 0, text)])
+        .await
+        .unwrap();
+    let stats = m
+        .bm25_stats(&["alpha".into(), "quotedword".into()])
+        .await
+        .unwrap();
+    assert_eq!(stats.df["alpha"], 1);
+    assert_eq!(stats.df["quotedword"], 1);
+    assert_eq!(stats.total_len, 2);
+}

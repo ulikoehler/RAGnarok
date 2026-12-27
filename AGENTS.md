@@ -3,7 +3,8 @@
 Privacy-first, embedded hybrid vector-search & RAG engine (Rust/Tokio).
 Monitors filesystem sources, PDFs, Office docs, emails and strictly
 read-only IMAP mailboxes; produces dense embeddings in the selected
-model's dim plus ColBERT 128d token vectors (see the model registry
+model's dim plus token-level multivector rows (ONNX: native hidden width,
+e.g. 1024d for bge-m3; synthetic hashing: 128d — see the model registry
 under ragnarok-server); lexical retrieval is app-side BM25 in
 ragnarok-store. Stores them in a Qdrant vector store with postgres
 metadata; serves a REST
@@ -46,16 +47,22 @@ metadata; serves a REST
   chunk text at `max_tokens*8` chars so whitespace-poor text can't
   slip a giant chunk past the whitespace-word token estimate.
 - `crates/ragnarok-inference` — `Embedder` trait (`embed`, `embed_query`,
-  `embed_batch`, `dense_dim`, `provider_label`, `gpu_dead`), deterministic
-  `HashingEmbedder` (default), spec-driven `OnnxEmbedder` + `models.rs`
-  registry, optional ONNX backend via `--features onnx`, plus
-  `remote.rs` `RemoteEmbedder`: OpenAI-compatible `POST {url}/embeddings`
+  `embed_batch`, `dense_dim`, `token_dim`, `count_tokens`,
+  `provider_label`, `gpu_dead`), deterministic `HashingEmbedder`
+  (default), spec-driven `OnnxEmbedder` + `models.rs` registry
+  (`ModelSpec::token_dim`), optional ONNX backend via `--features onnx`,
+  plus `remote.rs` `RemoteEmbedder`: OpenAI-compatible `POST {url}/embeddings`
   (`backend = "remote"`; not onnx-gated). Retries 429/5xx + transport
   errors (5 attempts, exp. backoff, honors `Retry-After`), sorts
   `data[]` by `index`, validates count + stable dims, L2-normalizes.
-  APIs return dense only — `colbert` comes from a local
-  `HashingEmbedder` so hybrid RRF + the multi-vector schema keep working
-  (documented in-code as such, never claimed native). `dense_dim` is
+  APIs return dense only — remote produces NO token rows and
+  `[multivec] enabled` + `backend = "remote"` is **refused at boot**
+  (no fake local ColBERT fallback). ONNX token rows are stored at the
+  model's **native hidden width** (`spec.token_dim`, e.g. 1024 for
+  bge-m3) with NO strided resampling (#60); a graph whose token output
+  width disagrees with the spec is an inference error. Synthetic
+  `HashingEmbedder` rows stay 128d; `SubwordCounter` provides real
+  tokenizer accounting for token-savings reports (#67). `dense_dim` is
   learned from a warmup probe at `connect()` — before the store opens —
   and `remote_dimensions` mismatches fail the boot. Config:
   `inference.remote_url` (default `https://api.openai.com/v1`),
@@ -73,9 +80,12 @@ metadata; serves a REST
   embeddings on-device.
 - `crates/ragnarok-store` — `VectorEngine` over a **Qdrant server**
   (`qdrant-client` gRPC, S5; dense {model dim} HNSW m16/ef128 + int8
-  quant pinned, `doc_id` keyword payload index; `colbert` 128d
-  multivector — turbo4/max_sim/m=0/cold — written when
-  `[multivec] enabled` (R2.4); query-side MaxSim rescore in R2.5) +
+  quant pinned, `doc_id` keyword payload index; `colbert` multivector
+  at `embedder.token_dim()` — native hidden width for ONNX, 128 for
+  synthetic hashing — turbo4/max_sim/m=0/cold, written when
+  `[multivec] enabled` (R2.4); a collection whose colbert width differs
+  refuses to open with a reindex/`reset-index-locks` instruction;
+  query-side MaxSim rescore in R2.5) +
   `MetadataDb` (postgres — the only metadata backend since S9) +
   `SearchEngine` (RRF hybrid dense+BM25; MaxSim rescore over the
   `colbert` multivec when `[multivec] enabled`, R2.5).
@@ -84,10 +94,14 @@ metadata; serves a REST
   doc sparse vectors `idf·(k1+1)·tf/(tf+k1(1−b+b·dl/avgdl))` with
   `Modifier::Idf` off (idf baked in), query vectors binary weight-1.0.
   Corpus stats live in postgres `bm25_terms`/`bm25_corpus` (schema v2),
-  maintained transactionally inside `replace_chunks`/`delete_document`
-  (df counts chunks; deletes re-tokenize stored text); `bm25_ensure_stats`
-  rebuilds on drift at engine open. Named sparse vector `bm25` on the
-  collection; `create_vector_name` upgrades pre-R1.2 collections.
+  maintained transactionally inside `replace_chunks`/`delete_document`;
+  `chunks.lex_text` (schema v6, #62) persists the masked lexical input
+  (empty for fully-deduped chunks) so stats, initial sparse vectors and
+  `bm25_refresh` all tokenize the same dedup-masked representation.
+  `update_bm25_vectors` tolerates missing points (concurrent deletion);
+  `bm25_ensure_stats` rebuilds on drift at engine open. Named sparse
+  vector `bm25` on the collection; `create_vector_name` upgrades
+  pre-R1.2 collections.
   Config `[retrieval]` (R1.4): `fusion=rrf`, `rrf_k`, `dense_weight`,
   `bm25_weight`, `prefetch_factor` — request fields override per query;
   channel errors degrade to the surviving channel. `[retrieval.bm25]`:
@@ -100,8 +114,10 @@ metadata; serves a REST
   `/api/v1/admin/bm25/{refresh,status,cancel}` + telemetry
   `Bm25Refresh`; fulltext flavor is a no-op. The hashing-sparse channel and
   postgres tsvector `lexical_search` were retired in R1.5; `mode=lexical`
-  now means BM25-channel-only. The R1.1 spike (`RAGNAROK_SPIKE_BM25`,
-  `spike.rs`) can still redirect the channel. R1.6 evaluated qdrant
+  now means BM25-channel-only. The R1.1 spike was quarantined under
+  `spikes/r1.1-bm25-flavor/spike.rs` (#70) — its `RAGNAROK_SPIKE_BM25`
+  env redirection no longer exists in the production search path.
+  R1.6 evaluated qdrant
   server-side prefetch+RRF fusion and kept app-side (degradation +
   per-channel observability win over ~11–16 % latency) — report at
   `docs/redesign/spikes/R1.6-fusion-location.md`.
@@ -214,7 +230,7 @@ metadata; serves a REST
   (`token_type_ids` only when the graph asks for it), outputs resolve
   dynamically (`sentence_embedding`/`dense_vecs`, else
   `last_hidden_state`/`token_embeddings` → spec pooling for dense +
-  resampled rows for ColBERT 128d),
+  native hidden-width rows for late interaction — no resampling, #60),
   `embed_batch` pads to max seq and runs ONE forward for the batch,
   query/doc prefixing rides on the text. ORT env is a process singleton
   (`ep::environment()` — embedder and reranker share it, a second
@@ -263,6 +279,8 @@ npm run icons          # regenerate subset icon font + src/rag-icons.css
                        # (edit ICONS in scripts/build-icons.mjs first)
 npx ng build           # production bundle → ../assets/ (committed!)
 npx ng test --watch=false   # Vitest unit tests (jsdom)
+# CI enforces the committed bundle matches source (git diff after build)
+# and runs scripts/check-docs-consistency.py for stale docs/asset claims.
 ```
 
 Angular 22 + TypeScript ~6.0, standalone components + signals.
@@ -502,17 +520,30 @@ representation — closeout `docs/redesign/closeouts/R2-multivec.md`),
 R4 rollout (unified staleness framework, deprecation inventory,
 fresh-install + disaster drills, deployment guide —
 `docs/redesign/{drill,rollback,breaking-changes}.md`,
-`docs/deployment.md`). **Shipped, verification pending:** R3 email
-quote dedup (#28–#33 landed — R3.6 measurements in
-`docs/redesign/verification/R3-dedup-measurements.md`, maintainer
-sign-off pending on #33; #34 closeout open; #48 mbox splitting landed). **Series closeout:**
+`docs/deployment.md`). **Shipped:** R3 email
+quote dedup (#28–#34, #48 landed — R3.6 measurements in
+`docs/redesign/verification/R3-dedup-measurements.md`, R3.7 closeout in
+`docs/redesign/closeouts/R3-email-dedup.md`, mbox splitting in
+`crates/ragnarok-crawler/src/mbox.rs`); audit follow-ups #60–#70
+addressed in the verification/consistency pass
+(`docs/redesign/verification/R67-verification-gaps.md`,
+`docs/redesign/spikes/R3-scope-dedup-semantics.md`). **Series closeout:**
 `docs/redesign/closeouts/SERIES.md` — final grading report pending
 maintainer sign-off on #40.
 R4 detail: `staleness.rs` in
-store: per-doc `mv_fp`/`embedder`/`dedup.scheme` stamps vs live probe;
+store: per-doc `mv_fp`/`embedder`/`dedup.fp` (+ legacy `dedup.scheme`)
+stamps vs live probe; the multivec fingerprint includes the token-row
+representation version (`native_token_rows_v1`, #60); the dedup
+fingerprint covers enabled + all quote/inline-context knobs (#66);
 `GET /api/v1/admin/staleness`, `only_stale` reindex consumes the same
 classification, reindex bypasses content-hash dedupe, operator matrix
-in `docs/deployment.md`.
+in `docs/deployment.md`. Boot-fatal `vector_dim`/`bm25_flavor_active`
+locks are cleared by `ragnarok reset-index-locks [--yes]
+[--keep-collection]` (#65), which drops the qdrant collection too;
+boot errors name that command. R3.4/#64: owner modification releases
+ownership with the same carrier-enqueue propagation as deletion;
+`dedup_audit` reports `danglingRefs`; `dedup_heal` re-enqueues live
+carriers for dangling refs idempotently.
 R2 detail: embedder contract v2 `EmbeddingOutput{dense,
 tokens: Option<TokenEmbeddings>}`, token selection (R2.3) and qdrant
 `colbert` multivec storage at turbo4/max_sim (R2.4) and query-side

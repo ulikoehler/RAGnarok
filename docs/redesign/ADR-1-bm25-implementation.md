@@ -8,6 +8,13 @@ seed `1386232846` (1500 maildir msgs + 150 fs docs → 1742 docs /
 1762 chunks), golden set `golden-ci.jsonl` (120 queries), hashing
 embedder, throwaway postgres 17 + qdrant 1.21.0 per run.
 
+> **Quarantine note (#70):** the spike prototype now lives only at
+> `spikes/r1.1-bm25-flavor/spike.rs` — it is no longer compiled into
+> the workspace and `RAGNAROK_SPIKE_BM25`/`RAGNAROK_SPIKE_AVGDL_FREEZE`
+> no longer affect the production search path. References below to
+> `spike.rs` / the env redirection describe the historical measurement
+> setup; the reproduction section needs the pre-#70 commit.
+
 ## Context — the candidate set changed after S9
 
 The epic text (`R1-bm25-vector-hybrid.md` §R1.1) was written while
@@ -132,8 +139,9 @@ freezes it via `RAGNAROK_SPIKE_AVGDL_FREEZE` for measurement honesty).
 channel of record**, matching epic R1.2–R1.8 as written (flavor
 `"sparse"`, postgres corpus statistics, `[retrieval.bm25]` k1/b
 surface, R1.7 IDF-refresh machinery). **F2 (qdrant `qdrant/bm25`
-inference) is the documented alternative** — retained behind
-`RAGNAROK_SPIKE_BM25` in `spike.rs` as a config-flip fallback.
+inference) is the documented alternative** — its prototype was
+quarantined under `spikes/r1.1-bm25-flavor/spike.rs` (#70), not wired
+into production.
 
 ### Why F1 over F2 despite F2's headline numbers
 
@@ -198,6 +206,10 @@ unset.
   pre-S9 FTS5-vs-shard-native decision; this ADR supersedes it.
 
 ## Reproduction
+
+The env redirection was removed in #70; these commands reproduce the
+historical spike on the pre-#70 commit (the prototype source is kept
+at `spikes/r1.1-bm25-flavor/spike.rs` for reference):
 
 ```bash
 cargo build -p ragnarok-corpusgen -p ragnarok-eval

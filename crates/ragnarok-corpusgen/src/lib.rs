@@ -2,7 +2,8 @@
 //! (R0.3).
 //!
 //! Produces a maildir-style `.eml` corpus with realistic threading,
-//! `>`-quote nesting, inline replies, Outlook-style quotes,
+//! `>`-quote nesting, inline replies (bare `inline` and detectable
+//! `inline_marker` styles, #67), Outlook-style quotes,
 //! multipart/alternative HTML twins and occasional text attachments,
 //! plus a `docs/` tree of markdown/code/text filesystem documents —
 //! and `corpus-truth.json`, the ground truth every quote edge points
@@ -236,7 +237,8 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
             let parent = &messages[parent_idx];
             let style = match rng.gen_range(0..100) {
                 0..=69 => QuoteStyle::Gt,
-                70..=89 => QuoteStyle::Inline,
+                70..=79 => QuoteStyle::Inline,
+                80..=89 => QuoteStyle::InlineMarker,
                 _ => QuoteStyle::Outlook,
             };
             let lang = content::random_lang(&mut rng);
@@ -244,8 +246,13 @@ pub fn generate(cfg: &CorpusConfig) -> anyhow::Result<Generated> {
             let mut body: Vec<BodyPara> = Vec::new();
             // interleave own/quotes for inline; own-then-quotes otherwise
             match style {
-                QuoteStyle::Inline => {
-                    let quotes = quote_some(&mut rng, parent_idx, &parent.body);
+                QuoteStyle::Inline | QuoteStyle::InlineMarker => {
+                    let depth = if style == QuoteStyle::InlineMarker {
+                        1
+                    } else {
+                        0
+                    };
+                    let quotes = quote_some(&mut rng, parent_idx, &parent.body, depth);
                     let mut qi = quotes.into_iter().peekable();
                     for _ in 0..n_own {
                         body.extend(own_paragraphs(

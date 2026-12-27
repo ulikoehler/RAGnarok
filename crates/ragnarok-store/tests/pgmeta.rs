@@ -937,3 +937,265 @@ async fn dedup_modified_doc_releases_stale_claims() {
         1
     );
 }
+
+/// Seed one owner plus `n` carriers all referencing `hash`.
+async fn seed_owner_carriers(
+    m: &MetadataDb,
+    src: &Source,
+    hash: &str,
+    n: usize,
+) -> (ragnarok_core::DocumentId, Vec<ragnarok_core::DocumentId>) {
+    use ragnarok_store::pgmeta::DedupWrite;
+    let mut paths: Vec<String> = vec!["/o.eml".into()];
+    for i in 0..n {
+        paths.push(format!("/c{i}.eml"));
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let ids = dedup_docs(m, src, &refs).await;
+    let owner = ids[0];
+    let carriers = ids[1..].to_vec();
+    let h = vec![hash.to_string()];
+    let scheme = "dedup_v1".to_string();
+    m.claim_dedup(&owner.to_string(), &h, &scheme)
+        .await
+        .unwrap();
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 0)],
+        &[None],
+        &DedupWrite {
+            claims: h.clone(),
+            refs: vec![],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    for c in &carriers {
+        let skipped = m.claim_dedup(&c.to_string(), &h, &scheme).await.unwrap();
+        assert!(skipped.contains(&h[0]));
+        m.replace_chunks_dedup(
+            *c,
+            &[chunk(*c, 0)],
+            &[None],
+            &DedupWrite {
+                claims: vec![],
+                refs: h.clone(),
+                scheme: scheme.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    (owner, carriers)
+}
+
+/// #64: owner MODIFICATION (owner reindexed without the paragraph)
+/// propagates exactly like owner deletion — the live carrier is
+/// enqueued, the stale ownership row drops, and the carrier's claim
+/// re-owns + re-embeds the content.
+#[tokio::test]
+async fn dedup_owner_modification_enqueues_carrier() {
+    let (_t, m) = db().await;
+    let src = source();
+    let hash = "5a".repeat(32);
+    let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 1).await;
+    let carrier = carriers[0];
+
+    // owner's content changed: it no longer claims `hash`
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 1)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: vec!["5b".repeat(32)],
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![carrier.to_string()],
+        "live carrier enqueued on owner modification"
+    );
+    assert!(
+        m.dedup_lookup(std::slice::from_ref(&hash))
+            .await
+            .unwrap()
+            .is_empty(),
+        "stale ownership row released"
+    );
+    let a = m.dedup_audit().await.unwrap();
+    assert_eq!(a.dangling_refs, 1, "carrier ref is dangling until reindex");
+
+    // carrier re-ingest: no registry row → not skipped, claims ownership
+    let h = vec![hash.clone()];
+    let skipped = m
+        .claim_dedup(&carrier.to_string(), &h, "dedup_v1")
+        .await
+        .unwrap();
+    assert!(skipped.is_empty(), "carrier must re-embed orphaned hash");
+    m.replace_chunks_dedup(
+        carrier,
+        &[chunk(carrier, 0)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: h.clone(),
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        m.dedup_lookup(&h).await.unwrap().get(&hash).unwrap(),
+        &carrier.to_string()
+    );
+    assert_eq!(m.dedup_audit().await.unwrap().dangling_refs, 0);
+}
+
+/// #64: multiple carriers — deterministic single pick (lowest doc id),
+/// not all of them; the remaining carriers keep their refs.
+#[tokio::test]
+async fn dedup_owner_modification_multiple_carriers_deterministic() {
+    let (_t, m) = db().await;
+    let src = source();
+    let hash = "6a".repeat(32);
+    let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 2).await;
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 1)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: vec![],
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let pending = m.dedup_queue_pending(10).await.unwrap();
+    let expected = carriers.iter().map(|c| c.to_string()).min().unwrap();
+    assert_eq!(pending, vec![expected.clone()]);
+    let a = m.dedup_audit().await.unwrap();
+    assert_eq!(a.dangling_refs, 2, "both carrier refs are dangling");
+    assert_eq!(a.registered, 0);
+
+    // chosen carrier re-claims → dangling state resolves for both refs
+    let h = vec![hash.clone()];
+    let chosen = carriers
+        .iter()
+        .find(|c| c.to_string() == expected)
+        .copied()
+        .unwrap();
+    let skipped = m
+        .claim_dedup(&chosen.to_string(), &h, "dedup_v1")
+        .await
+        .unwrap();
+    assert!(skipped.is_empty());
+    m.replace_chunks_dedup(
+        chosen,
+        &[chunk(chosen, 0)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: h,
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.dedup_audit().await.unwrap().dangling_refs, 0);
+}
+
+/// #64: deleted carriers — no live carrier means ownership drops with
+/// no queue row and no dangling refs left behind.
+#[tokio::test]
+async fn dedup_owner_modification_deleted_carrier_cleans_up() {
+    let (_t, m) = db().await;
+    let src = source();
+    let hash = "7a".repeat(32);
+    let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 1).await;
+    let carrier = carriers[0];
+    m.delete_document(carrier).await.unwrap();
+
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 1)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: vec![],
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(m.dedup_queue_pending(10).await.unwrap().is_empty());
+    assert!(m.dedup_lookup(&[hash]).await.unwrap().is_empty());
+    let a = m.dedup_audit().await.unwrap();
+    assert_eq!(a.refs, 0);
+    assert_eq!(a.dangling_refs, 0);
+}
+
+/// #64: repeated heal passes are idempotent; heal recovers a lost
+/// queue row by discovering dangling refs, and cleans refs of deleted
+/// carrier docs.
+#[tokio::test]
+async fn dedup_heal_dangling_refs_idempotent() {
+    let (_t, m) = db().await;
+    let src = source();
+    let hash = "8a".repeat(32);
+    let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 2).await;
+    let (c0, c1) = (carriers[0], carriers[1]);
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 1)],
+        &[None],
+        &ragnarok_store::pgmeta::DedupWrite {
+            claims: vec![],
+            refs: vec![],
+            scheme: "dedup_v1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let expected = carriers.iter().map(|c| c.to_string()).min().unwrap();
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![expected.clone()]
+    );
+
+    // simulate lost queue row (crash window) → heal re-enqueues from
+    // dangling refs alone (no dedup_paragraphs row exists at all)
+    m.dedup_queue_ack(&expected).await.unwrap();
+    let a = m.dedup_audit().await.unwrap();
+    assert_eq!(a.dangling_refs, 2);
+    let o = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(o.enqueued, 1);
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![expected.clone()]
+    );
+    // repeated pass: idempotent
+    let o2 = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(o2.enqueued, 0);
+    assert_eq!(o2.dropped_orphan_rows, 0);
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![expected.clone()]
+    );
+
+    // a dangling ref whose carrier doc is gone gets cleaned by heal
+    let other = if c0.to_string() == expected { c1 } else { c0 };
+    m.delete_document(other).await.unwrap();
+    let o3 = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(
+        o3.dropped_dangling_refs, 0,
+        "delete already dropped its ref"
+    );
+    assert_eq!(m.dedup_audit().await.unwrap().refs, 1);
+}

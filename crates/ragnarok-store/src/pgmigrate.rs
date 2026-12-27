@@ -28,11 +28,12 @@ const MIGRATIONS: &[(i32, &str)] = &[
         5,
         include_str!("../migrations/0005_dedup_reindex_queue.sql"),
     ),
+    (6, include_str!("../migrations/0006_chunk_lex_text.sql")),
 ];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 5;
+pub const NEWEST_VERSION: i32 = 6;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))

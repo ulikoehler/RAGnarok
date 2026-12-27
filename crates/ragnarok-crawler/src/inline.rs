@@ -109,10 +109,13 @@ pub fn attach(blocks: &mut [TextBlock], saved_chars: usize, cfg: &EmailDedupConf
 
     // Pass 2: budget. cap = min(chars saved by dedup,
     // 8 × max_chars × inline segments); excerpts apply in document
-    // order while they fit whole.
+    // order while they fit whole. Insertions are applied in REVERSE
+    // line order per block so earlier insertions never shift the line
+    // indices of later ones (#63 — multiple inline answers).
     let cap = saved_chars.min(8 * cfg.inline_context_max_chars * inline_count);
     let mut remaining = cap;
     for (block, inserts) in blocks.iter_mut().zip(per_block) {
+        let mut accepted: Vec<Insert> = Vec::new();
         for ins in inserts {
             if ins.text.len() > remaining {
                 continue;
@@ -120,6 +123,9 @@ pub fn attach(blocks: &mut [TextBlock], saved_chars: usize, cfg: &EmailDedupConf
             remaining -= ins.text.len();
             stats.segments += 1;
             stats.bytes += ins.text.len();
+            accepted.push(ins);
+        }
+        for ins in accepted.into_iter().rev() {
             insert_lines(&mut block.text, ins.line, &ins.text);
             if let Some(embed) = &mut block.embed_text {
                 insert_lines(embed, ins.line, &ins.text);
@@ -453,5 +459,162 @@ mod tests {
         let mut blocks = vec![blk(body)];
         let stats = attach(&mut blocks, 1000, &cfg());
         assert_eq!(stats.segments, 0);
+    }
+
+    /// #63 regression: with two interleaved answers, each excerpt must
+    /// be inserted immediately before ITS answer — earlier insertions
+    /// must not shift later line indices (the second excerpt used to
+    /// land before the preceding quote instead of before its answer).
+    #[test]
+    fn multiple_interleaved_answers_keep_excerpt_positions() {
+        let body =
+            "> quote alpha one\n\nAnswer one.\n\n> quote beta two\n\nAnswer two.\n\n> tail quote\n";
+        let mut blocks = vec![blk(body)];
+        let stats = attach(&mut blocks, 10_000, &cfg());
+        assert_eq!(stats.segments, 2);
+        let t = &blocks[0].text;
+        let qa = t.find("> quote alpha one").unwrap();
+        let ia = t.find("» quote alpha one").unwrap();
+        let a1 = t.find("Answer one.").unwrap();
+        let qb = t.find("> quote beta two").unwrap();
+        let ib = t.find("» quote beta two").unwrap();
+        let a2 = t.find("Answer two.").unwrap();
+        let tail = t.find("> tail quote").unwrap();
+        assert!(qa < ia && ia < a1, "excerpt alpha before answer one");
+        assert!(a1 < qb, "quote beta stays after answer one");
+        assert!(
+            qb < ib && ib < a2,
+            "excerpt beta immediately before answer two"
+        );
+        assert!(a2 < tail, "tail stays last");
+    }
+
+    /// #63 regression: nested quote depths pair the nearest preceding
+    /// paragraph at any depth and insert at the right line.
+    #[test]
+    fn nested_quote_depths_multiple_excerpts() {
+        let body = ">> nested alpha quote\n\nTop answer.\n\n>>> deep beta quote\n\nDeep answer.\n\n> tail\n";
+        let mut blocks = vec![blk(body)];
+        let stats = attach(&mut blocks, 10_000, &cfg());
+        assert_eq!(stats.segments, 2);
+        let t = &blocks[0].text;
+        let ia = t.find("» nested alpha quote").unwrap();
+        let a1 = t.find("Top answer.").unwrap();
+        let qb = t.find(">>> deep beta quote").unwrap();
+        let ib = t.find("» deep beta quote").unwrap();
+        let a2 = t.find("Deep answer.").unwrap();
+        assert!(ia < a1 && a1 < qb && qb < ib && ib < a2);
+    }
+
+    /// #63 regression: truncated German excerpt (umlauts preserved) is
+    /// inserted directly before its answer.
+    #[test]
+    fn german_truncated_excerpt_before_answer() {
+        let c = EmailDedupConfig {
+            inline_context: true,
+            inline_context_max_chars: 24,
+            ..EmailDedupConfig::default()
+        };
+        let body = "> Guten Tag, anbei die Unterlagen für die Prüfung der Rechnung.\n\nVielen Dank für die schnelle Rückmeldung.\n\n> Mit freundlichen Grüßen\n";
+        let mut blocks = vec![blk(body)];
+        let stats = attach(&mut blocks, 10_000, &c);
+        assert_eq!(stats.segments, 1);
+        let t = &blocks[0].text;
+        let ex = t.find("» Guten Tag,").expect("german excerpt");
+        assert!(t[ex..].contains('…'), "truncated excerpt keeps ellipsis");
+        let ans = t.find("Vielen Dank für die schnelle Rückmeldung.").unwrap();
+        assert!(ex < ans, "excerpt precedes its German answer");
+        // nothing between excerpt end and answer except the blank separator
+        let between = &t[ex..ans];
+        assert!(
+            between.trim_end().ends_with("…\n") || between.trim_end().ends_with('…'),
+            "excerpt directly precedes answer: {between:?}"
+        );
+    }
+
+    /// #63 regression: multiple excerpts inserted into BOTH text and
+    /// masked embed_text stay byte-identical in length and offsets.
+    #[test]
+    fn multiple_excerpts_byte_identical_text_and_embed() {
+        let body =
+            "> quote alpha one\n\nAnswer one.\n\n> quote beta two\n\nAnswer two.\n\n> tail quote\n";
+        let masked = body
+            .replace("quote alpha one", &" ".repeat("quote alpha one".len()))
+            .replace("quote beta two", &" ".repeat("quote beta two".len()))
+            .replace("tail quote", &" ".repeat("tail quote".len()));
+        assert_eq!(masked.len(), body.len());
+        let mut b = blk(body);
+        b.embed_text = Some(masked);
+        let mut blocks = vec![b];
+        let stats = attach(&mut blocks, 10_000, &cfg());
+        assert_eq!(stats.segments, 2);
+        let t = &blocks[0].text;
+        let e = blocks[0].embed_text.as_ref().unwrap();
+        assert_eq!(t.len(), e.len(), "text/embed length stays aligned");
+        for needle in [
+            "» quote alpha one",
+            "» quote beta two",
+            "Answer one.",
+            "Answer two.",
+        ] {
+            let tp = t.find(needle).unwrap();
+            let ep = e.find(needle).unwrap();
+            assert_eq!(tp, ep, "{needle} at identical offset in text and embed");
+        }
+        // deduped quote body remains masked in embed, not reintroduced
+        assert!(!e.contains("> quote alpha"));
+        assert!(!e.contains("> quote beta"));
+    }
+
+    /// #63 regression: chunk-level embedding input carries BOTH
+    /// excerpts with their intended answers in order, with deduped
+    /// quotes masked out.
+    #[test]
+    fn chunk_embed_input_multiple_inline_answers() {
+        use ragnarok_core::{DocType, DocumentId, ParsedDocument};
+        use std::collections::HashSet;
+
+        let p1 = "Das Alpha-Szenario beschreibt den ersten Schritt des Plans im Detail und nennt alle Beteiligten. AlphaTailMark";
+        let p2 = "Der Beta-Abschnitt enthält die Details zur Umsetzung der geplanten Schritte für das Team. BetaTailMark";
+        let mut parent = ParsedDocument::new("p.eml", DocType::Email);
+        parent
+            .blocks
+            .push(TextBlock::plain(format!("{p1}\n\n{p2}")));
+        let skipped: HashSet<String> = crate::dedup::hashes(&parent.blocks).into_iter().collect();
+
+        let mut reply = ParsedDocument::new("r.eml", DocType::Email);
+        reply.blocks.push(TextBlock::plain(format!(
+            "> {p1}\n\nJa, genau so.\n\n> {p2}\n\nStimmt, das ist korrekt.\n\n> Nachsatz\n"
+        )));
+        let dcfg = EmailDedupConfig {
+            inline_context_max_chars: 40,
+            ..EmailDedupConfig::default()
+        };
+        let plan = crate::dedup::apply(&mut reply.blocks, &skipped, &dcfg);
+        assert!(plan.deduped >= 2, "both quotes dedup: {plan:?}");
+        let stats = attach(&mut reply.blocks, plan.deduped_bytes, &dcfg);
+        assert_eq!(stats.segments, 2);
+
+        let chunks = crate::chunker::chunk_document(
+            DocumentId::new(),
+            &reply,
+            crate::chunker::ChunkerConfig::default(),
+        )
+        .unwrap();
+        let chunk = chunks
+            .iter()
+            .find(|c| c.text.contains("Ja, genau so"))
+            .expect("answer chunk");
+        let embed = chunk
+            .embed_text
+            .as_deref()
+            .expect("deduped doc must carry embed_text");
+        let e1 = embed.find("» Das Alpha-Szenario").expect("alpha excerpt");
+        let a1 = embed.find("Ja, genau so.").expect("answer one");
+        let e2 = embed.find("» Der Beta-Abschnitt").expect("beta excerpt");
+        let a2 = embed.find("Stimmt, das ist korrekt.").expect("answer two");
+        assert!(e1 < a1 && a1 < e2 && e2 < a2, "excerpt/answer order");
+        assert!(!embed.contains("AlphaTailMark"), "deduped quote leaked");
+        assert!(!embed.contains("BetaTailMark"), "deduped quote leaked");
     }
 }
