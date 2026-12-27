@@ -84,7 +84,11 @@ fn unescape_from_lines(raw: &[u8]) -> Vec<u8> {
     while pos < raw.len() {
         let end = memchr_lf(raw, pos);
         let line = &raw[pos..end];
-        if line.len() >= 5 && line[0] == b'>' && line[1..].starts_with(b"From") {
+        // mboxrd: any line of `>`+ immediately followed by `From` was
+        // escaped by ONE extra outer `>` — remove exactly that one, so
+        // stored `>>From` restores original content `>From` (#74).
+        let gt = line.iter().take_while(|&&c| c == b'>').count();
+        if gt > 0 && line[gt..].starts_with(b"From") {
             out.extend_from_slice(&line[1..]);
         } else {
             out.extend_from_slice(line);
@@ -152,6 +156,30 @@ mod tests {
         let text = String::from_utf8_lossy(&msgs[1].bytes);
         assert!(text.contains("From now on we write differently"));
         assert!(!text.contains(">From now on"));
+    }
+
+    #[test]
+    fn unescapes_nested_from_lines() {
+        // original content lines `From`, `>From`, `>>From` are stored
+        // one escape layer deeper: `>From`, `>>From`, `>>>From` — each
+        // must lose exactly its outermost `>` (#74)
+        let mbox = format!(
+            "{}From someone@example.com Sat Jan  1 00:00:00 2022\n\
+             From: a@x\n\n\
+             >From depth0\n\
+             >>From depth1\n\
+             >>>From depth2\n\
+             >ordinary quote line\n",
+            msg("<m1>", "start")
+        );
+        let msgs = split(mbox.as_bytes());
+        let text = String::from_utf8_lossy(&msgs[1].bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"From depth0"), "{lines:?}");
+        assert!(lines.contains(&">From depth1"), "{lines:?}");
+        assert!(lines.contains(&">>From depth2"), "{lines:?}");
+        // ordinary quoted lines not involving `From` are untouched
+        assert!(lines.contains(&">ordinary quote line"), "{lines:?}");
     }
 
     #[test]

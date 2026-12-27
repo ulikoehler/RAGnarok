@@ -95,11 +95,19 @@ metadata; serves a REST
   `Modifier::Idf` off (idf baked in), query vectors binary weight-1.0.
   Corpus stats live in postgres `bm25_terms`/`bm25_corpus` (schema v2),
   maintained transactionally inside `replace_chunks`/`delete_document`;
-  `chunks.lex_text` (schema v6, #62) persists the masked lexical input
+  `chunks.lex_text` (schema v6, #62; NULL for unmasked chunks since
+  schema v8/#72) persists the masked lexical input
   (empty for fully-deduped chunks) so stats, initial sparse vectors and
   `bm25_refresh` all tokenize the same dedup-masked representation.
   Schema v7 stamps pre-v6 dedup carriers `metadata.lex_input_v="0"`
   (masked input unrecoverable) → `only_stale` reindex regenerates it.
+  Dedup claims (#71, schema v9): `dedup_paragraphs.owner_doc_hash` is
+  the chunk-commit confirmation watermark — NULL at `claim_dedup` time,
+  stamped in `replace_chunks`; rows NULL past the 300 s grace with a
+  live owner are dead claims (crash/inference failure), stealable at
+  claim time and dropped by the heal scan, which the background
+  dedupheal worker now runs every 5 min (carrier-loss re-enqueue
+  included).
   `update_bm25_vectors` tolerates missing points (concurrent deletion);
   `bm25_ensure_stats` rebuilds on drift at engine open. Named sparse
   vector `bm25` on the collection; `create_vector_name` upgrades

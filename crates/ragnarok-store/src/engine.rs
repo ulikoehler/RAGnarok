@@ -2400,6 +2400,103 @@ mod bm25_refresh_tests {
         assert_eq!(stats.df.get("fully").copied().unwrap_or(0), 0);
     }
 
+    /// #72: `lex_text` earns its storage only when it differs from
+    /// display text — ordinary chunks must persist NULL (reads
+    /// COALESCE to `text`), partially masked chunks the masked input,
+    /// fully-deduped chunks the empty-string marker. Corpus stats must
+    /// be identical either way.
+    #[tokio::test]
+    async fn lex_text_null_unless_masked() {
+        let (_t, pg, _col, e) = engine_with(sparse_retrieval()).await;
+        let src = SourceId::from("s1");
+        let doc = document_id(&src, "/mixed.eml");
+        let plain = "plainwords alpha beta";
+        let part_text = "newterm maskedquote";
+        let part_masked = format!("newterm {}", " ".repeat("maskedquote".len()));
+        let full_text = "fully quoted words";
+        let full_masked = " ".repeat(full_text.len());
+        let specs: Vec<(&str, Option<String>)> = vec![
+            (plain, None),
+            (part_text, Some(part_masked.clone())),
+            (full_text, Some(full_masked)),
+        ];
+        let chunks: Vec<Chunk> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (text, embed))| Chunk {
+                id: ragnarok_core::chunk_id(doc, i as u32),
+                document_id: doc,
+                chunk_index: i as u32,
+                page: 0,
+                bbox: None,
+                line_range: None,
+                text: (*text).into(),
+                token_count: text.split_whitespace().count(),
+                embed_text: embed.clone(),
+            })
+            .collect();
+        let rec = DocumentRecord {
+            id: doc,
+            source_id: src,
+            path: "/mixed.eml".into(),
+            hash: "h".into(),
+            doc_type: DocType::Email,
+            size: 100,
+            modified: None,
+            indexed_at: chrono::Utc::now(),
+            chunk_count: chunks.len() as u32,
+            metadata: Default::default(),
+        };
+        let texts: Vec<String> = chunks
+            .iter()
+            .map(|c| c.embed_source().unwrap_or_default().to_string())
+            .collect();
+        let triples = e.embedder.embed_batch(&texts).await.unwrap();
+        e.index_document(&rec, &chunks, &triples, None)
+            .await
+            .unwrap();
+
+        let mut client = pg.connect().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT chunk_index, lex_text FROM chunks
+                 WHERE document_id=$1 ORDER BY chunk_index",
+                &[&doc.to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let lex_at = |i: i32| -> Option<String> {
+            rows.iter()
+                .find(|r| r.get::<usize, i32>(0usize) == i)
+                .map(|r| r.get(1usize))
+                .unwrap()
+        };
+        assert_eq!(lex_at(0), None, "ordinary chunk must store NULL");
+        assert_eq!(
+            lex_at(1).as_deref(),
+            Some(part_masked.as_str()),
+            "partially masked chunk keeps the masked input"
+        );
+        assert_eq!(
+            lex_at(2).as_deref(),
+            Some(""),
+            "fully-deduped chunk keeps the empty-string marker"
+        );
+
+        // stats are unaffected: ordinary chunk terms count (via
+        // COALESCE), masked-out terms do not
+        let stats = e
+            .meta
+            .bm25_stats(&["plainwords".into(), "newterm".into(), "maskedquote".into()])
+            .await
+            .unwrap();
+        assert_eq!(stats.df["plainwords"], 1);
+        assert_eq!(stats.df["newterm"], 1);
+        assert_eq!(stats.df.get("maskedquote").copied().unwrap_or(0), 0);
+        drop(client);
+    }
+
     /// #62 upgrade path (schema v7): a database migrated only to v5
     /// holding a deduped email chunk gets its carrier stamped stale by
     /// migration v7; the prescribed `only_stale` reindex rewrites

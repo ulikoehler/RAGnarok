@@ -35,11 +35,16 @@ pub(crate) const MIGRATIONS: &[(i32, &str)] = &[
         7,
         include_str!("../migrations/0007_dedup_lex_stale_stamp.sql"),
     ),
+    (8, include_str!("../migrations/0008_lex_text_dedup.sql")),
+    (
+        9,
+        include_str!("../migrations/0009_dedup_claim_confirm.sql"),
+    ),
 ];
 
 /// Newest migration this binary knows — bump together with MIGRATIONS.
 /// Public so the S8 backup manifest can refuse newer-than-binary dumps.
-pub const NEWEST_VERSION: i32 = 7;
+pub const NEWEST_VERSION: i32 = 9;
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     Error::Metadata(format!("postgres: {e}"))
@@ -223,6 +228,90 @@ mod tests {
         }
         // the still-open client connection would block DROP DATABASE
         // on the spawned backend (no FORCE) — release it first
+        drop(client);
+        db.close().await.unwrap();
+    }
+
+    /// #72: migration v8 rewrites duplicated `lex_text = text` rows to
+    /// NULL (reads COALESCE) while preserving genuinely masked input
+    /// and the fully-deduped empty-string marker.
+    #[tokio::test]
+    async fn v8_nulls_duplicated_lex_text() {
+        let db = ragnarok_testsupport::postgres()
+            .await
+            .database("migv8")
+            .await
+            .unwrap();
+        let mut client = db.connect().await.unwrap();
+        apply_range(&mut client, 0, 7).await.unwrap();
+
+        insert_doc(&client, "doc-dup", "/dup.txt", "text", Some("t")).await;
+        insert_doc(&client, "doc-masked", "/m.eml", "email", Some("masked   ")).await;
+        insert_doc(&client, "doc-full", "/f.eml", "email", Some("")).await;
+        insert_doc(&client, "doc-null", "/n.txt", "text", None).await;
+
+        apply_range(&mut client, 7, NEWEST_VERSION).await.unwrap();
+
+        for (id, want) in [
+            ("doc-dup", None),
+            ("doc-masked", Some("masked   ")),
+            ("doc-full", Some("")),
+            ("doc-null", None),
+        ] {
+            let got: Option<String> = client
+                .query_one(
+                    "SELECT c.lex_text FROM chunks c JOIN documents d
+                        ON d.id = c.document_id WHERE d.id=$1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(got.as_deref(), want, "doc {id}");
+        }
+        // the still-open client connection would block DROP DATABASE
+        drop(client);
+        db.close().await.unwrap();
+    }
+
+    /// #71: migration v9 backfills `owner_doc_hash` from live owner
+    /// documents (pre-v9 rows belong to committed ingests); rows with
+    /// missing owners stay NULL for the orphan scan.
+    #[tokio::test]
+    async fn v9_backfills_owner_doc_hash_for_live_owners() {
+        let db = ragnarok_testsupport::postgres()
+            .await
+            .database("migv9")
+            .await
+            .unwrap();
+        let mut client = db.connect().await.unwrap();
+        apply_range(&mut client, 0, 8).await.unwrap();
+
+        insert_doc(&client, "doc-live", "/live.eml", "email", None).await;
+        // documents.hash is 'h' in the fixture insert
+        for (hash, owner) in [("h-live", "doc-live"), ("h-dead", "doc-gone")] {
+            client
+                .execute(
+                    "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id,
+                        first_seen_at) VALUES($1,'dedup_v1',$2,0)",
+                    &[&hash, &owner],
+                )
+                .await
+                .unwrap();
+        }
+        apply_range(&mut client, 8, NEWEST_VERSION).await.unwrap();
+
+        for (hash, want) in [("h-live", Some("h")), ("h-dead", None)] {
+            let got: Option<String> = client
+                .query_one(
+                    "SELECT owner_doc_hash FROM dedup_paragraphs WHERE hash=$1",
+                    &[&hash],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(got.as_deref(), want, "hash {hash}");
+        }
         drop(client);
         db.close().await.unwrap();
     }

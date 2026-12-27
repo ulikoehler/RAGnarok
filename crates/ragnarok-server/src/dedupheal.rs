@@ -42,6 +42,7 @@ pub async fn audit(
         "refs": a.refs,
         "danglingRefs": a.dangling_refs,
         "queued": a.queued,
+        "unconfirmed": a.unconfirmed,
     })))
 }
 
@@ -60,6 +61,7 @@ pub async fn heal(
         "droppedOrphanRows": o.dropped_orphan_rows,
         "droppedQueueRows": o.dropped_queue_rows,
         "droppedDanglingRefs": o.dropped_dangling_refs,
+        "droppedUnconfirmedClaims": o.dropped_unconfirmed_claims,
     })))
 }
 
@@ -109,13 +111,42 @@ pub async fn drain_once(st: &Arc<AppState>, limit: i64) -> (u64, u64) {
     (healed, failed)
 }
 
+/// How often the background worker runs the full registry consistency
+/// scan (`dedup_heal_outcome`). The scan is the automatic safety net
+/// for every crash window the delete path can't see (#71): dead
+/// unconfirmed claims (inference failure/crash after `claim_dedup`),
+/// orphaned owners, dangling refs, and carriers deleted between
+/// enqueue and drain (their queue rows die with them — the scan
+/// re-enqueues a live alternate). Set-based over small tables, so a
+/// few minutes' cadence is cheap; aligned with the 300 s claim grace.
+const SCAN_INTERVAL: Duration = Duration::from_secs(300);
+
 /// Background drain loop: poll the queue, heal carriers, sleep when
 /// idle. Spawned once at boot; the queue persists across restarts so
 /// work enqueued before a crash resumes here.
 pub async fn run(st: Arc<AppState>, cancel: CancellationToken) {
+    // first scan one interval after boot — in-flight boot-time ingests
+    // must not race it, and the grace window covers anything older
+    let mut last_scan = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
             return;
+        }
+        if last_scan.elapsed() >= SCAN_INTERVAL {
+            match st.engine.meta.dedup_heal_outcome().await {
+                Ok(o) => {
+                    if o.enqueued > 0 || o.dropped_unconfirmed_claims > 0 {
+                        tracing::info!(
+                            "dedup scan: enqueued={} dropped_unconfirmed={} dropped_orphans={}",
+                            o.enqueued,
+                            o.dropped_unconfirmed_claims,
+                            o.dropped_orphan_rows
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!("dedup scan failed: {e}"),
+            }
+            last_scan = std::time::Instant::now();
         }
         let (healed, failed) = drain_once(&st, 16).await;
         if healed + failed == 0 {

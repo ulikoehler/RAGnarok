@@ -247,6 +247,35 @@ async fn reset_index_locks(yes: bool, keep_collection: bool, cfg: &RagnarokConfi
         format!("clear index locks vector_dim + bm25_flavor_active and DROP qdrant collection '{collection}' (all vectors)")
     };
     anyhow::ensure!(yes || confirm_reset(&what)?, "aborted — nothing changed");
+    // #73: drop the collection BEFORE clearing the postgres locks. The
+    // locks are the only boot-fatal protection against serving stale
+    // vectors; if the drop fails (qdrant unreachable, API error) the
+    // command must leave them untouched so the daemon keeps refusing
+    // to boot. The ordering is retry-safe both ways: a failed drop
+    // changes nothing, and a crash after a successful drop re-runs
+    // cleanly because `drop_collection` reports a missing collection
+    // as a no-op before the locks are cleared.
+    if keep_collection {
+        println!(
+            "kept qdrant collection '{collection}' — drop it manually if the dense \
+             dimension or BM25 flavor changed"
+        );
+    } else {
+        let dropped = ragnarok_store::drop_collection(&qdrant.resolved_url(), &collection)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "dropping qdrant collection '{collection}' failed: {e} — \
+                     index locks were NOT cleared; fix qdrant and re-run \
+                     `ragnarok reset-index-locks` (retry is safe)"
+                )
+            })?;
+        if dropped {
+            println!("dropped qdrant collection '{collection}'");
+        } else {
+            println!("qdrant collection '{collection}' did not exist");
+        }
+    }
     let meta = open_metadata(cfg).await?;
     for key in ["vector_dim", "bm25_flavor_active"] {
         let prev = meta.get_setting(key).await?;
@@ -254,19 +283,6 @@ async fn reset_index_locks(yes: bool, keep_collection: bool, cfg: &RagnarokConfi
         match prev {
             Some(v) => println!("cleared {key} = {v}"),
             None => println!("{key} was not set"),
-        }
-    }
-    if keep_collection {
-        println!(
-            "kept qdrant collection '{collection}' — drop it manually if the dense \
-             dimension or BM25 flavor changed"
-        );
-    } else {
-        let dropped = ragnarok_store::drop_collection(&qdrant.resolved_url(), &collection).await?;
-        if dropped {
-            println!("dropped qdrant collection '{collection}'");
-        } else {
-            println!("qdrant collection '{collection}' did not exist");
         }
     }
     println!(

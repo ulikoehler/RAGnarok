@@ -155,7 +155,12 @@ drift as the corpus grows. The refresh job (R1.7) rewrites only the
 are untouched, no inference runs. It is keyset-paginated over `chunks`,
 checkpoints to `runtime_settings` after every batch, and resumes an
 interrupted run from its cursor on the next trigger. Since schema v6
-(#62) BM25 stats and refresh tokenize the persisted `chunks.lex_text`
+(#62) BM25 stats and refresh tokenize the persisted `chunks.lex_text`.
+The column is only populated when the lexical input differs from the
+display text — dedup-masked input, empty string for fully deduped
+chunks; ordinary chunks store NULL and reads fall back to `text`
+(schema v8, #72 — unmasked content is not duplicated in postgres).
+
 (masked lexical input — empty for fully-deduped chunks, which are
 skipped; points deleted concurrently are skipped instead of failing
 the pass), so deduped quoted text never re-enters lexical vectors or
@@ -418,13 +423,23 @@ ever skipped** — unregistered ("orphan") content, the sender's own
 text, and anything the classifier is unsure about is always indexed.
 Registry **refs** (the "this doc skipped hash X" rows) commit in the
 same transaction as the chunk rows, so a crash can't leave refs
-claiming content that isn't indexed. **Claims** are different:
-`claim_dedup` commits ownership in its own transaction *before*
-embedding, so a crash between claim and index can leave a hash owned
-by a document that was never indexed — the R3.4 orphan rule
-(`NOT EXISTS documents` steal + `DEAD_OWNER_GRACE_SECS`) and the
-`/admin/dedup/audit` + `/admin/dedup/heal` endpoints cover that
-window. On document deletion the doc's owned hashes are released
+claiming content that isn't indexed. **Claims** commit in their own
+transaction *before* embedding (first-writer-wins race semantics), so
+they carry a confirmation watermark (#71, schema v9): `owner_doc_hash`
+stays NULL at claim time and is stamped with the owner's indexed
+content hash in the chunk-commit transaction. A row still NULL past
+the 300 s grace window is a provably dead claim — inference failure
+or crash after `claim_dedup`, including a modified owner's re-ingest
+dying after claiming new hashes. Three independent mechanisms close
+that window: dead claims are stealable at claim time (a carrier
+re-ingesting the content embeds it instead of skipping), the
+background heal worker runs the full consistency scan every 5 minutes
+(dropping dead claims, enqueuing carriers for orphaned/dangling
+hashes, re-enqueueing alternates when a selected carrier is deleted
+before its drain), and `/admin/dedup/audit` + `/admin/dedup/heal`
+expose the same scan manually (`unconfirmed` counts pending
+confirmation — nonzero beyond the grace window means dead ingests
+were or are being repaired). On document deletion the doc's owned hashes are released
 (unregistered content is re-indexed by the orphan rule — the safe
 direction); refs other docs hold feed the R3.4 owner-deletion healing
 queue. Owner **modification** releases ownership with the same

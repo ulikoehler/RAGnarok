@@ -966,3 +966,97 @@ fn passwd_resets_password_and_kills_sessions() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+/// #73: when the qdrant collection drop fails, the postgres locks must
+/// survive — they are the only boot-fatal protection against serving
+/// stale vectors. Retry with qdrant fixed must converge.
+#[test]
+fn reset_index_locks_failed_drop_keeps_boot_protection() {
+    let data = tempfile::tempdir().unwrap();
+    let docs = tempfile::tempdir().unwrap();
+    fixture_docs(docs.path());
+    let (_pg, pg_url) = pg_db("cli_reset_fail");
+    let cfg = iso_cfg_pg(&data, &pg_url);
+
+    // index once: creates the collection + both runtime locks
+    let out = bin_engine()
+        .args(["--config", &cfg, "index"])
+        .arg(docs.path())
+        .arg("--name")
+        .arg("it-docs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "initial index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // qdrant unreachable: rewrite the config with a guaranteed-closed
+    // gRPC port (bind then release) — the config-file value wins over
+    // the env override
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dead = data.path().join("dead-qdrant-config.toml");
+    std::fs::write(
+        &dead,
+        std::fs::read_to_string(&cfg).unwrap().replace(
+            "[storage.qdrant]",
+            &format!("[storage.qdrant]\nurl = \"http://127.0.0.1:{dead_port}\""),
+        ),
+    )
+    .unwrap();
+    let dead = dead.to_str().unwrap().to_string();
+    let out = bin_engine()
+        .args(["--config", &dead, "reset-index-locks", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "reset with dead qdrant must fail: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("NOT cleared"),
+        "error must state locks survive + retry is safe: {err}"
+    );
+
+    // both locks still protect the boot — the engine must refuse
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        assert!(
+            m.get_setting("vector_dim").await.unwrap().is_some(),
+            "vector_dim lock must survive a failed collection drop"
+        );
+        assert!(
+            m.get_setting("bm25_flavor_active").await.unwrap().is_some(),
+            "bm25 flavor lock must survive a failed collection drop"
+        );
+    });
+    // retry with qdrant reachable converges
+    let out = bin_engine()
+        .args(["--config", &cfg, "reset-index-locks", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "retry after qdrant recovery must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    rt.block_on(async {
+        let m = ragnarok_store::MetadataDb::connect(&pg_url, 2)
+            .await
+            .unwrap();
+        assert_eq!(m.get_setting("vector_dim").await.unwrap(), None);
+        assert_eq!(m.get_setting("bm25_flavor_active").await.unwrap(), None);
+    });
+}

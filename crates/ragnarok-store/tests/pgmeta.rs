@@ -1199,3 +1199,305 @@ async fn dedup_heal_dangling_refs_idempotent() {
     );
     assert_eq!(m.dedup_audit().await.unwrap().refs, 1);
 }
+
+/// #71 helper: backdate a claim row past the dead-owner grace window
+/// so heal/steal logic may act on it (tests can't wait 300 s).
+async fn backdate_claim(t: &ragnarok_testsupport::PgTestDb, hash: &str) {
+    let client = t.connect().await.unwrap();
+    client
+        .execute(
+            "UPDATE dedup_paragraphs SET first_seen_at=0 WHERE hash=$1",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+}
+
+/// #71: modified-owner ingest failure — the owner document EXISTS (its
+/// old indexed version), so the orphan scan can never see rows it
+/// claimed for a re-ingest that then died before chunk commit. The
+/// unconfirmed-claim scan must drop them and the dangling scan must
+/// enqueue the live carrier — in one pass.
+#[tokio::test]
+async fn dedup_unconfirmed_claims_heal_after_ingest_failure() {
+    let (t, m) = db().await;
+    let src = source();
+    let scheme = "dedup_v1".to_string();
+    use ragnarok_store::pgmeta::DedupWrite;
+
+    // owner O indexed v1: claims A, committed → confirmed
+    let ids = dedup_docs(&m, &src, &["/o.eml", "/c.eml"]).await;
+    let (owner, carrier) = (ids[0], ids[1]);
+    let a = "aa".repeat(32);
+    let b = "bb".repeat(32);
+    m.claim_dedup(&owner.to_string(), &[a.clone()], &scheme)
+        .await
+        .unwrap();
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 0)],
+        &[None],
+        &DedupWrite {
+            claims: vec![a.clone()],
+            refs: vec![],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // v2 re-ingest starts: claims NEW hash B (unconfirmed), carrier C
+    // skips B because O owns it — then O's ingest dies before commit
+    m.claim_dedup(&owner.to_string(), &[b.clone()], &scheme)
+        .await
+        .unwrap();
+    let skipped = m
+        .claim_dedup(&carrier.to_string(), &[b.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(skipped.contains(&b), "carrier must skip owned hash");
+    m.replace_chunks_dedup(
+        carrier,
+        &[chunk(carrier, 0)],
+        &[None],
+        &DedupWrite {
+            claims: vec![],
+            refs: vec![b.clone()],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    // (no commit for O — crash/inference failure)
+
+    // within the grace window the row is in-flight — no action
+    let o = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(
+        o.dropped_unconfirmed_claims, 0,
+        "in-flight claims protected"
+    );
+
+    // past the grace window the claim is provably dead
+    backdate_claim(&t, &b).await;
+    let o = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(o.dropped_unconfirmed_claims, 1, "dead claim dropped");
+    assert_eq!(o.enqueued, 1, "carrier enqueued for re-ingest");
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![carrier.to_string()]
+    );
+    // B is unregistered now; A stays confirmed with the owner
+    assert!(m.dedup_lookup(&[b.clone()]).await.unwrap().is_empty());
+    assert_eq!(
+        m.dedup_lookup(&[a.clone()]).await.unwrap().get(&a),
+        Some(&owner.to_string()),
+        "committed claims survive"
+    );
+}
+
+/// #71: crash before the owner document was ever upserted — the
+/// orphan scan (owner missing) enqueues the carrier, and the
+/// unconfirmed-claim scan must not interfere (it requires a live
+/// owner).
+#[tokio::test]
+async fn dedup_crash_before_first_upsert_heals_via_orphan_scan() {
+    let (t, m) = db().await;
+    let src = source();
+    let scheme = "dedup_v1".to_string();
+    use ragnarok_store::pgmeta::DedupWrite;
+    let h = "cc".repeat(32);
+
+    // ghost claims H then crashes before upsert_document
+    let ghost = document_id(&src.id, "/ghost.eml");
+    m.claim_dedup(&ghost.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    // carrier ingests later, skips because ghost owns H
+    let ids = dedup_docs(&m, &src, &["/c.eml"]).await;
+    let carrier = ids[0];
+    let skipped = m
+        .claim_dedup(&carrier.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(skipped.contains(&h));
+    m.replace_chunks_dedup(
+        carrier,
+        &[chunk(carrier, 0)],
+        &[None],
+        &DedupWrite {
+            claims: vec![],
+            refs: vec![h.clone()],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    backdate_claim(&t, &h).await;
+    let o = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(
+        o.dropped_unconfirmed_claims, 0,
+        "orphan path owns missing-owner rows"
+    );
+    assert_eq!(o.enqueued, 1, "orphan scan enqueues carrier");
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![carrier.to_string()]
+    );
+}
+
+/// #71: the carrier selected at owner-deletion time is itself deleted
+/// before the drain reaches it — its queue row dies with it. The
+/// periodic scan must re-enqueue the surviving alternate.
+#[tokio::test]
+async fn dedup_carrier_deleted_before_drain_reenqueues_alternate() {
+    let (_t, m) = db().await;
+    let src = source();
+    let hash = "dd".repeat(32);
+    let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 2).await;
+    let (c0, c1) = (carriers[0], carriers[1]);
+    let (first, alternate) = if c0.to_string() < c1.to_string() {
+        (c0, c1)
+    } else {
+        (c1, c0)
+    };
+
+    // owner deleted → best carrier enqueued; that carrier is deleted
+    // before the drain runs — its queue row dies in the same tx
+    m.delete_document(owner).await.unwrap();
+    assert_eq!(m.dedup_queue_pending(10).await.unwrap().len(), 1);
+    m.delete_document(first).await.unwrap();
+    assert!(
+        m.dedup_queue_pending(10).await.unwrap().is_empty(),
+        "queue row for the deleted carrier is gone — only the scan can recover"
+    );
+
+    let o = m.dedup_heal_outcome().await.unwrap();
+    assert_eq!(o.enqueued, 1, "scan re-enqueues the surviving alternate");
+    assert_eq!(
+        m.dedup_queue_pending(10).await.unwrap(),
+        vec![alternate.to_string()]
+    );
+}
+
+/// #71: after recovery there is exactly one owner — the carrier that
+/// steals and commits keeps the hash even when the crashed owner's
+/// ingest completes late; no double ownership, no overwrite.
+#[tokio::test]
+async fn dedup_recovery_single_owner_after_late_commit() {
+    let (t, m) = db().await;
+    let src = source();
+    let scheme = "dedup_v1".to_string();
+    use ragnarok_store::pgmeta::DedupWrite;
+    let h = "ee".repeat(32);
+    let ids = dedup_docs(&m, &src, &["/o.eml", "/c.eml"]).await;
+    let (owner, carrier) = (ids[0], ids[1]);
+
+    // owner claims H and crashes pre-commit; carrier skips
+    m.claim_dedup(&owner.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    let skipped = m
+        .claim_dedup(&carrier.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(skipped.contains(&h));
+    m.replace_chunks_dedup(
+        carrier,
+        &[chunk(carrier, 0)],
+        &[None],
+        &DedupWrite {
+            claims: vec![],
+            refs: vec![h.clone()],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // heal drops the dead claim; the carrier's re-ingest steals+commits
+    backdate_claim(&t, &h).await;
+    m.dedup_heal_outcome().await.unwrap();
+    let skipped = m
+        .claim_dedup(&carrier.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(!skipped.contains(&h), "dropped claim is free to take");
+    m.replace_chunks_dedup(
+        carrier,
+        &[chunk(carrier, 1)],
+        &[None],
+        &DedupWrite {
+            claims: vec![h.clone()],
+            refs: vec![],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // the crashed owner's ingest completes LATE — must not steal back
+    m.replace_chunks_dedup(
+        owner,
+        &[chunk(owner, 0)],
+        &[None],
+        &DedupWrite {
+            claims: vec![h.clone()],
+            refs: vec![],
+            scheme: scheme.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        m.dedup_lookup(&[h.clone()]).await.unwrap().get(&h),
+        Some(&carrier.to_string()),
+        "exactly one owner — first live committer wins"
+    );
+}
+
+/// #71: natural re-ingest self-heals even before the scan runs — a
+/// provably dead unconfirmed claim is stealable at claim time, so a
+/// carrier encountering the content embeds it instead of skipping.
+#[tokio::test]
+async fn dedup_dead_unconfirmed_claim_stealable_at_claim_time() {
+    let (t, m) = db().await;
+    let src = source();
+    let scheme = "dedup_v1".to_string();
+    let h = "ff".repeat(32);
+    let ids = dedup_docs(&m, &src, &["/o.eml", "/n.eml"]).await;
+    let (owner, newcomer) = (ids[0], ids[1]);
+
+    m.claim_dedup(&owner.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    // no commit — dead unconfirmed claim
+    backdate_claim(&t, &h).await;
+    let skipped = m
+        .claim_dedup(&newcomer.to_string(), &[h.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(
+        !skipped.contains(&h),
+        "newcomer steals the dead claim instead of skipping"
+    );
+    assert_eq!(
+        m.dedup_lookup(&[h.clone()]).await.unwrap().get(&h),
+        Some(&newcomer.to_string())
+    );
+
+    // within the grace window the same steal must NOT fire — in-flight
+    // ingests are protected
+    let h2 = "ab".repeat(32);
+    m.claim_dedup(&owner.to_string(), &[h2.clone()], &scheme)
+        .await
+        .unwrap();
+    let skipped = m
+        .claim_dedup(&newcomer.to_string(), &[h2.clone()], &scheme)
+        .await
+        .unwrap();
+    assert!(
+        skipped.contains(&h2),
+        "in-flight claim within grace is not stealable"
+    );
+}

@@ -64,6 +64,10 @@ pub struct DedupAudit {
     pub dangling_refs: i64,
     /// Pending `dedup_reindex_queue` entries.
     pub queued: i64,
+    /// Rows still lacking the chunk-commit confirmation stamp
+    /// (`owner_doc_hash IS NULL`, #71) — nonzero only inside the
+    /// in-flight grace window or when an ingest died post-claim.
+    pub unconfirmed: i64,
 }
 
 /// Outcome of one maintenance heal pass (R3.4/#64).
@@ -77,6 +81,9 @@ pub struct DedupHealOutcome {
     pub dropped_queue_rows: u64,
     /// `dedup_refs` rows dropped (carrier document gone).
     pub dropped_dangling_refs: u64,
+    /// Unconfirmed claim rows dropped (#71 — dead pre-commit claims
+    /// whose owner document exists; inference failure / crash window).
+    pub dropped_unconfirmed_claims: u64,
 }
 
 /// Grace period before a missing-owner registry row may be stolen or
@@ -764,7 +771,17 @@ impl MetadataDb {
                 })
                 .unwrap_or((None, None, None, None));
             let rows = colbert_rows.get(i).copied().flatten().map(|n| n as i32);
-            let lex = c.embed_source().unwrap_or("");
+            // #72: persist lex_text only when the lexical input differs
+            // from display text — dedup-masked embed input; empty string
+            // marks a fully-deduped chunk. Ordinary chunks store NULL
+            // (reads COALESCE to text) instead of duplicating every
+            // chunk's text in postgres.
+            let lex_src = c.embed_source().unwrap_or("");
+            let lex: Option<&str> = if lex_src == c.text {
+                None
+            } else {
+                Some(lex_src)
+            };
             tx.execute(
                 "INSERT INTO chunks(id, document_id, chunk_index, page, x0,y0,x1,y1,
                     line_start, line_end, text, token_count, colbert_rows, lex_text)
@@ -854,16 +871,27 @@ impl MetadataDb {
             )
             .await
             .map_err(pg_err)?;
-            for h in &d.claims {
-                tx.execute(
-                    "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id, first_seen_at)
-                     VALUES($1,$2,$3,(extract(epoch from now()))::bigint)
-                     ON CONFLICT (hash) DO NOTHING",
-                    &[h, &d.scheme, &doc_s],
-                )
-                .await
-                .map_err(pg_err)?;
-            }
+            // #71 confirmation stamp: rows this doc owns (won at
+            // `claim_dedup` time) get `owner_doc_hash` = the content
+            // hash committing in this transaction — read from the
+            // documents row `upsert_document` wrote just before in the
+            // index flow. Rows another doc won are untouched (the
+            // WHERE clause makes the conflict a no-op); rows losing a
+            // mid-flight steal stay with the thief. Claims never
+            // reaching this point keep NULL and are provably dead past
+            // the grace window.
+            tx.execute(
+                "INSERT INTO dedup_paragraphs(hash, scheme, owner_doc_id,
+                    first_seen_at, owner_doc_hash)
+                 SELECT u.h, $2, $1, (extract(epoch from now()))::bigint,
+                        (SELECT hash FROM documents WHERE id = $1)
+                 FROM unnest($3::text[]) AS u(h)
+                 ON CONFLICT (hash) DO UPDATE SET owner_doc_hash = EXCLUDED.owner_doc_hash
+                 WHERE dedup_paragraphs.owner_doc_id = EXCLUDED.owner_doc_id",
+                &[&doc_s, &d.scheme, &d.claims],
+            )
+            .await
+            .map_err(pg_err)?;
             for h in &d.refs {
                 tx.execute(
                     "INSERT INTO dedup_refs(doc_id, para_hash) VALUES($1,$2)
@@ -903,14 +931,23 @@ impl MetadataDb {
         // this, a carrier re-ingesting after owner deletion would see
         // "owned by other" and keep skipping — the content would stay
         // unembedded forever.
+        // #71: the steal also fires for provably dead UNCONFIRMED
+        // claims — rows still lacking the chunk-commit confirmation
+        // stamp (`owner_doc_hash IS NULL`) past the grace window whose
+        // owner document exists: an inference failure or crash after
+        // `claim_dedup` must not suppress the content for every other
+        // carrier. The steal itself is unconfirmed until the new
+        // owner's chunk commit stamps it.
         tx.execute(
             "UPDATE dedup_paragraphs p
              SET owner_doc_id=$1,
-                 first_seen_at=(extract(epoch from now()))::bigint
+                 first_seen_at=(extract(epoch from now()))::bigint,
+                 owner_doc_hash=NULL
              WHERE p.hash = ANY($2::text[])
                AND p.owner_doc_id <> $1
                AND p.first_seen_at < (extract(epoch from now()))::bigint - $3
-               AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)",
+               AND (NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)
+                    OR p.owner_doc_hash IS NULL)",
             &[&doc_id, &hvec, &DEAD_OWNER_GRACE_SECS],
         )
         .await
@@ -1034,6 +1071,29 @@ impl MetadataDb {
     pub async fn dedup_heal_outcome(&self) -> Result<DedupHealOutcome> {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
+        // #71: drop provably dead UNCONFIRMED claims first — rows whose
+        // owner document EXISTS (so the orphan scan below can never see
+        // them) but whose claim never reached a chunk commit
+        // (`owner_doc_hash` still NULL past the grace window): inference
+        // failure or crash after `claim_dedup`, e.g. a modified owner's
+        // re-ingest dying after claiming new hashes. Dropping makes the
+        // hash dangling, so the dangling scan below re-enqueues a live
+        // carrier in the same transaction; with no refs at all the
+        // paragraph simply becomes unregistered and the next honest
+        // ingest embeds it. Rows within the grace window may belong to
+        // in-flight ingests and are left alone — a rare late drop is
+        // still safe (the owner's commit re-inserts confirmed or loses
+        // to a thief, never double-embeds).
+        let dropped_unconfirmed = tx
+            .execute(
+                "DELETE FROM dedup_paragraphs p
+                 WHERE p.owner_doc_hash IS NULL
+                   AND p.first_seen_at < (extract(epoch from now()))::bigint - $1
+                   AND EXISTS (SELECT 1 FROM documents d WHERE d.id = p.owner_doc_id)",
+                &[&DEAD_OWNER_GRACE_SECS],
+            )
+            .await
+            .map_err(pg_err)?;
         let enq_orphans = tx
             .execute(
                 "WITH orphaned AS (
@@ -1123,6 +1183,7 @@ impl MetadataDb {
             dropped_orphan_rows: dropped_orphans,
             dropped_queue_rows: dropped_queue,
             dropped_dangling_refs: dropped_refs,
+            dropped_unconfirmed_claims: dropped_unconfirmed,
         })
     }
 
@@ -1148,7 +1209,8 @@ impl MetadataDb {
                      (SELECT count(*) FROM dedup_refs),
                      (SELECT count(*) FROM dedup_refs r
                       WHERE NOT EXISTS (SELECT 1 FROM dedup_paragraphs p WHERE p.hash = r.para_hash)),
-                     (SELECT count(*) FROM dedup_reindex_queue)",
+                     (SELECT count(*) FROM dedup_reindex_queue),
+                     (SELECT count(*) FROM dedup_paragraphs p WHERE p.owner_doc_hash IS NULL)",
                 &[],
             )
             .await
@@ -1160,6 +1222,7 @@ impl MetadataDb {
             refs: row.get(3),
             dangling_refs: row.get(4),
             queued: row.get(5),
+            unconfirmed: row.get(6),
         })
     }
 
