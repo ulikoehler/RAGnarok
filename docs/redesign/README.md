@@ -3,9 +3,11 @@
 **Status:** NEARLY COMPLETE — S (storage transition), R0 (measurement
 harness), R1 (BM25 hybrid) and R2 (configurable multitoken
 representation) are implemented on `main` with epic closeouts in
-`closeouts/`; R3 (email quote dedup) is implemented through R3.5 with
-verification measurements (R3.6) and epic closeout (R3.7) still open;
-R4 (rollout) is complete through R4.5 — the series closeout report is
+`closeouts/`; R3 (email quote dedup) is implemented through R3.7 —
+verification measurements in `verification/R3-dedup-measurements.md`,
+closeout in `closeouts/R3-email-dedup.md`, maintainer sign-off pending
+on #33/#34; R4 (rollout) is complete through R4.5 — the series
+closeout report is
 [`closeouts/SERIES.md`](closeouts/SERIES.md), pending maintainer
 sign-off on #40. Implementation-facing
 tickets live in **GitHub issues** (see below).

@@ -56,7 +56,11 @@ import { docIcon } from './icons';
                 <div class="sub">{{ d.path }}</div>
               </td>
               <td>{{ d.source }}</td>
-              <td><span class="badge"><i [class]="'ri ' + docIcon(d.docType)" aria-hidden="true"></i> {{ d.docType }}</span></td>
+              <td><span class="badge"><i [class]="'ri ' + docIcon(d.docType)" aria-hidden="true"></i> {{ d.docType }}</span>
+                @if (dedupedParas(d) > 0) {
+                  <span class="chip dim" [title]="'Dedup: ' + dedupedParas(d) + ' Absätze als Dubletten erkannt'">dedup {{ dedupedParas(d) }}</span>
+                }
+              </td>
               <td>{{ d.chunkCount }}</td>
               <td>{{ fmtSize(d.size) }}</td>
               <td>{{ d.indexedAt | date:'dd.MM.yy HH:mm' }}</td>
@@ -269,5 +273,11 @@ export class DocumentsComponent implements OnInit {
     if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
     if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
     return `${n} B`;
+  }
+
+  /** Paragraphs this doc skipped as exact duplicates (R3 dedup). */
+  dedupedParas(d: DocItem): number {
+    const n = Number(d.metadata?.['dedup.deduped'] ?? 0);
+    return Number.isFinite(n) ? n : 0;
   }
 }
