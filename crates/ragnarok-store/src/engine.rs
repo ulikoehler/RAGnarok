@@ -574,7 +574,11 @@ impl SearchEngine {
             })
             .collect();
         vectors.upsert_chunks(&items).await?;
-        meta.upsert_document(&record).await?;
+        // #75: NO separate `upsert_document` commit here — the document
+        // record commits inside the `replace_chunks_*` transaction
+        // alongside chunk rows, BM25 stats and the dedup plan, so a
+        // crash can never leave `documents.hash` ahead of the chunks
+        // (the scanner's hash-skip would suppress re-ingest forever).
         // R2.6: persist per-chunk multivec row counts alongside the
         // chunk rows (same transaction) for the storage-report
         // distribution — `None` where no token rows were produced.
@@ -590,11 +594,11 @@ impl SearchEngine {
             .collect();
         match dedup {
             Some(d) => {
-                meta.replace_chunks_dedup(record.id, &chunks, &colbert_rows, d)
+                meta.replace_chunks_dedup(&record, &chunks, &colbert_rows, d)
                     .await?
             }
             None => {
-                meta.replace_chunks_colbert(record.id, &chunks, &colbert_rows)
+                meta.replace_chunks_colbert(&record, &chunks, &colbert_rows)
                     .await?
             }
         }
@@ -1259,6 +1263,152 @@ mod tests {
             .index_document(&rec, &[chunk(doc, 0, "a")], &[], None) // 1 chunk, 0 triples
             .await;
         assert!(r.is_err());
+    }
+
+    /// #75 regression: the document record and the chunk rows commit
+    /// atomically. A failure inside the chunk transaction (injected
+    /// here as a duplicate chunk id violating the `chunks` primary key)
+    /// must roll back the record upsert too — before the fix
+    /// `upsert_document` committed in a separate earlier transaction,
+    /// leaving `documents.hash` ahead of the chunks so the scanner's
+    /// content-hash skip suppressed re-ingest of the updated content
+    /// permanently.
+    #[tokio::test]
+    async fn failed_index_rolls_back_document_hash_and_recovers() {
+        let (_t, _pg, _col, e) = engine().await;
+        let src = SourceId::from("s1");
+        let doc = document_id(&src, "/crash.txt");
+        let rec = |hash: &str, text: &str| DocumentRecord {
+            id: doc,
+            source_id: src.clone(),
+            path: "/crash.txt".into(),
+            hash: hash.into(),
+            doc_type: DocType::Text,
+            size: text.len() as u64,
+            modified: None,
+            indexed_at: chrono::Utc::now(),
+            chunk_count: 2,
+            metadata: Default::default(),
+        };
+        // v1 indexes cleanly.
+        let chunks1 = vec![
+            chunk(doc, 0, "original version one"),
+            chunk(doc, 1, "original tail"),
+        ];
+        let triples1 = e
+            .embedder
+            .embed_batch(&["original version one".into(), "original tail".into()])
+            .await
+            .unwrap();
+        e.index_document(
+            &rec("h1", "original version one"),
+            &chunks1,
+            &triples1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(e.meta.get_document(doc).await.unwrap().unwrap().hash, "h1");
+
+        // v2 with a duplicate chunk id — the second INSERT violates the
+        // chunks primary key mid-transaction, standing in for any
+        // crash/failure inside the commit window.
+        let mut bad = vec![
+            chunk(doc, 0, "updated zoological pangolin revision"),
+            chunk(doc, 1, "updated tail revision"),
+        ];
+        bad[1].id = bad[0].id;
+        let triples2 = e
+            .embedder
+            .embed_batch(&[
+                "updated zoological pangolin revision".into(),
+                "updated tail revision".into(),
+            ])
+            .await
+            .unwrap();
+        let r = e
+            .index_document(
+                &rec("h2", "updated zoological pangolin revision"),
+                &bad,
+                &triples2,
+                None,
+            )
+            .await;
+        assert!(r.is_err(), "duplicate chunk id must fail the index");
+
+        // The atomic rollback: hash AND chunks still describe v1.
+        let stored = e.meta.get_document(doc).await.unwrap().unwrap();
+        assert_eq!(
+            stored.hash, "h1",
+            "failed chunk transaction must not leave the new hash committed"
+        );
+        let texts: Vec<String> = e
+            .meta
+            .chunks_for_document(doc)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, vec!["original version one", "original tail"]);
+
+        // Recovery: the scanner re-ingests because the hash differs —
+        // a valid retry converges and the updated content is searchable.
+        let good = vec![
+            chunk(doc, 0, "updated zoological pangolin revision"),
+            chunk(doc, 1, "updated tail revision"),
+        ];
+        e.index_document(
+            &rec("h2", "updated zoological pangolin revision"),
+            &good,
+            &triples2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(e.meta.get_document(doc).await.unwrap().unwrap().hash, "h2");
+        let hits = e.search(&SearchRequest::new("pangolin")).await.unwrap();
+        assert!(!hits.is_empty(), "recovered content must be searchable");
+    }
+
+    /// #75 first-insert case: a failure inside the transaction of a
+    /// never-before-seen document leaves NO documents row behind — the
+    /// upsert is part of the rolled-back transaction, and the
+    /// `chunks.document_id` FK is satisfied because the upsert precedes
+    /// the chunk inserts inside that transaction.
+    #[tokio::test]
+    async fn failed_first_index_leaves_no_document_row() {
+        let (_t, _pg, _col, e) = engine().await;
+        let src = SourceId::from("s1");
+        let doc = document_id(&src, "/newcrash.txt");
+        let rec = DocumentRecord {
+            id: doc,
+            source_id: src,
+            path: "/newcrash.txt".into(),
+            hash: "hnew".into(),
+            doc_type: DocType::Text,
+            size: 10,
+            modified: None,
+            indexed_at: chrono::Utc::now(),
+            chunk_count: 2,
+            metadata: Default::default(),
+        };
+        let mut bad = vec![
+            chunk(doc, 0, "brand new content"),
+            chunk(doc, 1, "more new"),
+        ];
+        bad[1].id = bad[0].id;
+        let triples = e
+            .embedder
+            .embed_batch(&["brand new content".into(), "more new".into()])
+            .await
+            .unwrap();
+        assert!(e.index_document(&rec, &bad, &triples, None).await.is_err());
+        assert!(
+            e.meta.get_document(doc).await.unwrap().is_none(),
+            "rolled-back first index must not leave a documents row"
+        );
+        assert!(e.meta.chunks_for_document(doc).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2456,7 +2606,7 @@ mod bm25_refresh_tests {
             .await
             .unwrap();
 
-        let mut client = pg.connect().await.unwrap();
+        let client = pg.connect().await.unwrap();
         let rows = client
             .query(
                 "SELECT chunk_index, lex_text FROM chunks

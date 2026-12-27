@@ -685,7 +685,7 @@ impl MetadataDb {
     /// deleted chunk removes one count per unique term it held) and the
     /// new chunks contribute theirs — an unchanged re-index is net-zero.
     pub async fn replace_chunks(&self, document_id: DocumentId, chunks: &[Chunk]) -> Result<()> {
-        self.replace_chunks_inner(document_id, chunks, &[], None)
+        self.replace_chunks_inner(document_id, chunks, &[], None, None)
             .await
     }
 
@@ -695,11 +695,11 @@ impl MetadataDb {
     /// to `chunks.colbert_rows` for the storage-report distribution.
     pub async fn replace_chunks_colbert(
         &self,
-        document_id: DocumentId,
+        record: &DocumentRecord,
         chunks: &[Chunk],
         colbert_rows: &[Option<u32>],
     ) -> Result<()> {
-        self.replace_chunks_inner(document_id, chunks, colbert_rows, None)
+        self.replace_chunks_inner(record.id, chunks, colbert_rows, None, Some(record))
             .await
     }
 
@@ -707,12 +707,12 @@ impl MetadataDb {
     /// claims/refs commit in the same transaction as the chunk rows.
     pub async fn replace_chunks_dedup(
         &self,
-        document_id: DocumentId,
+        record: &DocumentRecord,
         chunks: &[Chunk],
         colbert_rows: &[Option<u32>],
         dedup: &DedupWrite,
     ) -> Result<()> {
-        self.replace_chunks_inner(document_id, chunks, colbert_rows, Some(dedup))
+        self.replace_chunks_inner(record.id, chunks, colbert_rows, Some(dedup), Some(record))
             .await
     }
 
@@ -722,10 +722,45 @@ impl MetadataDb {
         chunks: &[Chunk],
         colbert_rows: &[Option<u32>],
         dedup: Option<&DedupWrite>,
+        record: Option<&DocumentRecord>,
     ) -> Result<()> {
         let mut client = self.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
         let doc_s = document_id.to_string();
+        // #75: when the caller passes the document record, the upsert
+        // commits INSIDE this transaction — document row, chunk rows,
+        // BM25 stats and the dedup plan are one atomic unit. A crash
+        // mid-ingest can no longer leave `documents.hash` pointing at
+        // content the chunks table never received (the hash-skip would
+        // then suppress re-ingest permanently). The upsert precedes the
+        // chunk inserts so the `chunks.document_id` FK is satisfied for
+        // first-time documents, and precedes the dedup confirmation
+        // stamp below, which reads `documents.hash` from this row.
+        if let Some(doc) = record {
+            let meta = meta_to_jsonb(&doc.metadata);
+            tx.execute(
+                "INSERT INTO documents(id, source_id, path, hash, doc_type, size, modified,
+                    indexed_at, chunk_count, metadata)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                 ON CONFLICT(id) DO UPDATE SET hash=EXCLUDED.hash, size=EXCLUDED.size,
+                    modified=EXCLUDED.modified, indexed_at=EXCLUDED.indexed_at,
+                    chunk_count=EXCLUDED.chunk_count, metadata=EXCLUDED.metadata",
+                &[
+                    &doc.id.to_string(),
+                    &doc.source_id.as_str(),
+                    &doc.path,
+                    &doc.hash,
+                    &doc_type_str(doc.doc_type),
+                    &(doc.size as i64),
+                    &doc.modified.map(|d| dt_to_unix(&d)),
+                    &dt_to_unix(&doc.indexed_at),
+                    &(doc.chunk_count as i32),
+                    &meta,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
         let old_texts: Vec<String> = tx
             .query(
                 "SELECT COALESCE(lex_text, text) FROM chunks WHERE document_id=$1",
@@ -874,8 +909,8 @@ impl MetadataDb {
             // #71 confirmation stamp: rows this doc owns (won at
             // `claim_dedup` time) get `owner_doc_hash` = the content
             // hash committing in this transaction — read from the
-            // documents row `upsert_document` wrote just before in the
-            // index flow. Rows another doc won are untouched (the
+            // documents row the same transaction upserted just above
+            // (#75). Rows another doc won are untouched (the
             // WHERE clause makes the conflict a no-op); rows losing a
             // mid-flight steal stay with the thief. Claims never
             // reaching this point keep NULL and are provably dead past

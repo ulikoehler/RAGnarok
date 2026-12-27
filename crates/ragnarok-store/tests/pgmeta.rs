@@ -40,6 +40,14 @@ fn record(src: &Source, path: &str) -> ragnarok_core::DocumentRecord {
     }
 }
 
+/// #75: `replace_chunks_dedup`/`replace_chunks_colbert` now take the
+/// document record (upserted inside the chunk transaction). The dedup
+/// tests register documents via `dedup_docs` first, so reading the row
+/// back yields exactly what the upsert would write.
+async fn rec_of(m: &MetadataDb, id: ragnarok_core::DocumentId) -> ragnarok_core::DocumentRecord {
+    m.get_document(id).await.unwrap().unwrap()
+}
+
 fn chunk(doc_id: ragnarok_core::DocumentId, idx: u32) -> Chunk {
     Chunk {
         id: ChunkId::new(),
@@ -690,7 +698,7 @@ async fn seed_owner_carrier(
         .unwrap()
         .contains(hash));
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(m, owner).await,
         &[chunk(owner, 0)],
         &[None],
         &DedupWrite {
@@ -702,7 +710,7 @@ async fn seed_owner_carrier(
     .await
     .unwrap();
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(m, carrier).await,
         &[chunk(carrier, 0)],
         &[None],
         &DedupWrite {
@@ -750,7 +758,7 @@ async fn dedup_delete_owner_no_carrier_drops_row() {
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 0)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -851,7 +859,7 @@ async fn dedup_audit_counts() {
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -889,7 +897,7 @@ async fn dedup_modified_doc_releases_stale_claims() {
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        doc,
+        &rec_of(&m, doc).await,
         &[chunk(doc, 0)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -913,7 +921,7 @@ async fn dedup_modified_doc_releases_stale_claims() {
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        doc,
+        &rec_of(&m, doc).await,
         &[chunk(doc, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -960,7 +968,7 @@ async fn seed_owner_carriers(
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(m, owner).await,
         &[chunk(owner, 0)],
         &[None],
         &DedupWrite {
@@ -975,7 +983,7 @@ async fn seed_owner_carriers(
         let skipped = m.claim_dedup(&c.to_string(), &h, &scheme).await.unwrap();
         assert!(skipped.contains(&h[0]));
         m.replace_chunks_dedup(
-            *c,
+            &rec_of(m, *c).await,
             &[chunk(*c, 0)],
             &[None],
             &DedupWrite {
@@ -1004,7 +1012,7 @@ async fn dedup_owner_modification_enqueues_carrier() {
 
     // owner's content changed: it no longer claims `hash`
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1039,7 +1047,7 @@ async fn dedup_owner_modification_enqueues_carrier() {
         .unwrap();
     assert!(skipped.is_empty(), "carrier must re-embed orphaned hash");
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(&m, carrier).await,
         &[chunk(carrier, 0)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1066,7 +1074,7 @@ async fn dedup_owner_modification_multiple_carriers_deterministic() {
     let hash = "6a".repeat(32);
     let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 2).await;
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1097,7 +1105,7 @@ async fn dedup_owner_modification_multiple_carriers_deterministic() {
         .unwrap();
     assert!(skipped.is_empty());
     m.replace_chunks_dedup(
-        chosen,
+        &rec_of(&m, chosen).await,
         &[chunk(chosen, 0)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1123,7 +1131,7 @@ async fn dedup_owner_modification_deleted_carrier_cleans_up() {
     m.delete_document(carrier).await.unwrap();
 
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1152,7 +1160,7 @@ async fn dedup_heal_dangling_refs_idempotent() {
     let (owner, carriers) = seed_owner_carriers(&m, &src, &hash, 2).await;
     let (c0, c1) = (carriers[0], carriers[1]);
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 1)],
         &[None],
         &ragnarok_store::pgmeta::DedupWrite {
@@ -1234,7 +1242,7 @@ async fn dedup_unconfirmed_claims_heal_after_ingest_failure() {
         .await
         .unwrap();
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 0)],
         &[None],
         &DedupWrite {
@@ -1257,7 +1265,7 @@ async fn dedup_unconfirmed_claims_heal_after_ingest_failure() {
         .unwrap();
     assert!(skipped.contains(&b), "carrier must skip owned hash");
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(&m, carrier).await,
         &[chunk(carrier, 0)],
         &[None],
         &DedupWrite {
@@ -1321,7 +1329,7 @@ async fn dedup_crash_before_first_upsert_heals_via_orphan_scan() {
         .unwrap();
     assert!(skipped.contains(&h));
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(&m, carrier).await,
         &[chunk(carrier, 0)],
         &[None],
         &DedupWrite {
@@ -1403,7 +1411,7 @@ async fn dedup_recovery_single_owner_after_late_commit() {
         .unwrap();
     assert!(skipped.contains(&h));
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(&m, carrier).await,
         &[chunk(carrier, 0)],
         &[None],
         &DedupWrite {
@@ -1424,7 +1432,7 @@ async fn dedup_recovery_single_owner_after_late_commit() {
         .unwrap();
     assert!(!skipped.contains(&h), "dropped claim is free to take");
     m.replace_chunks_dedup(
-        carrier,
+        &rec_of(&m, carrier).await,
         &[chunk(carrier, 1)],
         &[None],
         &DedupWrite {
@@ -1438,7 +1446,7 @@ async fn dedup_recovery_single_owner_after_late_commit() {
 
     // the crashed owner's ingest completes LATE — must not steal back
     m.replace_chunks_dedup(
-        owner,
+        &rec_of(&m, owner).await,
         &[chunk(owner, 0)],
         &[None],
         &DedupWrite {
